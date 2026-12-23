@@ -11,7 +11,7 @@ use crate::{
     config::{key::Visibility, schema::DepSource, types::DepKind},
     configure::{
         merge::Sourced,
-        model::{Configured, Unit, UnitKind},
+        model::{Configured, TestUnit, Unit, UnitKind},
         options::OptionSource,
         root_relative,
         system_libs::SystemLib,
@@ -67,6 +67,18 @@ pub fn find_task(graph: &Graph, root: &Path, cwd: &Path, raw: &Path) -> Option<T
         })
 }
 
+/// The test tables, which `forge build` does not build, and their programs.
+fn test_listing(out: &mut String, project: &Project) {
+    if project.configured.tests.is_empty() {
+        return;
+    }
+    out.push_str("\nTests (not built by `forge build`; `forge build <name>` builds one):\n");
+    for test in &project.configured.tests {
+        let programs: Vec<&str> = test.programs.iter().map(|p| p.name.as_str()).collect();
+        let _ = writeln!(out, "  {}  [{}]", test.name, programs.join(", "));
+    }
+}
+
 /// With no target, one line per task (dependencies first). With a target, the
 /// full picture for that task.
 pub fn explain(
@@ -104,9 +116,37 @@ pub fn explain_arg(
     cwd: &Path,
     exec: &(dyn Executor + Sync),
 ) -> Result<String, ExplainError> {
-    let mut graph = Graph::from_project(project)?;
+    // A path may be a test's object or program, so the graph has to have them
+    // (a plain `forge build` does not, which is why the summary has none).
+    let mut graph = match arg {
+        Some(_) => Graph::with_tests(project)?,
+        None => Graph::from_project(project)?,
+    };
     let mut text = String::new();
     let mut path = arg.map(Path::to_path_buf);
+    if let Some(name) = arg.and_then(Path::to_str)
+        && unit_index(project, name).is_none()
+        && let Some(test) = test_index(project, name)
+    {
+        text = explain_config(project, name)?;
+        let target = project
+            .targets
+            .iter()
+            .find(|t| t.test.as_ref().is_some_and(|t| t.index == test))
+            .expect("every test table is a target");
+        let graph = graph.select_target(project, &target.name)?;
+        let plan = prepare(&graph, project, exec);
+        for program in &target.test.as_ref().expect("a test table").programs {
+            let id = graph
+                .tasks
+                .iter()
+                .position(|t| t.outputs[0] == program.output)
+                .expect("the table's graph links every program");
+            text.push('\n');
+            text.push_str(&detail(&graph, &plan, id));
+        }
+        return Ok(text);
+    }
     if let Some(name) = arg.and_then(Path::to_str)
         && let Some(unit) = unit_index(project, name)
     {
@@ -126,6 +166,9 @@ pub fn explain_arg(
     match explain(&graph, &plan, path.as_deref(), &project.root, cwd) {
         Ok(detail) => {
             text.push_str(&detail);
+            if arg.is_none() {
+                test_listing(&mut text, project);
+            }
             Ok(text)
         }
         Err(ExplainError::UnknownTarget { target, known, .. }) => {
@@ -137,6 +180,7 @@ pub fn explain_arg(
                     .units
                     .iter()
                     .map(qualified_name)
+                    .chain(project.configured.tests.iter().map(|t| t.origin.clone()))
                     .collect(),
             })
         }
@@ -230,10 +274,10 @@ const VISIBLE_KEYS: &[&str] = &[
     "system",
 ];
 
-/// Every unit whose public compile interface `unit` sees: its direct
-/// dependencies, and what those export through public edges, the way
+/// Every unit whose public compile interface a unit with these dependencies
+/// sees: the dependencies, and what those export through public edges, the way
 /// `effective` collects them.
-fn exported_units(c: &Configured, unit: usize) -> Vec<usize> {
+fn exported_from(c: &Configured, deps: &[(String, Visibility)]) -> Vec<usize> {
     let index: HashMap<&str, usize> = c
         .units
         .iter()
@@ -261,7 +305,7 @@ fn exported_units(c: &Configured, unit: usize) -> Vec<usize> {
             }
         }
     }
-    for (name, _) in &c.units[unit].deps {
+    for (name, _) in deps {
         if let Some(&dep) = index.get(name.as_str()) {
             visit(c, &index, dep, &mut seen, &mut order);
         }
@@ -276,14 +320,107 @@ fn system_text(lib: &SystemLib) -> String {
     }
 }
 
-/// The merged configuration of one lib, bin or dependency for this platform
-/// and profile, with the table and key every value came from (spec 11).
+/// The index into `Configured::tests` of the table a user-typed name refers to:
+/// the full name (`scenes`, `engine/unit`) or the table as written
+/// (`test.scenes`, `lib.engine.test.unit`).
+pub fn test_index(project: &Project, name: &str) -> Option<usize> {
+    let tests = &project.configured.tests;
+    tests
+        .iter()
+        .position(|t| t.name == name)
+        .or_else(|| tests.iter().position(|t| t.origin == name))
+}
+
+/// The merged configuration of a test table. A scoped test also shows what it
+/// receives from its library, which is everything the library compiles with.
+fn explain_test_config(project: &Project, test: &TestUnit) -> String {
+    let c = &project.configured;
+    let mut out = String::new();
+    let kind = match &test.lib {
+        Some(lib) => format!("test, scoped to lib.{lib}"),
+        None => "test".to_string(),
+    };
+    let _ = writeln!(
+        out,
+        "{}  [{kind}]  {}  profile {}",
+        test.origin,
+        c.platform.triplet(),
+        c.profile
+    );
+    options_lines(&mut out, c);
+    merged_lines(&mut out, project, &test.unit);
+
+    out.push_str("  programs:\n");
+    for program in &test.programs {
+        let from = program
+            .entry
+            .as_ref()
+            .map_or("sources".to_string(), |e| slash(e));
+        let to = slash(&project.program_output_path(&program.name));
+        let _ = writeln!(out, "    {:<24} {from} -> {to}", program.name);
+    }
+    if !test.labels.is_empty() {
+        let _ = writeln!(out, "  labels = {}", test.labels.join(", "));
+    }
+    if !test.args.is_empty() {
+        let _ = writeln!(out, "  args = {}", test.args.join(" "));
+    }
+    if let Some(timeout) = test.timeout {
+        let _ = writeln!(out, "  timeout = {}s", timeout.as_secs_f64());
+    }
+
+    if let Some(lib_unit) = test.lib_unit {
+        let lib = &c.units[lib_unit];
+        let mut lines: Vec<String> = Vec::new();
+        for key in ["defines", "include", "flags", "link_flags", "system"] {
+            for vis in [Visibility::Private, Visibility::Public] {
+                for item in lib.merged.list(key, vis) {
+                    let label = format!("{key}: {}", item_text(project, lib, key, item));
+                    lines.push(origin_line(&label, item));
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "  from {} (full access; its objects are linked, not its {}):",
+            qualified_name(lib),
+            if lib.kind == UnitKind::SharedLib {
+                "shared library"
+            } else {
+                "archive"
+            }
+        );
+        for line in lines {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
+
+    let mut deps = test.unit.deps.clone();
+    if let Some(lib_unit) = test.lib_unit {
+        deps.extend(c.units[lib_unit].deps.iter().cloned());
+    }
+    from_exports(&mut out, project, exported_from(c, &deps));
+    out
+}
+
+/// The merged configuration of one lib, bin, dependency or test table for this
+/// platform and profile, with the table and key every value came from (spec 11).
 pub fn explain_config(project: &Project, name: &str) -> Result<String, ExplainError> {
     let c = &project.configured;
+    if unit_index(project, name).is_none()
+        && let Some(test) = test_index(project, name)
+    {
+        return Ok(explain_test_config(project, &c.tests[test]));
+    }
     let index = unit_index(project, name).ok_or_else(|| ExplainError::UnknownTarget {
         target: PathBuf::from(name),
         known: Vec::new(),
-        units: c.units.iter().map(qualified_name).collect(),
+        units: c
+            .units
+            .iter()
+            .map(qualified_name)
+            .chain(c.tests.iter().map(|t| t.origin.clone()))
+            .collect(),
     })?;
     let unit = &c.units[index];
     let is_dep = matches!(unit.kind, UnitKind::Dep(_));
@@ -304,18 +441,55 @@ pub fn explain_config(project: &Project, name: &str) -> Result<String, ExplainEr
         c.profile
     );
 
-    if !is_dep && !c.options.is_empty() {
-        out.push_str("  options:\n");
-        for (option, resolved) in &c.options {
-            let source = match resolved.source {
-                OptionSource::Cli => "--opt",
-                OptionSource::Cache => "cache",
-                OptionSource::Default => "default",
-            };
-            let _ = writeln!(out, "    {option} = {} ({source})", resolved.value);
+    if !is_dep {
+        options_lines(&mut out, c);
+    }
+    merged_lines(&mut out, project, unit);
+
+    if let Some(dep) = &unit.dep {
+        match &dep.source {
+            DepSource::Git { url, rev } => {
+                let _ = writeln!(out, "  source = git {url} @ {rev}");
+            }
+            DepSource::Path(path) => {
+                let _ = writeln!(out, "  source = path {}", slash(path));
+            }
+            DepSource::Host => {}
         }
+        if let Some(find) = &dep.find {
+            let _ = writeln!(out, "  find = {find}");
+        }
+        if !dep.expose.is_empty() {
+            let _ = writeln!(out, "  expose = {}", dep.expose.join(", "));
+        }
+        found_block(&mut out, project, index);
     }
 
+    if !is_dep {
+        from_exports(&mut out, project, exported_from(c, &unit.deps));
+    }
+    Ok(out)
+}
+
+/// The resolved options of the build.
+fn options_lines(out: &mut String, c: &Configured) {
+    if c.options.is_empty() {
+        return;
+    }
+    out.push_str("  options:\n");
+    for (option, resolved) in &c.options {
+        let source = match resolved.source {
+            OptionSource::Cli => "--opt",
+            OptionSource::Cache => "cache",
+            OptionSource::Default => "default",
+        };
+        let _ = writeln!(out, "    {option} = {} ({source})", resolved.value);
+    }
+}
+
+/// The list keys and scalars of a unit's merged settings, each with its origin.
+fn merged_lines(out: &mut String, project: &Project, unit: &Unit) {
+    let c = &project.configured;
     for key in LIST_ORDER {
         for vis in [Visibility::Private, Visibility::Public] {
             let items = unit.merged.list(key, vis);
@@ -367,30 +541,6 @@ pub fn explain_config(project: &Project, name: &str) -> Result<String, ExplainEr
             }
         }
     }
-
-    if let Some(dep) = &unit.dep {
-        match &dep.source {
-            DepSource::Git { url, rev } => {
-                let _ = writeln!(out, "  source = git {url} @ {rev}");
-            }
-            DepSource::Path(path) => {
-                let _ = writeln!(out, "  source = path {}", slash(path));
-            }
-            DepSource::Host => {}
-        }
-        if let Some(find) = &dep.find {
-            let _ = writeln!(out, "  find = {find}");
-        }
-        if !dep.expose.is_empty() {
-            let _ = writeln!(out, "  expose = {}", dep.expose.join(", "));
-        }
-        found_block(&mut out, project, index);
-    }
-
-    if !is_dep {
-        from_deps(&mut out, project, index);
-    }
-    Ok(out)
 }
 
 /// What a dependency's preparation found or built, which the manifest does not say.
@@ -442,12 +592,13 @@ fn found_block(out: &mut String, project: &Project, index: usize) {
     }
 }
 
-/// The public compile-side values that the dependencies pass on to this unit.
-fn from_deps(out: &mut String, project: &Project, index: usize) {
+/// The public compile-side values that the dependencies pass on to a unit:
+/// those of the units `exported` (see `exported_from`).
+fn from_exports(out: &mut String, project: &Project, exported: Vec<usize>) {
     let c = &project.configured;
     let mut lines: Vec<String> = Vec::new();
     let mut seen: HashSet<(&str, String)> = HashSet::new();
-    for dep_index in exported_units(c, index) {
+    for dep_index in exported {
         let dep = &c.units[dep_index];
         for key in ["defines", "include", "flags"] {
             for item in dep.merged.list(key, Visibility::Public) {
@@ -514,6 +665,7 @@ fn detail(graph: &Graph, plan: &BuildPlan, id: TaskId) -> String {
         TaskKind::Compile => "compile",
         TaskKind::Archive => "archive",
         TaskKind::Link => "link",
+        TaskKind::Copy => "copy",
     };
     let mut out = String::new();
     writeln!(

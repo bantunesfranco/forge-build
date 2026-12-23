@@ -244,10 +244,10 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         }
         Some(Commands::Compdb) => write_compdb(&mut project, &ProcessExecutor, printed)?,
         Some(Commands::Graph { target, dot }) => {
-            let mut graph: Graph = Graph::from_project(&project)?;
-            if let Some(name) = target.as_deref() {
-                graph = graph.select_target(&project, name)?;
-            }
+            let graph: Graph = match target.as_deref() {
+                Some(name) => Graph::with_tests(&project)?.select_target(&project, name)?,
+                None => Graph::from_project(&project)?,
+            };
             println!("{}", graph.render(dot));
         }
         Some(Commands::Clean { all }) => {
@@ -331,14 +331,16 @@ fn build_project(
     print_diagnostics(&project.diagnostics, &project.locations, printed);
     project.rebuild_targets()?;
 
-    let mut graph: Graph = Graph::from_project(project)?;
-    // An editor needs every file, whichever target is built.
-    if let Err(e) = compdb::write(project, &graph) {
+    // An editor needs every file, tests included, whichever target is built.
+    let all: Graph = Graph::with_tests(project)?;
+    if let Err(e) = compdb::write(project, &all) {
         eprintln!("warning: {e}");
     }
-    if let Some(name) = target {
-        graph = graph.select_target(project, name)?;
-    }
+    // Tests are only built when named (`forge build <test>`).
+    let graph = match target {
+        Some(name) => all.select_target(project, name)?,
+        None => Graph::from_project(project)?,
+    };
     build(project, &graph, &ProcessExecutor, opts)?;
     Ok(())
 }
@@ -442,7 +444,7 @@ fn write_compdb(
     }
     print_diagnostics(&project.diagnostics, &project.locations, printed);
 
-    let graph = Graph::from_project(project)?;
+    let graph = Graph::with_tests(project)?;
     let written = compdb::write(project, &graph)?;
     if written.is_empty() {
         println!("{} is up to date", compdb::FILE);

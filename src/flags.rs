@@ -11,7 +11,10 @@ use crate::config::{
     vocab::{Compiler, Os},
 };
 use crate::configure::{
-    model::{Configured, ProfileScalars, UnitKind, effective, linked_into_shared},
+    model::{
+        Configured, ProfileScalars, Settings, TestEffective, TestUnit, Unit, UnitKind, effective,
+        linked_into_shared,
+    },
     system_libs::SystemLib,
 };
 use crate::executor::path_arg;
@@ -189,9 +192,33 @@ pub fn compile_args(c: &Configured, unit: usize, lang: Lang) -> Result<Vec<Strin
             ));
         }
     };
+    let eff = effective(c, unit);
+    compile_args_for(c, u, &eff.compile, own, position_independent(c, unit), lang)
+}
+
+/// [`compile_args`] for a test table: every file of it compiles with these
+/// arguments. A test is a bin that is not in `units`, with what a scoped test
+/// gets from its library already merged into `eff.compile`; nothing of a test
+/// goes into a shared library.
+pub fn test_compile_args(
+    c: &Configured,
+    test: &TestUnit,
+    eff: &TestEffective,
+    lang: Lang,
+) -> Result<Vec<String>, ConfigError> {
+    compile_args_for(c, &test.unit, &eff.compile, true, false, lang)
+}
+
+fn compile_args_for(
+    c: &Configured,
+    u: &Unit,
+    compile: &Settings,
+    own: bool,
+    pic: bool,
+    lang: Lang,
+) -> Result<Vec<String>, ConfigError> {
     let compiler = c.platform.compiler;
     let msvc = msvc_like(compiler);
-    let eff = effective(c, unit);
     let scalars = &c.profile_scalars;
     let mut args: Vec<String> = Vec::new();
     args.extend(target_arg(c));
@@ -242,15 +269,15 @@ pub fn compile_args(c: &Configured, unit: usize, lang: Lang) -> Result<Vec<Strin
         args.extend(owned(lto_args(compiler)));
     }
     // Code that goes into a shared library is position-independent (spec 6.5).
-    if position_independent(c, unit) {
+    if pic {
         args.push("-fPIC".to_string());
     }
 
     let mut defines: Vec<Define> = if own { Vec::new() } else { profile_defines(c) };
-    push_unique(&mut defines, eff.compile.defines.iter().cloned());
+    push_unique(&mut defines, compile.defines.iter().cloned());
     args.extend(defines.iter().map(|d| define_arg(msvc, d)));
 
-    let (system, plain): (Vec<_>, Vec<_>) = eff.compile.include.iter().partition(|i| i.system);
+    let (system, plain): (Vec<_>, Vec<_>) = compile.include.iter().partition(|i| i.system);
     for inc in plain {
         let dir = path_arg(&inc.path);
         args.push(if msvc {
@@ -277,7 +304,7 @@ pub fn compile_args(c: &Configured, unit: usize, lang: Lang) -> Result<Vec<Strin
     } else {
         c.profile_settings.flags.clone()
     };
-    push_unique(&mut flags, eff.compile.flags.iter().cloned());
+    push_unique(&mut flags, compile.flags.iter().cloned());
     args.extend(flags);
     Ok(args)
 }
@@ -297,10 +324,68 @@ pub fn link_args(
     artifact: &dyn Fn(usize) -> PathBuf,
     external_libs: &[PathBuf],
 ) -> Vec<String> {
-    let compiler = c.platform.compiler;
-    let msvc = msvc_like(compiler);
     let eff = effective(c, unit);
     let u = &c.units[unit];
+    let inputs = LinkInputs {
+        units: &eff.link_units,
+        system: &eff.link_system,
+        flags: &eff.link_flags,
+        external: external_libs,
+        // `lib/` is one level up from `bin/`.
+        run_depth: 1,
+    };
+    let mut args = link_args_for(c, Some(unit), &inputs, artifact);
+    if c.platform.os == Os::Windows
+        && u.kind == UnitKind::Bin
+        && u.subsystem == Some(Subsystem::Windows)
+    {
+        args.extend(subsystem_args(c.platform.compiler));
+    }
+    args
+}
+
+/// [`link_args`] for one program of a test table: what follows its object
+/// files. `depth` is the number of components of the program's name, which is
+/// how many directories its file is below `build/<profile>/` (`scenes` is in
+/// `test/`, `engine/unit/pool` in `test/engine/unit/`), so the run paths find
+/// `lib/` from there.
+pub fn test_link_args(
+    c: &Configured,
+    eff: &TestEffective,
+    artifact: &dyn Fn(usize) -> PathBuf,
+    external_libs: &[PathBuf],
+    depth: usize,
+) -> Vec<String> {
+    let inputs = LinkInputs {
+        units: &eff.link_units,
+        system: &eff.link_system,
+        flags: &eff.link_flags,
+        external: external_libs,
+        run_depth: depth,
+    };
+    link_args_for(c, None, &inputs, artifact)
+}
+
+/// What a link takes in, besides the object files.
+struct LinkInputs<'a> {
+    units: &'a [usize],
+    system: &'a [SystemLib],
+    flags: &'a [String],
+    external: &'a [PathBuf],
+    /// How many directories the program's directory is below the one that
+    /// holds `lib/`.
+    run_depth: usize,
+}
+
+/// `shared` is the unit whose link makes a shared library, if it is one.
+fn link_args_for(
+    c: &Configured,
+    shared: Option<usize>,
+    inputs: &LinkInputs,
+    artifact: &dyn Fn(usize) -> PathBuf,
+) -> Vec<String> {
+    let compiler = c.platform.compiler;
+    let msvc = msvc_like(compiler);
     let mut args: Vec<String> = Vec::new();
     // clang-cl's link line is all linker options (after `/link`), where the
     // triple does not belong: `build::command_for` puts it before `/link`.
@@ -309,15 +394,17 @@ pub fn link_args(
         args.extend(sysroot_arg(c));
     }
 
-    args.extend(shared_link_args(c, unit, artifact));
+    if let Some(unit) = shared {
+        args.extend(shared_link_args(c, unit, artifact));
+    }
 
-    for lib in &eff.link_units {
+    for lib in inputs.units {
         args.push(path_arg(&artifact(*lib)));
     }
-    for lib in external_libs {
+    for lib in inputs.external {
         args.push(path_arg(lib));
     }
-    for lib in &eff.link_system {
+    for lib in inputs.system {
         match lib {
             SystemLib::Lib(n) if msvc => {
                 if n.to_ascii_lowercase().ends_with(".lib") {
@@ -335,7 +422,7 @@ pub fn link_args(
             }
         }
     }
-    args.extend(eff.link_flags.iter().cloned());
+    args.extend(inputs.flags.iter().cloned());
     if c.profile_scalars.lto {
         if msvc {
             // clang-cl links bitcode with lld, which needs no flag.
@@ -355,25 +442,23 @@ pub fn link_args(
     }
     // A program that reaches a shared library finds it from the build
     // directory (spec 6.5).
-    if reaches_shared(c, &eff.link_units) {
-        args.extend(run_path_args(c.platform.os));
-    }
-    if c.platform.os == Os::Windows
-        && u.kind == UnitKind::Bin
-        && u.subsystem == Some(Subsystem::Windows)
-    {
-        if msvc {
-            args.push("/SUBSYSTEM:WINDOWS".to_string());
-            args.push("/ENTRY:mainCRTStartup".to_string());
-        } else if compiler == Compiler::Clang {
-            // clang targets windows-msvc here and ignores `-mwindows`.
-            args.push("-Wl,/SUBSYSTEM:WINDOWS".to_string());
-            args.push("-Wl,/ENTRY:mainCRTStartup".to_string());
-        } else {
-            args.push("-mwindows".to_string());
-        }
+    if reaches_shared(c, inputs.units) {
+        args.extend(run_path_args(c.platform.os, inputs.run_depth));
     }
     args
+}
+
+/// The Windows GUI subsystem of a `bin` with `subsystem = "windows"`.
+fn subsystem_args(compiler: Compiler) -> Vec<String> {
+    let args: &[&str] = if msvc_like(compiler) {
+        &["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]
+    } else if compiler == Compiler::Clang {
+        // clang targets windows-msvc here and ignores `-mwindows`.
+        &["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/ENTRY:mainCRTStartup"]
+    } else {
+        &["-mwindows"]
+    };
+    owned(args).collect()
 }
 
 /// What makes the link produce a shared library: the library switch, its
@@ -418,12 +503,16 @@ fn reaches_shared(c: &Configured, link_units: &[usize]) -> bool {
 
 /// The run paths of spec 6.5, which are given literally (no shell is involved).
 /// Windows finds a DLL next to the executable and needs none.
-fn run_path_args(os: Os) -> Vec<String> {
-    let (up, here) = match os {
+///
+/// `depth` is how many directories up `lib/` is: 1 for a bin in `bin/`, more
+/// for a test program in `test/<directories>/`.
+fn run_path_args(os: Os, depth: usize) -> Vec<String> {
+    let here = match os {
         Os::Windows => return Vec::new(),
-        Os::Macos => ("@loader_path/../lib", "@loader_path"),
-        Os::Linux | Os::Bsd => ("$ORIGIN/../lib", "$ORIGIN"),
+        Os::Macos => "@loader_path",
+        Os::Linux | Os::Bsd => "$ORIGIN",
     };
+    let up = format!("{here}/{}lib", "../".repeat(depth));
     vec![format!("-Wl,-rpath,{up}"), format!("-Wl,-rpath,{here}")]
 }
 

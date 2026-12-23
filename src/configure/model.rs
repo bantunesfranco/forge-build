@@ -204,6 +204,10 @@ pub struct TestEffective {
     /// Libraries to link, like `Effective::link_units`, for the test's `deps`
     /// merged with the library's, each once. Never the tested library.
     pub link_units: Vec<usize>,
+    /// Every unit the link takes in, in `link_order` (nothing behind a shared
+    /// library): `link_units` and the prebuilt dependencies among them, whose
+    /// files `Project` looks up.
+    pub reach: Vec<usize>,
     /// System libraries of the test, the library and what their link reaches.
     pub link_system: Vec<SystemLib>,
     /// Raw link flags of the test, the library and what their link reaches.
@@ -523,7 +527,7 @@ pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
         push_unique(&mut link_system, &side.system);
         push_unique(&mut link_flags, &side.link_flags);
     }
-    for u in reach {
+    for &u in &reach {
         let reached = &c.units[u];
         if reached.kind == UnitKind::SharedLib {
             continue;
@@ -538,6 +542,7 @@ pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
         compile,
         link_objects: lib.filter(|(_, u)| has_objects(u.kind)).map(|(l, _)| l),
         link_units,
+        reach,
         link_system,
         link_flags,
     }

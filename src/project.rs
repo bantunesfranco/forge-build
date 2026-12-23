@@ -16,7 +16,10 @@ use crate::{
     },
     configure::{
         configure,
-        model::{Configured, Invocation, UnitKind, effective, link_reach},
+        model::{
+            Configured, Invocation, TestEffective, TestUnit, UnitKind, effective, link_reach,
+            test_effective,
+        },
         options::{cache_path, load_cache},
     },
     deps::{Phase, Prepared, prepare_all, reached},
@@ -59,13 +62,20 @@ pub enum BuildTargetKind {
     Binary,
     /// A header-only library: nothing to compile, archive or link.
     Interface,
+    /// A test table: one compile set, one linked program for each of its
+    /// programs (`BuildTarget::test`). Not part of a plain `forge build`.
+    Test,
 }
+
+/// `BuildTarget::unit` of a test table, which is not one of the units.
+pub const NO_UNIT: usize = usize::MAX;
 
 #[derive(Clone, Debug)]
 pub struct BuildTarget {
+    /// A test table's full name (`scenes`, `engine/unit`).
     pub name: String,
     pub kind: BuildTargetKind,
-    /// Index into `Project::configured.units`.
+    /// Index into `Project::configured.units`; `NO_UNIT` for a test table.
     pub unit: usize,
     /// Relative to `root`, sorted.
     pub sources: Vec<PathBuf>,
@@ -81,6 +91,51 @@ pub struct BuildTarget {
     pub link_inputs: Vec<PathBuf>,
     /// The static- and shared-library targets that get linked, in link order.
     pub deps: Vec<String>,
+    /// What only a test table has.
+    pub test: Option<TestTarget>,
+}
+
+/// The build side of a test table: `BuildTarget::sources` is `shared_sources`
+/// and the programs' entry files, each compiled once, with the one set of
+/// compile arguments of the table.
+#[derive(Clone, Debug)]
+pub struct TestTarget {
+    /// Index into `Project::configured.tests`.
+    pub index: usize,
+    /// The library (a unit index) whose object files every program links
+    /// instead of its archive or shared library: a scoped test's library.
+    pub lib_objects: Option<usize>,
+    /// The table's `sources`, linked into every program.
+    pub shared_sources: Vec<PathBuf>,
+    pub programs: Vec<ProgramTarget>,
+    /// Shared libraries (unit indices) that the programs load at run time and
+    /// that a Windows program finds only next to itself, so they are copied
+    /// there. Empty elsewhere (the programs get run paths).
+    pub runtime_dlls: Vec<usize>,
+}
+
+/// One program of a test table.
+#[derive(Clone, Debug)]
+pub struct ProgramTarget {
+    /// `engine/unit/pool`: also its place below `build/<profile>/test/`.
+    pub name: String,
+    /// Its own source file; `None` when the table's `sources` are the program.
+    pub entry: Option<PathBuf>,
+    /// Relative to `root`.
+    pub output: PathBuf,
+    /// What follows the object files on its link line.
+    pub link: Vec<String>,
+}
+
+impl BuildTarget {
+    /// The directory name below `obj/` and `dep/`, which keeps a test table
+    /// apart from a lib or bin that has the same name.
+    pub fn group(&self) -> String {
+        match self.kind {
+            BuildTargetKind::Test => format!("test/{}", self.name),
+            _ => self.name.clone(),
+        }
+    }
 }
 
 impl Project {
@@ -333,6 +388,47 @@ impl Project {
                     .into_iter()
                     .map(|u| c.units[u].name.clone())
                     .collect(),
+                test: None,
+            });
+        }
+        let test_effectives: Vec<TestEffective> =
+            c.tests.iter().map(|t| test_effective(c, t)).collect();
+        for (index, test) in c.tests.iter().enumerate() {
+            let eff = &test_effectives[index];
+            let mut sources: Vec<PathBuf> = test.unit.sources.clone();
+            sources.extend(test.programs.iter().filter_map(|p| p.entry.clone()));
+            sources.sort();
+            sources.dedup();
+            targets.push(BuildTarget {
+                name: test.name.clone(),
+                kind: BuildTargetKind::Test,
+                unit: NO_UNIT,
+                sources,
+                compile_c: Vec::new(),
+                compile_cxx: Vec::new(),
+                link: Vec::new(),
+                link_inputs: Vec::new(),
+                deps: eff
+                    .link_units
+                    .iter()
+                    .map(|&u| c.units[u].name.clone())
+                    .collect(),
+                test: Some(TestTarget {
+                    index,
+                    lib_objects: eff.link_objects,
+                    shared_sources: test.unit.sources.clone(),
+                    programs: test
+                        .programs
+                        .iter()
+                        .map(|p| ProgramTarget {
+                            name: p.name.clone(),
+                            entry: p.entry.clone(),
+                            output: self.program_output_path(&p.name),
+                            link: Vec::new(),
+                        })
+                        .collect(),
+                    runtime_dlls: self.runtime_dlls(eff),
+                }),
             });
         }
 
@@ -348,19 +444,27 @@ impl Project {
         };
         let mut filled = Vec::new();
         for target in &targets {
+            let test = target
+                .test
+                .as_ref()
+                .map(|t| (&c.tests[t.index], &test_effectives[t.index]));
             let has_lang = |lang| {
                 target
                     .sources
                     .iter()
                     .any(|s| Lang::from_path(s) == Some(lang))
             };
+            let compile = |lang| match test {
+                Some((t, eff)) => flags::test_compile_args(c, t, eff, lang),
+                None => flags::compile_args(c, target.unit, lang),
+            };
             let compile_c = if has_lang(Lang::C) {
-                flags::compile_args(c, target.unit, Lang::C)?
+                compile(Lang::C)?
             } else {
                 Vec::new()
             };
             let compile_cxx = if has_lang(Lang::Cxx) {
-                flags::compile_args(c, target.unit, Lang::Cxx)?
+                compile(Lang::Cxx)?
             } else {
                 Vec::new()
             };
@@ -368,34 +472,80 @@ impl Project {
                 target.kind,
                 BuildTargetKind::Binary | BuildTargetKind::SharedLibrary
             );
-            let external = if linked {
-                self.external_libs(target.unit)
-            } else {
-                Vec::new()
+            let external = match test {
+                Some((_, eff)) => self.external_libs_of(&eff.reach),
+                None if linked => self.external_libs_of(&link_reach(c, target.unit)),
+                None => Vec::new(),
             };
             let link = if linked {
                 flags::link_args(c, target.unit, &artifact, &external)
             } else {
                 Vec::new()
             };
-            filled.push((compile_c, compile_cxx, link, external));
+            // Every program has its own run path, as its directory has its
+            // own depth below the build directory.
+            let program_links: Vec<Vec<String>> = match (test, &target.test) {
+                (Some((_, eff)), Some(tt)) => tt
+                    .programs
+                    .iter()
+                    .map(|p| {
+                        flags::test_link_args(
+                            c,
+                            eff,
+                            &artifact,
+                            &external,
+                            p.name.split('/').count(),
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            filled.push((compile_c, compile_cxx, link, external, program_links));
         }
-        for (target, (compile_c, compile_cxx, link, external)) in targets.iter_mut().zip(filled) {
+        for (target, (compile_c, compile_cxx, link, external, program_links)) in
+            targets.iter_mut().zip(filled)
+        {
             target.compile_c = compile_c;
             target.compile_cxx = compile_cxx;
             target.link = link;
             target.link_inputs = external;
+            if let Some(test) = target.test.as_mut() {
+                for (program, link) in test.programs.iter_mut().zip(program_links) {
+                    program.link = link;
+                }
+            }
         }
         Ok(targets)
     }
 
-    /// The library files of every prebuilt dependency that `unit`'s link
-    /// reaches (not those behind a shared library), consumers first and each
-    /// once. They are linked, not built here.
-    fn external_libs(&self, unit: usize) -> Vec<PathBuf> {
+    /// The shared libraries a test's programs load at run time on Windows,
+    /// which finds a DLL only next to the program or on `PATH`: the ones the
+    /// link names and the ones those load in turn.
+    fn runtime_dlls(&self, eff: &TestEffective) -> Vec<usize> {
+        if self.platform.os != Os::Windows {
+            return Vec::new();
+        }
+        let c = &self.configured;
+        let mut dlls: Vec<usize> = Vec::new();
+        let mut todo: Vec<usize> = eff.link_units.clone();
+        while let Some(unit) = todo.pop() {
+            if c.units[unit].kind != UnitKind::SharedLib || dlls.contains(&unit) {
+                continue;
+            }
+            dlls.push(unit);
+            todo.extend(effective(c, unit).link_units);
+        }
+        dlls.sort_by_key(|u| c.link_order.iter().position(|x| x == u));
+        dlls
+    }
+
+    /// The library files of every prebuilt dependency among `reach` (the units
+    /// a link takes in), consumers first and each once. They are linked, not
+    /// built here.
+    fn external_libs_of(&self, reach: &[usize]) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = Vec::new();
-        for dep in link_reach(&self.configured, unit) {
-            for file in self.prepared.get(&dep).map_or(&[][..], |p| &p.lib_files) {
+        for dep in reach {
+            for file in self.prepared.get(dep).map_or(&[][..], |p| &p.lib_files) {
                 if !files.contains(file) {
                     files.push(file.clone());
                 }
@@ -437,12 +587,20 @@ impl Project {
         if src.components().all(normal) {
             return src.to_path_buf();
         }
-        let base = self
-            .configured
-            .units
-            .iter()
-            .find(|u| u.name == target)
-            .map(|u| u.base_dir.as_path());
+        let test = target.strip_prefix("test/").and_then(|name| {
+            self.configured
+                .tests
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| t.unit.base_dir.as_path())
+        });
+        let base = test.or_else(|| {
+            self.configured
+                .units
+                .iter()
+                .find(|u| u.name == target)
+                .map(|u| u.base_dir.as_path())
+        });
         if let Some(base) = base
             && let Ok(rel) = self.root.join(src).strip_prefix(base)
             && rel.components().all(normal)
@@ -452,20 +610,43 @@ impl Project {
         src.components().filter(|c| normal(*c)).collect()
     }
 
+    /// Where the objects of `group` (`BuildTarget::group`) go.
+    pub fn target_object_dir(&self, group: &str) -> PathBuf {
+        slashed(self.build_dir().join("obj"), group)
+    }
+
     pub fn target_object_path(&self, target: &str, src: &Path) -> PathBuf {
         let mut name = self.output_stem(target, src).into_os_string();
         name.push(if self.uses_msvc() { ".obj" } else { ".o" });
-        self.build_dir().join("obj").join(target).join(name)
+        self.target_object_dir(target).join(name)
     }
 
     pub fn target_depfile_path(&self, target: &str, src: &Path) -> PathBuf {
         let mut name = self.output_stem(target, src).into_os_string();
         name.push(if self.uses_msvc() { ".obj." } else { ".o." });
         name.push(self.depfile_format().extension());
-        self.build_dir().join("dep").join(target).join(name)
+        slashed(self.build_dir().join("dep"), target).join(name)
     }
 
+    /// A test program: `build/<profile>/test/<program name>` and the
+    /// platform's executable suffix.
+    pub fn program_output_path(&self, program: &str) -> PathBuf {
+        let name =
+            if self.platform.os == Os::Windows && !program.to_ascii_lowercase().ends_with(".exe") {
+                format!("{program}.exe")
+            } else {
+                program.to_string()
+            };
+        slashed(self.build_dir().join("test"), &name)
+    }
+
+    /// The file a target is known by: for a test table, where a program named
+    /// like the table goes (only a table without `programs` has a file there;
+    /// see `TestTarget::programs` for the others).
     pub fn target_output_path(&self, target: &BuildTarget) -> PathBuf {
+        if target.kind == BuildTargetKind::Test {
+            return self.program_output_path(&target.name);
+        }
         let output = &self.configured.units[target.unit].output;
         match target.kind {
             BuildTargetKind::Binary => {
@@ -488,6 +669,7 @@ impl Project {
                 self.build_dir().join(dir).join(name)
             }
             // An interface library has no file; this is where its archive would be.
+            BuildTargetKind::Test => unreachable!("handled above"),
             BuildTargetKind::StaticLibrary | BuildTargetKind::Interface => {
                 self.build_dir().join("lib").join(if self.uses_msvc() {
                     format!("{output}.lib")
@@ -517,6 +699,11 @@ impl Project {
     }
 }
 
+/// `base` with the `/`-separated `rel` below it, one path component each.
+fn slashed(base: PathBuf, rel: &str) -> PathBuf {
+    rel.split('/').fold(base, |path, part| path.join(part))
+}
+
 fn family_mismatch(toolchains: &Toolchains, c: Compiler, platform: Compiler) -> ConfigError {
     ConfigError::invalid(
         "compiler",
@@ -534,13 +721,23 @@ fn check_platform(platform: &Platform) -> Result<(), ConfigError> {
     check_combination(platform).map_err(|m| ConfigError::invalid("compiler", m))
 }
 
-/// Whether any lib or bin has a source of this language.
+/// Whether any lib, bin or test has a source of this language.
 fn any_source(c: &Configured, lang: Lang) -> bool {
-    c.units
+    let units = c
+        .units
         .iter()
         .filter(|u| matches!(u.kind, UnitKind::Lib | UnitKind::SharedLib | UnitKind::Bin))
-        .flat_map(|u| &u.sources)
-        .any(|s| Lang::from_path(s) == Some(lang))
+        .flat_map(|u| &u.sources);
+    let tests = c.tests.iter().flat_map(test_files);
+    units.chain(tests).any(|s| Lang::from_path(s) == Some(lang))
+}
+
+/// Every file a test table compiles: its `sources` and its programs' files.
+fn test_files(t: &TestUnit) -> impl Iterator<Item = &PathBuf> {
+    t.unit
+        .sources
+        .iter()
+        .chain(t.programs.iter().filter_map(|p| p.entry.as_ref()))
 }
 
 /// A language that appears in the sources needs its standard.
@@ -559,6 +756,23 @@ fn check_standards(c: &Configured) -> Result<(), ConfigError> {
                 continue;
             };
             if std.is_none() {
+                return Err(ConfigError::invalid(
+                    format!("workspace.{key}"),
+                    format!(
+                        "{} source `{}` found, but no {} standard is set; set `{key}` in [workspace]",
+                        lang.name(),
+                        src.display(),
+                        lang.name()
+                    ),
+                ));
+            }
+        }
+    }
+    for test in &c.tests {
+        for (lang, key, std) in [(Lang::C, "c", &c.c_std), (Lang::Cxx, "cxx", &c.cxx_std)] {
+            if let Some(src) = test_files(test).find(|s| Lang::from_path(s) == Some(lang))
+                && std.is_none()
+            {
                 return Err(ConfigError::invalid(
                     format!("workspace.{key}"),
                     format!(

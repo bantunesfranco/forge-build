@@ -72,6 +72,9 @@ pub enum BuildError {
     SaveDb { path: PathBuf, source: io::Error },
 }
 
+/// The `program` of a copy task's command: not run by anything.
+const COPY_PROGRAM: &str = "forge-copy";
+
 /// The command for a task. A compile takes its target's arguments for the
 /// source's language; a link uses the C++ driver if any object is C++.
 pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
@@ -148,7 +151,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 // One PDB directory per target and build dir, so /Zi never
                 // writes `vc140.pdb` into the project root. The trailing
                 // separator makes it a directory.
-                let pdb_dir = project.build_dir().join("obj").join(&target.name);
+                let pdb_dir = project.target_object_dir(&target.group());
                 args.push(format!(
                     "/Fd{}{}",
                     path_arg(&pdb_dir),
@@ -176,8 +179,23 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 env: vec![],
             }
         }
+        // Forge copies the file itself; this is only what the task's
+        // fingerprint is made of.
+        TaskKind::Copy => CommandSpec {
+            program: COPY_PROGRAM.to_string(),
+            args: vec![path_arg(&task.inputs[0]), out],
+            cwd,
+            env: vec![],
+        },
         TaskKind::Link => {
             let mut args: Vec<String> = objects().collect();
+            // A test program has its own link arguments (its run path).
+            let link = target
+                .test
+                .iter()
+                .flat_map(|t| &t.programs)
+                .find(|p| p.output == task.outputs[0])
+                .map_or(&target.link, |p| &p.link);
             if msvc {
                 // clang-cl picks its target before the linker options start.
                 args.extend(flags::target_arg(&project.configured));
@@ -188,10 +206,10 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 args.push("/nologo".to_string());
                 args.push("/link".to_string());
                 args.push("/Brepro".to_string());
-                args.extend(target.link.iter().cloned());
+                args.extend(link.iter().cloned());
                 args.push(format!("/OUT:{out}"));
             } else {
-                args.extend(target.link.iter().cloned());
+                args.extend(link.iter().cloned());
                 if clang_windows {
                     args.push("-Wl,/Brepro".to_string());
                 } else if mingw {
@@ -217,6 +235,23 @@ fn is_llvm_lib(archiver: &str) -> bool {
         .file_stem()
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.to_ascii_lowercase().starts_with("llvm-lib"))
+}
+
+/// What a copy task does. The destination is replaced (a read-only or running
+/// copy cannot be, which is an error like any other task's).
+fn copy_file(from: &Path, to: &Path) -> io::Result<Outcome> {
+    match fs::copy(from, to) {
+        Ok(_) => Ok(Outcome {
+            code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
+        Err(e) => Ok(Outcome {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: format!("cannot copy {} to {}: {e}\n", from.display(), to.display()),
+        }),
+    }
 }
 
 /// `cl` and `lib` are only on the PATH of a Developer Command Prompt, and forge
@@ -435,6 +470,9 @@ pub fn build(
                     TaskKind::Link => opts
                         .progress
                         .line(format_args!("Linking {}", out.display())),
+                    TaskKind::Copy => opts
+                        .progress
+                        .line(format_args!("Copying {}", out.display())),
                 }
                 if opts.verbose {
                     opts.progress.line(format_args!("  reason: {}", dirty[&id]));
@@ -450,10 +488,15 @@ pub fn build(
 
                 let spec = specs[id].clone();
                 let tx = tx.clone();
+                let copy = (task.kind == TaskKind::Copy)
+                    .then(|| (root.join(&task.inputs[0]), root.join(out)));
                 s.spawn(move || {
                     let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exec.run(&spec)))
-                            .unwrap_or_else(|_| Err(io::Error::other("executor panicked")));
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &copy {
+                            Some((from, to)) => copy_file(from, to),
+                            None => exec.run(&spec),
+                        }))
+                        .unwrap_or_else(|_| Err(io::Error::other("executor panicked")));
                     let _ = tx.send((id, result));
                 });
                 running += 1;
@@ -559,14 +602,19 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
         .collect();
     // one identity per distinct compiler program (C and C++ may differ)
     let mut identities: std::collections::HashMap<&str, String> = Default::default();
-    for spec in &specs {
+    for spec in specs.iter().filter(|s| s.program != COPY_PROGRAM) {
         identities
             .entry(spec.program.as_str())
             .or_insert_with(|| fingerprint::compiler_identity(exec, &spec.program, &project.root));
     }
     let hashes: Vec<[u8; 32]> = specs
         .iter()
-        .map(|s| fingerprint::command_hash(s, &identities[s.program.as_str()]))
+        .map(|s| {
+            let identity = identities
+                .get(s.program.as_str())
+                .map_or("", String::as_str);
+            fingerprint::command_hash(s, identity)
+        })
         .collect();
 
     let snapshot = database::states(&project.root, planner::tracked_paths(graph, &db).iter());
