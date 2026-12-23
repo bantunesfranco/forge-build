@@ -9,12 +9,13 @@
 //! rest of the run. Nothing here returns an error to the caller.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -23,11 +24,14 @@ use std::{
 /// How many run directories stay in `logs/`.
 pub const KEEP_RUNS: usize = 5;
 
+/// The directory of the dependency logs, in the run directory.
+const DEPS_DIR: &str = "deps";
+
 /// How many `-N` suffixes are tried before giving up on a second's name.
 const MAX_SUFFIX: u32 = 10_000;
 
 /// What `build.log` says about the run before the first entry. The forge
-/// version and the start time are filled in by [`RunLog::start`].
+/// version and the start time are filled in by [`RunLog::attach`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunHeader {
     /// The command line as the user typed it.
@@ -131,11 +135,60 @@ pub struct TimingRow {
 
 type Sink = Box<dyn Write + Send>;
 
+/// One thing to write, kept while the log has no directory yet.
+enum Item {
+    /// A block of text for `build.log`.
+    Entry(String),
+    /// A finished `timings.tsv` line.
+    Timing(String),
+    /// Text for the end of a named file of the run directory.
+    File { name: String, text: String },
+    /// A whole file of `deps/`.
+    Dep { file: String, text: String },
+}
+
 struct State {
     build: Sink,
     timings: Sink,
     /// Files made by [`RunLog::append_file`], by name.
     files: BTreeMap<String, File>,
+}
+
+impl State {
+    fn write(&mut self, dir: &Path, item: Item) -> io::Result<()> {
+        match item {
+            Item::Entry(text) => {
+                self.build.write_all(text.as_bytes())?;
+                if !text.ends_with('\n') {
+                    self.build.write_all(b"\n")?;
+                }
+                self.build.flush()
+            }
+            Item::Timing(line) => {
+                self.timings.write_all(line.as_bytes())?;
+                self.timings.flush()
+            }
+            Item::File { name, text } => {
+                let file = match self.files.entry(name) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let file = open_append(&dir.join(e.key()))?;
+                        e.insert(file)
+                    }
+                };
+                file.write_all(text.as_bytes())?;
+                if !text.ends_with('\n') {
+                    file.write_all(b"\n")?;
+                }
+                Ok(())
+            }
+            Item::Dep { file, text } => {
+                let deps = dir.join(DEPS_DIR);
+                fs::create_dir_all(&deps)?;
+                fs::write(deps.join(file), text)
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -147,34 +200,119 @@ struct Inner {
     warnings: std::sync::atomic::AtomicUsize,
 }
 
-/// The log of one run. All methods take `&self` and may be called from
-/// several threads.
-pub struct RunLog {
-    started: Instant,
-    inner: Option<Inner>,
-}
-
-impl RunLog {
-    /// A log that records nothing, for commands that don't log and for tests.
-    pub fn disabled() -> RunLog {
-        RunLog {
-            started: Instant::now(),
-            inner: None,
+impl Inner {
+    fn new(dir: PathBuf, build: Sink, timings: Sink) -> Inner {
+        Inner {
+            dir,
+            state: Mutex::new(State {
+                build,
+                timings,
+                files: BTreeMap::new(),
+            }),
+            disabled: AtomicBool::new(false),
+            #[cfg(test)]
+            warnings: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    /// Creates the run directory below `<build_dir>/logs/`, writes the header
-    /// and prunes old runs. If that fails, warns once and returns a disabled
-    /// log.
-    pub fn start(build_dir: &Path, header: RunHeader) -> RunLog {
-        let started = Instant::now();
+    fn live(&self) -> bool {
+        !self.disabled.load(Ordering::Acquire)
+    }
+
+    fn write(&self, item: Item) {
+        if !self.live() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another thread may have failed while this one waited for the lock.
+        if !self.live() {
+            return;
+        }
+        if let Err(e) = state.write(&self.dir, item) {
+            self.fail(&e);
+        }
+    }
+
+    /// Warns (the first time only) and turns the log off.
+    fn fail(&self, err: &io::Error) {
+        if !self.disabled.swap(true, Ordering::AcqRel) {
+            #[cfg(test)]
+            self.warnings.fetch_add(1, Ordering::Relaxed);
+            warn(&self.dir, err);
+        }
+    }
+}
+
+/// The log of one run. All methods take `&self` and may be called from
+/// several threads.
+///
+/// A log is made [`pending`](RunLog::pending) as soon as the command starts,
+/// before the build directory is known: what is recorded until
+/// [`attach`](RunLog::attach) is kept in memory and written, in order, once the
+/// run directory exists. A log that is never attached writes nothing.
+pub struct RunLog {
+    started: Instant,
+    /// The wall-clock time of `started`, in seconds since the epoch: it names
+    /// the run directory and is the header's start time.
+    started_secs: u64,
+    /// What was recorded before `attach`. `None` for a log that is disabled,
+    /// attached or failed to attach.
+    pending: Mutex<Option<Vec<Item>>>,
+    /// Set once by `attach`, while `pending` is held.
+    inner: OnceLock<Inner>,
+    /// The log of the dependency step that failed, for the closing note.
+    failed_step: Mutex<Option<PathBuf>>,
+}
+
+impl fmt::Debug for RunLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunLog").finish_non_exhaustive()
+    }
+}
+
+impl RunLog {
+    fn new(started_secs: u64, pending: bool) -> RunLog {
+        RunLog {
+            started: Instant::now(),
+            started_secs,
+            pending: Mutex::new(pending.then(Vec::new)),
+            inner: OnceLock::new(),
+            failed_step: Mutex::new(None),
+        }
+    }
+
+    /// A log that records nothing, for commands that don't log and for tests.
+    pub fn disabled() -> RunLog {
+        RunLog::new(0, false)
+    }
+
+    /// A log that has no directory yet. Its clock starts now, and the run is
+    /// named after this moment.
+    pub fn pending() -> RunLog {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        RunLog::start_at(build_dir, header, started, secs)
+        RunLog::new(secs, true)
     }
 
-    fn start_at(build_dir: &Path, header: RunHeader, started: Instant, secs: u64) -> RunLog {
+    /// Makes a pending log and attaches it to `build_dir`.
+    pub fn start(build_dir: &Path, header: RunHeader) -> RunLog {
+        let log = RunLog::pending();
+        log.attach(build_dir, header);
+        log
+    }
+
+    /// Creates the run directory below `<build_dir>/logs/`, writes the header,
+    /// then what was recorded so far, and prunes old runs; from here on
+    /// everything is written as it comes. If that fails, warns once and the log
+    /// turns into a no-op. Does nothing to a log that is disabled or already
+    /// attached.
+    pub fn attach(&self, build_dir: &Path, header: RunHeader) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(buffered) = pending.take() else {
+            return;
+        };
+        let secs = self.started_secs;
         let logs = build_dir.join("logs");
         let opened = (|| -> io::Result<(PathBuf, Sink, Sink)> {
             fs::create_dir_all(&logs)?;
@@ -188,47 +326,37 @@ impl RunLog {
         match opened {
             Ok((dir, build, timings)) => {
                 prune(&logs, KEEP_RUNS, &dir);
-                RunLog::with_sinks(started, dir, build, timings)
-            }
-            Err(e) => {
-                warn(&logs, &e);
-                RunLog {
-                    started,
-                    inner: None,
+                let inner = Inner::new(dir, build, timings);
+                for item in buffered {
+                    inner.write(item);
                 }
+                // `pending` is held, so nothing sets it in between.
+                let _ = self.inner.set(inner);
             }
+            Err(e) => warn(&logs, &e),
         }
     }
 
+    #[cfg(test)]
     fn with_sinks(started: Instant, dir: PathBuf, build: Sink, timings: Sink) -> RunLog {
-        RunLog {
-            started,
-            inner: Some(Inner {
-                dir,
-                state: Mutex::new(State {
-                    build,
-                    timings,
-                    files: BTreeMap::new(),
-                }),
-                disabled: AtomicBool::new(false),
-                #[cfg(test)]
-                warnings: std::sync::atomic::AtomicUsize::new(0),
-            }),
-        }
+        let mut log = RunLog::new(0, false);
+        log.started = started;
+        let _ = log.inner.set(Inner::new(dir, build, timings));
+        log
     }
 
-    /// The run directory, or `None` if logging is off (so a message never
-    /// points at a log that isn't there).
+    /// The run directory, or `None` if the log is off or not attached yet (so
+    /// a message never points at a log that isn't there).
     pub fn dir(&self) -> Option<&Path> {
         self.live().map(|i| i.dir.as_path())
     }
 
-    /// The path of this run's `build.log`, or `None` if logging is off.
+    /// The path of this run's `build.log`, or `None` if there is no log.
     pub fn build_log_path(&self) -> Option<PathBuf> {
         self.dir().map(|d| d.join("build.log"))
     }
 
-    /// Milliseconds since the run started, for [`TimingRow::start_ms`].
+    /// Milliseconds since the log was made, for [`TimingRow::start_ms`].
     pub fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -236,101 +364,84 @@ impl RunLog {
     /// Appends a block of text to `build.log`; a newline is added if the text
     /// doesn't end with one.
     pub fn entry(&self, text: &str) {
-        self.write(|s| {
-            s.build.write_all(text.as_bytes())?;
-            if !text.ends_with('\n') {
-                s.build.write_all(b"\n")?;
-            }
-            s.build.flush()
-        });
+        self.record(Item::Entry(text.to_string()));
     }
 
     /// Appends one row to `timings.tsv`.
     pub fn timing(&self, row: TimingRow) {
-        let line = timing_line(&row);
-        self.write(|s| {
-            s.timings.write_all(line.as_bytes())?;
-            s.timings.flush()
-        });
+        self.record(Item::Timing(timing_line(&row)));
     }
 
     /// Appends `text` to the file `name` in the run directory (`test.log`),
     /// creating it first. A newline is added if the text doesn't end with one.
     pub fn append_file(&self, name: &str, text: &str) {
-        let Some(dir) = self.dir() else { return };
-        let name = sanitize_file_name(name);
-        self.write(|s| {
-            let file = match s.files.entry(name.clone()) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(open_append(&dir.join(&name))?)
-                }
-            };
-            file.write_all(text.as_bytes())?;
-            if !text.ends_with('\n') {
-                file.write_all(b"\n")?;
-            }
-            Ok(())
+        self.record(Item::File {
+            name: sanitize_file_name(name),
+            text: text.to_string(),
         });
     }
 
-    /// Where the log of `step` (`configure`, `build`, `probe`) of dependency
-    /// `name` goes, or `None` if logging is off. `name` and `step` are made
-    /// safe for a file name.
-    pub fn dep_log_path(&self, name: &str, step: &str) -> Option<PathBuf> {
-        let dir = self.dir()?;
-        Some(dir.join("deps").join(format!(
-            "{}-{}.log",
-            sanitize_file_name(name),
-            sanitize_file_name(step)
-        )))
+    /// The name of the log of `step` (`configure`, `build`, `probe`) of
+    /// dependency `name`, relative to the run directory, as `build.log` names
+    /// it. `name` and `step` are made safe for a file name.
+    pub fn dep_log_name(&self, name: &str, step: &str) -> String {
+        format!("{DEPS_DIR}/{}", dep_file_name(name, step))
     }
 
-    /// Creates (or truncates) the dependency log file and returns it for the
-    /// caller to write to, or `None` if logging is off or the file can't be
-    /// created (which warns once and turns logging off).
-    pub fn dep_log(&self, name: &str, step: &str) -> Option<File> {
-        let path = self.dep_log_path(name, step)?;
-        let inner = self.inner.as_ref()?;
-        let made = (|| {
-            fs::create_dir_all(path.parent().unwrap_or(&inner.dir))?;
-            File::create(&path)
-        })();
-        match made {
-            Ok(f) => Some(f),
-            Err(e) => {
-                inner.fail(&e);
-                None
-            }
-        }
+    /// Where the log of `step` of dependency `name` is, or `None` if there is
+    /// no run directory (the log is off, or not attached yet).
+    pub fn dep_log_path(&self, name: &str, step: &str) -> Option<PathBuf> {
+        Some(self.dir()?.join(DEPS_DIR).join(dep_file_name(name, step)))
+    }
+
+    /// Writes `text` as the log of `step` of dependency `name`, replacing an
+    /// earlier one, and returns where it went. That is `None` if logging is
+    /// off or the file cannot be written (which warns once and turns logging
+    /// off), and while the log is pending: the file is written on attach.
+    pub fn dep_output(&self, name: &str, step: &str, text: &str) -> Option<PathBuf> {
+        self.record(Item::Dep {
+            file: dep_file_name(name, step),
+            text: text.to_string(),
+        });
+        self.dep_log_path(name, step)
+    }
+
+    /// Remembers the log of the dependency step that failed, which the closing
+    /// note names instead of `build.log`.
+    pub fn note_failed_step(&self, log: PathBuf) {
+        *self
+            .failed_step
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(log);
+    }
+
+    /// The log of the failed dependency step, if one was noted and logging is
+    /// still on.
+    pub fn failed_step_log(&self) -> Option<PathBuf> {
+        self.dir()?;
+        self.failed_step
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn live(&self) -> Option<&Inner> {
-        self.inner
-            .as_ref()
-            .filter(|i| !i.disabled.load(Ordering::Acquire))
+        self.inner.get().filter(|i| i.live())
     }
 
-    fn write(&self, f: impl FnOnce(&mut State) -> io::Result<()>) {
-        let Some(inner) = self.live() else { return };
-        let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // Another thread may have failed while this one waited for the lock.
-        if inner.disabled.load(Ordering::Acquire) {
-            return;
+    /// Writes `item`, or keeps it if the log is pending.
+    fn record(&self, item: Item) {
+        if let Some(inner) = self.inner.get() {
+            return inner.write(item);
         }
-        if let Err(e) = f(&mut state) {
-            inner.fail(&e);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        // `attach` may have finished while this waited for the lock.
+        if let Some(inner) = self.inner.get() {
+            drop(pending);
+            return inner.write(item);
         }
-    }
-}
-
-impl Inner {
-    /// Warns (the first time only) and turns the log off.
-    fn fail(&self, err: &io::Error) {
-        if !self.disabled.swap(true, Ordering::AcqRel) {
-            #[cfg(test)]
-            self.warnings.fetch_add(1, Ordering::Relaxed);
-            warn(&self.dir, err);
+        if let Some(buffer) = pending.as_mut() {
+            buffer.push(item);
         }
     }
 }
@@ -340,6 +451,15 @@ fn warn(dir: &Path, err: &io::Error) {
         "warning: cannot write build logs in {}: {err}; continuing without them",
         dir.display()
     );
+}
+
+/// `<name>-<step>.log`, both parts made safe for a file name.
+fn dep_file_name(name: &str, step: &str) -> String {
+    format!(
+        "{}-{}.log",
+        sanitize_file_name(name),
+        sanitize_file_name(step)
+    )
 }
 
 const TIMINGS_HEADER: &str = "start_ms\tduration_ms\tkind\tname\tresult\n";
@@ -689,6 +809,16 @@ mod tests {
         }
     }
 
+    /// A log made at the wall-clock time `secs`, attached to `build_dir`.
+    fn start_at(build_dir: &Path, secs: u64) -> RunLog {
+        let log = RunLog::new(secs, true);
+        log.attach(
+            build_dir,
+            RunHeader::new("forge build", "debug", "linux-x86_64"),
+        );
+        log
+    }
+
     fn row() -> TimingRow {
         TimingRow {
             start_ms: 0,
@@ -716,7 +846,7 @@ mod tests {
                 writes: timing_writes.clone(),
             }),
         );
-        let warnings = || log.inner.as_ref().unwrap().warnings.load(Ordering::SeqCst);
+        let warnings = || log.inner.get().unwrap().warnings.load(Ordering::SeqCst);
         assert!(log.dir().is_some());
 
         log.entry("first");
@@ -727,7 +857,7 @@ mod tests {
         // not even to the sink that still works.
         log.entry("second");
         log.timing(row());
-        assert!(log.dep_log("x", "y").is_none());
+        assert!(log.dep_output("x", "y", "text").is_none());
         assert_eq!(warnings(), 1);
         assert_eq!(timing_writes.load(Ordering::SeqCst), 0);
         assert_eq!(build_writes.load(Ordering::SeqCst), 1);
@@ -752,46 +882,28 @@ mod tests {
         log.timing(row());
         log.entry("after");
         assert_eq!(build_writes.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            log.inner.as_ref().unwrap().warnings.load(Ordering::SeqCst),
-            1
-        );
+        assert_eq!(log.inner.get().unwrap().warnings.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn a_dependency_log_that_cannot_be_created_warns_once() {
         let tmp = tempfile::tempdir().unwrap();
-        let log = RunLog::start_at(
-            tmp.path(),
-            RunHeader::new("forge build", "debug", "linux-x86_64"),
-            Instant::now(),
-            1_700_000_000,
-        );
+        let log = start_at(tmp.path(), 1_700_000_000);
         let dir = log.dir().unwrap().to_path_buf();
         assert_eq!(dir.file_name().unwrap(), "20231114T221320Z");
         // `deps` is a file, so nothing can be created in it.
         fs::write(dir.join("deps"), "in the way").unwrap();
 
-        assert!(log.dep_log("zlib", "probe").is_none());
+        assert!(log.dep_output("zlib", "probe", "x").is_none());
         assert!(log.dir().is_none());
-        assert!(log.dep_log("zlib", "build").is_none());
-        assert_eq!(
-            log.inner.as_ref().unwrap().warnings.load(Ordering::SeqCst),
-            1
-        );
+        assert!(log.dep_output("zlib", "build", "x").is_none());
+        assert_eq!(log.inner.get().unwrap().warnings.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn two_starts_in_the_same_second_get_different_directories() {
         let tmp = tempfile::tempdir().unwrap();
-        let start = || {
-            RunLog::start_at(
-                tmp.path(),
-                RunHeader::new("forge build", "debug", "linux-x86_64"),
-                Instant::now(),
-                1_700_000_000,
-            )
-        };
+        let start = || start_at(tmp.path(), 1_700_000_000);
         let a = start();
         let b = start();
         assert_eq!(a.dir().unwrap().file_name().unwrap(), "20231114T221320Z");

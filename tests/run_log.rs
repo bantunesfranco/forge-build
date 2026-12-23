@@ -4,7 +4,6 @@
 
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -154,22 +153,33 @@ fn elapsed_ms_grows() {
 }
 
 #[test]
-fn dependency_logs_live_under_deps_with_a_safe_name() {
+fn dependency_output_is_written_whole_under_deps_with_a_safe_name() {
     let tmp = tempfile::tempdir().unwrap();
     let log = RunLog::start(tmp.path(), header());
 
-    let mut file = log.dep_log("glfw", "configure").unwrap();
-    writeln!(file, "configuring").unwrap();
-    let path = log.dep_log_path("glfw", "configure").unwrap();
+    let path = log
+        .dep_output("glfw", "configure", "$ cmake ..\nconfiguring\n")
+        .unwrap();
     assert_eq!(
         path,
         log.dir().unwrap().join("deps").join("glfw-configure.log")
     );
-    assert_eq!(fs::read_to_string(&path).unwrap(), "configuring\n");
+    assert_eq!(path, log.dep_log_path("glfw", "configure").unwrap());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "$ cmake ..\nconfiguring\n"
+    );
+    assert_eq!(
+        log.dep_log_name("glfw", "configure"),
+        "deps/glfw-configure.log"
+    );
+
+    // The same step again replaces the file.
+    log.dep_output("glfw", "configure", "second").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second");
 
     // A name that tries to leave the directory stays inside it.
-    let evil = log.dep_log("../../etc/pa ss:wd", "build").unwrap();
-    drop(evil);
+    log.dep_output("../../etc/pa ss:wd", "build", "x").unwrap();
     let deps = log.dir().unwrap().join("deps");
     let mut found: Vec<String> = fs::read_dir(&deps)
         .unwrap()
@@ -180,11 +190,24 @@ fn dependency_logs_live_under_deps_with_a_safe_name() {
     assert!(found.iter().all(|f| f.ends_with(".log")));
     assert!(found.iter().all(|f| !f.contains('/') && !f.contains('\\')));
     assert!(
-        found
-            .iter()
-            .any(|f| f.starts_with("______etc_pa_ss_wd") || f.contains("etc_pa_ss_wd")),
+        found.iter().any(|f| f.contains("etc_pa_ss_wd")),
         "{found:?}"
     );
+}
+
+#[test]
+fn a_failed_dependency_step_is_remembered_for_the_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = RunLog::start(tmp.path(), header());
+    assert_eq!(log.failed_step_log(), None);
+    let path = log.dep_output("zlib", "build", "boom").unwrap();
+    log.note_failed_step(path.clone());
+    assert_eq!(log.failed_step_log(), Some(path));
+
+    // A log that is off points nowhere.
+    let off = RunLog::disabled();
+    off.note_failed_step(PathBuf::from("x.log"));
+    assert_eq!(off.failed_step_log(), None);
 }
 
 #[test]
@@ -304,7 +327,7 @@ fn a_directory_that_cannot_be_created_disables_the_log() {
     // Nothing panics and nothing is returned as an error.
     log.entry("ignored");
     log.timing(row("ignored"));
-    assert!(log.dep_log("zlib", "probe").is_none());
+    assert!(log.dep_output("zlib", "probe", "x").is_none());
     assert!(log.dep_log_path("zlib", "probe").is_none());
 }
 
@@ -314,7 +337,7 @@ fn a_disabled_log_does_nothing() {
     log.entry("x");
     log.timing(row("x"));
     assert!(log.dir().is_none());
-    assert!(log.dep_log("a", "b").is_none());
+    assert!(log.dep_output("a", "b", "x").is_none());
     let _ = log.elapsed_ms();
 }
 
@@ -346,4 +369,151 @@ fn a_named_file_that_cannot_be_written_turns_the_log_off() {
 #[test]
 fn a_disabled_log_ignores_named_files() {
     RunLog::disabled().append_file("test.log", "x");
+}
+
+fn lines_of(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn a_pending_log_keeps_what_it_is_given_until_it_is_attached() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = RunLog::pending();
+    log.entry("== probe zlib (0.10s, ok) -> deps/zlib-probe.log");
+    log.timing(TimingRow {
+        kind: TimingKind::Probe,
+        ..row("zlib")
+    });
+    assert!(
+        log.dep_output("zlib", "probe", "$ pkg-config --exists zlib\n")
+            .is_none()
+    );
+    log.append_file("extra.log", "early\n");
+
+    // Nothing exists yet, and nothing points at a log.
+    assert!(log.dir().is_none());
+    assert!(log.build_log_path().is_none());
+    assert!(!tmp.path().join("logs").exists());
+
+    log.attach(tmp.path(), header());
+    log.entry("== Compiling a.o (0.20s, ok)");
+    log.timing(row("a.o"));
+    log.append_file("extra.log", "late\n");
+
+    let dir = log.dir().unwrap().to_path_buf();
+    // The header first, then the buffered entry, then the one written after.
+    let build = lines_of(&dir.join("build.log"));
+    let probe = build
+        .iter()
+        .position(|l| l.starts_with("== probe zlib"))
+        .unwrap();
+    let compile = build
+        .iter()
+        .position(|l| l.starts_with("== Compiling a.o"))
+        .unwrap();
+    assert!(build[0].starts_with("forge "), "{build:?}");
+    assert!(build.iter().position(|l| l.starts_with("target:")).unwrap() < probe);
+    assert!(probe < compile, "{build:?}");
+
+    let rows = lines_of(&dir.join("timings.tsv"));
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0], "start_ms\tduration_ms\tkind\tname\tresult");
+    assert!(rows[1].ends_with("\tprobe\tzlib\tok"), "{rows:?}");
+    assert!(rows[2].ends_with("\tcompile\ta.o\tok"), "{rows:?}");
+
+    assert_eq!(
+        fs::read_to_string(dir.join("deps").join("zlib-probe.log")).unwrap(),
+        "$ pkg-config --exists zlib\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("extra.log")).unwrap(),
+        "early\nlate\n"
+    );
+}
+
+#[test]
+fn the_clock_of_a_pending_log_runs_from_its_creation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = RunLog::pending();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let before = log.elapsed_ms();
+    assert!(before >= 20, "{before}");
+    log.attach(tmp.path(), header());
+    // Attaching does not start the clock again.
+    assert!(log.elapsed_ms() >= before);
+}
+
+#[test]
+fn a_pending_log_that_is_never_attached_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    {
+        let log = RunLog::pending();
+        log.entry("x");
+        log.timing(row("x"));
+        log.dep_output("zlib", "probe", "x");
+    }
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn attaching_twice_or_to_a_disabled_log_makes_nothing_more() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = RunLog::pending();
+    log.attach(tmp.path(), header());
+    let dir = log.dir().unwrap().to_path_buf();
+    log.attach(tmp.path(), header());
+    assert_eq!(log.dir().unwrap(), dir);
+    assert_eq!(run_dirs(tmp.path()).len(), 1);
+
+    let off = tempfile::tempdir().unwrap();
+    let disabled = RunLog::disabled();
+    disabled.entry("x");
+    disabled.attach(off.path(), header());
+    assert!(disabled.dir().is_none());
+    assert_eq!(fs::read_dir(off.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_pending_log_that_cannot_be_attached_turns_into_a_no_op() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("logs"), "in the way").unwrap();
+    let log = RunLog::pending();
+    log.entry("buffered");
+    log.attach(tmp.path(), header());
+    assert!(log.dir().is_none());
+    log.entry("after");
+    assert!(log.dep_output("zlib", "probe", "x").is_none());
+}
+
+#[test]
+fn entries_from_other_threads_while_attaching_are_neither_lost_nor_repeated() {
+    for _ in 0..20 {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = RunLog::pending();
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let log = &log;
+                s.spawn(move || {
+                    for j in 0..25 {
+                        log.entry(&format!("entry {i}-{j}"));
+                    }
+                });
+            }
+            log.attach(tmp.path(), header());
+        });
+        let build = lines_of(&log.build_log_path().unwrap());
+        for i in 0..4 {
+            // Each thread's entries are in the order it wrote them.
+            let mine: Vec<&String> = build
+                .iter()
+                .filter(|l| l.starts_with(&format!("entry {i}-")))
+                .collect();
+            let want: Vec<String> = (0..25).map(|j| format!("entry {i}-{j}")).collect();
+            assert_eq!(mine, want.iter().collect::<Vec<_>>());
+        }
+    }
 }
