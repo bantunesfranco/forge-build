@@ -2,12 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- **Early cutoff:** an archive or link that was planned only because an upstream task is being rebuilt is skipped when the rebuilt files come out byte-identical (`--verbose` prints `Skipping <output> (rebuilt inputs are unchanged)`). `forge explain` shows such a reason as `<path> was rebuilt (skipped if it comes out unchanged)`.
+- Deterministic tool output, which early cutoff relies on: `/Brepro` for `cl` and `clang-cl` compiles, MSVC `lib` archives and links; `-mno-incremental-linker-compatible` and `-Wl,/Brepro` for `clang` targeting Windows; `-Wl,--no-insert-timestamp` for MinGW `gcc` links; `ZERO_AR_DATE=1` in the environment of archive and link commands targeting macOS. Debug builds are cut off less often, because debug info can embed source checksums.
+- `dev/test_examples.py` checks early cutoff against the real compilers in CI.
+
 ### Security
 
 - `serde_json` updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659); also `serde` 1.0.230 (1.0.229 was yanked) and `rustix` 1.1.7 (RUSTSEC-2026-0486).
 
 ### Changed
 
+- The first build after upgrading rebuilds tasks whose commands gained a flag or an environment variable: MSVC, `clang-cl` and Windows `clang` compiles, archives and links, MinGW `gcc` links, and macOS archives and links.
 - Fewer dependencies: `postcard` no longer enables its default `heapless-cas` feature, which drops `heapless` 0.7 (several unsoundness advisories), the unmaintained `atomic-polyfill` and nine other crates. Unused `clap` features are no longer requested.
 
 ## 0.2.0

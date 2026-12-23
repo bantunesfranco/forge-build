@@ -280,16 +280,24 @@ the first reason that applies:
 | Reason | Meaning |
 | --- | --- |
 | `no previous build record` | Never built, or the last attempt left no trustworthy record. |
-| `<path> was rebuilt` | An upstream task is running, so this one must too. |
+| `<path> was rebuilt (skipped if it comes out unchanged)` | An upstream task is running, so this one must too, unless its output turns out identical (see early cutoff). |
 | `command or compiler changed` | Flags, defines, standard, or the compiler's identity changed (`--version`, or the `cl` banner, which names its host and target architecture). |
 | `output missing: <path>` / `output modified: <path>` | The object, depfile or executable is gone or was tampered with. |
 | `list of inputs changed` | A source was added or removed. |
 | `<path> changed` | A source, a header, or a linked library differs from what was recorded. |
 
 **Content, not timestamps.** Files are compared by BLAKE3 hash of their bytes, so
-touching a file does nothing and a restored older file is noticed. A task that
-reruns always reruns its dependents, even if it produced identical bytes (see
-Limitations).
+touching a file does nothing and a restored older file is noticed.
+
+**Early cutoff.** An archive or link planned only because an upstream task is being
+rebuilt is skipped if the rebuilt files come out byte-identical to the recorded ones
+(`--verbose` prints `Skipping <output> (rebuilt inputs are unchanged)`). Editing a
+comment recompiles one file and stops there. This relies on deterministic tool output,
+so Forge asks for it: `/Brepro` for `cl` and `clang-cl` compiles, MSVC `lib` archives
+and links, `-mno-incremental-linker-compatible` and `-Wl,/Brepro` for `clang` targeting
+Windows, `-Wl,--no-insert-timestamp` for MinGW `gcc` links, and `ZERO_AR_DATE=1` for
+archives and links targeting macOS. Debug builds are cut off less often: debug info can
+embed source checksums, so an edited comment changes the object.
 
 **Headers.** Compiles write a dependency file: `-MMD -MF` for gcc and clang,
 `/clang:-MMD` for `clang-cl` and `/sourceDependencies` (JSON) for `cl`. After a
@@ -389,7 +397,6 @@ Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, 
   unnoticed. `cl` lists them in its JSON and tracks them.
 - **A new header earlier in the include path that shadows an existing one** is not
   detected. Make and Ninja share this limit.
-- **No early cutoff.** If a compile produces identical bytes, the archive and the link still run.
 - **A small timing window:** a header edited within milliseconds after its compile
   starts can be recorded as clean.
 - **Ctrl-C is not handled specially.** A partially written output is caught on the
@@ -399,7 +406,6 @@ Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, 
 ## Roadmap
 
 1. Dependency task caching and build logs.
-2. Early cutoff.
 
 ## License
 
