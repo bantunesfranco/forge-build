@@ -1741,7 +1741,7 @@ cxx = \"my-c++\"
             error_report(e.as_ref()),
             [
                 "error: 1 task(s) failed".to_string(),
-                format!("note: full output in {}", log.display())
+                format!("note: full output in {}", path_arg(&log))
             ]
         );
     }
@@ -1920,7 +1920,7 @@ cxx = \"my-c++\"
             error_report(e.as_ref()),
             [
                 "error: dependency.glfw: `cmake --build ...` failed".to_string(),
-                format!("note: full output in {}", dep_log.display())
+                format!("note: full output in {}", path_arg(&dep_log))
             ]
         );
         assert_eq!(dep_log.file_name().unwrap(), "glfw-build.log");

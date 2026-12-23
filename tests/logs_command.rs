@@ -11,6 +11,7 @@ use std::{
 };
 
 use common::{Fixture, real_cxx};
+use forge_build::executor::path_arg;
 
 const MANIFEST: &str = concat!(
     "[workspace]\nname = \"t\"\nversion = \"1\"\ncxx = \"17\"\n",
@@ -83,7 +84,7 @@ fn a_failed_build_ends_with_a_note_that_names_its_log() {
 
     let log = run_dir(&f).join("build.log");
     let last = stderr.lines().last().unwrap();
-    assert_eq!(last, format!("note: full output in {}", log.display()));
+    assert_eq!(last, format!("note: full output in {}", path_arg(&log)));
     // The note comes after the error line, which is as it always was.
     assert!(stderr.contains("error: 1 task(s) failed"), "{stderr}");
     // And the file has what the compiler said and how the build ended.
@@ -182,7 +183,7 @@ fn failing_programs_end_with_a_note_that_names_test_log() {
     let last = stderr.lines().last().unwrap();
     assert_eq!(
         last,
-        format!("note: full output in {}", dir.join("test.log").display())
+        format!("note: full output in {}", path_arg(&dir.join("test.log")))
     );
     let build = read(&dir.join("build.log"));
     assert!(

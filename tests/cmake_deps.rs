@@ -9,7 +9,7 @@ use forge_build::{
     build::build,
     configure::model::Invocation,
     deps::{Phase, cache::DepsDb, prepare_all},
-    executor::{CommandSpec, Executor, Outcome, ProcessExecutor},
+    executor::{CommandSpec, Executor, Outcome, ProcessExecutor, path_arg},
     graph::Graph,
     project::Project,
     run_log::{RunHeader, RunLog},
@@ -582,7 +582,7 @@ fn a_failed_configure_names_the_full_log_and_is_the_failed_step() {
     assert!(e.contains("boom from the dependency"), "{e}");
     assert!(
         e.trim_end()
-            .ends_with(&format!("(full output: {})", path.display())),
+            .ends_with(&format!("(full output: {})", path_arg(&path))),
         "{e}"
     );
     let full = read(&path);
@@ -645,7 +645,7 @@ fn the_last_line_of_a_failed_build_is_the_dependency_log() {
     assert!(dep_log.is_file());
     assert_eq!(
         stderr.lines().last().unwrap(),
-        format!("note: full output in {}", dep_log.display())
+        format!("note: full output in {}", path_arg(&dep_log))
     );
     assert!(stderr.contains("(full output: "), "{stderr}");
 }
