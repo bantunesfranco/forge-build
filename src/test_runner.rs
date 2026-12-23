@@ -1,13 +1,18 @@
 //! Running built test programs (`forge test` design, "Running"): up to `jobs`
 //! at a time, each in the manifest directory, output captured and printed in
 //! one piece when the program finishes. A timeout kills the program and
-//! everything it started.
+//! everything it started: on Unix its process group, on Windows a job object
+//! the program is put in before it runs.
 
 use std::{
     io::{Read, Write},
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -254,14 +259,10 @@ fn execute(run: &TestRun, extra_args: &[String]) -> Finished {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        // Its own process group, so a timeout can kill everything it started.
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    // Started in its own process group (Unix) or job object (Windows), so a
+    // timeout can kill everything it started.
+    let (mut child, tree) = match process_tree::spawn(&mut cmd) {
+        Ok(started) => started,
         Err(e) => {
             return Finished {
                 ending: Ending::Failed(format!("could not start: {e}")),
@@ -271,7 +272,6 @@ fn execute(run: &TestRun, extra_args: &[String]) -> Finished {
             };
         }
     };
-    let tree = process_tree::Tree::new(&child);
     let stdout = Capture::start(child.stdout.take());
     let stderr = Capture::start(child.stderr.take());
 
@@ -304,7 +304,11 @@ fn wait(
     let Some(timeout) = timeout else {
         return Some(child.wait());
     };
-    let deadline = Instant::now() + timeout;
+    // A timeout too large to add to the clock (the manifest caps them at a
+    // year, but `TestRun::timeout` is public) is no timeout at all.
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return Some(child.wait());
+    };
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(Ok(status)),
@@ -324,16 +328,22 @@ fn wait(
 /// still there if the pipe never closes.
 struct Capture {
     buf: Arc<Mutex<Vec<u8>>>,
+    /// Set by `finish`: the reader drops what it reads from then on.
+    stop: Arc<AtomicBool>,
     done: mpsc::Receiver<()>,
 }
 
 impl Capture {
     fn start<R: Read + Send + 'static>(pipe: Option<R>) -> Capture {
         let buf = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
         let (tx, done) = mpsc::channel();
         if let Some(mut pipe) = pipe {
-            let buf = Arc::clone(&buf);
-            // Detached on purpose: it ends when the last writer closes the pipe.
+            let (buf, stop) = (Arc::clone(&buf), Arc::clone(&stop));
+            // Detached on purpose: it ends when the last writer closes the
+            // pipe, or at its first read after `finish` (it then drops the
+            // pipe). A descendant that keeps the pipe open and stays quiet
+            // keeps this thread blocked in `read` until it exits.
             thread::spawn(move || {
                 let mut chunk = [0u8; 8192];
                 while let Ok(n) = pipe.read(&mut chunk) {
@@ -341,6 +351,11 @@ impl Capture {
                         break;
                     }
                     let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                    // Checked under the lock `finish` takes the buffer with,
+                    // so nothing is added after it.
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     b.extend_from_slice(&chunk[..n]);
                 }
                 let _ = tx.send(());
@@ -348,29 +363,39 @@ impl Capture {
         } else {
             let _ = tx.send(());
         }
-        Capture { buf, done }
+        Capture { buf, stop, done }
     }
 
-    /// Waits for the end of the pipe until `deadline`, then returns what was read.
+    /// Waits for the end of the pipe until `deadline`, then returns what was
+    /// read and stops the reader from collecting more.
     fn finish(self, deadline: Instant) -> Vec<u8> {
         let wait = deadline.saturating_duration_since(Instant::now());
         let _ = self.done.recv_timeout(wait);
-        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
+        let mut b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop.store(true, Ordering::Release);
+        std::mem::take(&mut *b)
     }
 }
 
 #[cfg(unix)]
 mod process_tree {
-    use std::process::Child;
+    use std::{
+        io,
+        os::unix::process::CommandExt,
+        process::{Child, Command},
+    };
 
     /// The program's process group (it leads its own).
     pub struct Tree(i32);
 
-    impl Tree {
-        pub fn new(child: &Child) -> Tree {
-            Tree(child.id() as i32)
-        }
+    /// Starts the program as the leader of a new process group.
+    pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Tree)> {
+        let child = cmd.process_group(0).spawn()?;
+        let tree = Tree(child.id() as i32);
+        Ok((child, tree))
+    }
 
+    impl Tree {
         pub fn kill(&self, child: &mut Child) {
             // SAFETY: `kill` takes plain integers and touches no memory of
             // ours. A negative pid addresses the process group.
@@ -384,64 +409,144 @@ mod process_tree {
 
 #[cfg(windows)]
 mod process_tree {
-    use std::{os::windows::io::AsRawHandle, process::Child, ptr};
+    use std::{
+        io,
+        mem::{size_of, zeroed},
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::CommandExt,
+        },
+        process::{Child, Command},
+        ptr,
+    };
 
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, TerminateJobObject,
+            },
+            Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
         },
     };
 
     /// A job object holding the program and what it starts. Closing it (also
-    /// when forge itself dies) kills whatever is still in it. `None` if the
-    /// job could not be set up; the direct child alone is killed then.
-    pub struct Tree(Option<HANDLE>);
+    /// when forge itself dies) kills whatever is still in it.
+    pub struct Tree(OwnedHandle);
 
-    impl Tree {
-        pub fn new(child: &Child) -> Tree {
-            // SAFETY: plain Win32 calls. The struct is all integers and
-            // pointers, for which zero is valid, and outlives the call that
-            // reads it. The handle is closed in `drop` or right here on failure.
-            unsafe {
-                let job = CreateJobObjectW(ptr::null(), ptr::null());
-                if job.is_null() {
-                    return Tree(None);
-                }
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let set = SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    ptr::from_ref(&info).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-                if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
-                    CloseHandle(job);
-                    return Tree(None);
-                }
-                Tree(Some(job))
-            }
-        }
-
-        pub fn kill(&self, child: &mut Child) {
-            match self.0 {
-                // SAFETY: `job` is a live job handle owned by `self`.
-                Some(job) if unsafe { TerminateJobObject(job, 1) } != 0 => {}
-                _ => {
-                    let _ = child.kill();
-                }
+    /// Starts the program suspended, puts it in a new job object and only then
+    /// lets it run, so nothing it starts can be outside the job. If that fails
+    /// the program is killed before it ran a single instruction.
+    pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Tree)> {
+        let mut child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+        match contain(&child).and_then(|tree| resume(child.id()).map(|()| tree)) {
+            Ok(tree) => Ok((child, tree)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
             }
         }
     }
 
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            if let Some(job) = self.0 {
-                // SAFETY: closes the handle `new` opened, once.
-                unsafe { CloseHandle(job) };
+    /// A new job object, killing its processes when closed, holding `child`.
+    fn contain(child: &Child) -> io::Result<Tree> {
+        // SAFETY: plain Win32 call without pointers into our memory.
+        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a handle just created, owned by nothing else.
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: the struct is all integers and pointers, for which zero is valid.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` outlives the call and the size passed is its own.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle() as HANDLE,
+                JobObjectExtendedLimitInformation,
+                ptr::from_ref(&info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both handles are live: the job is ours, the child is borrowed.
+        let assigned = unsafe {
+            AssignProcessToJobObject(
+                job.as_raw_handle() as HANDLE,
+                child.as_raw_handle() as HANDLE,
+            )
+        };
+        if assigned == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Tree(job))
+    }
+
+    /// Resumes the threads of the suspended process `pid`: just its main
+    /// thread (`std` does not hand out that handle, so it is looked up).
+    fn resume(pid: u32) -> io::Result<()> {
+        // SAFETY: plain Win32 call without pointers.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a handle just created, owned by nothing else.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: the struct is all integers, for which zero is valid.
+        let mut entry: THREADENTRY32 = unsafe { zeroed() };
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut resumed = false;
+        // SAFETY: the snapshot is live and `entry` is a valid, sized struct
+        // that outlives the call.
+        let mut more =
+            unsafe { Thread32First(snapshot.as_raw_handle() as HANDLE, &mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                resume_thread(entry.th32ThreadID)?;
+                resumed = true;
+            }
+            // SAFETY: as above.
+            more = unsafe { Thread32Next(snapshot.as_raw_handle() as HANDLE, &mut entry) } != 0;
+        }
+        if resumed {
+            Ok(())
+        } else {
+            Err(io::Error::other("its main thread was not found"))
+        }
+    }
+
+    fn resume_thread(id: u32) -> io::Result<()> {
+        // SAFETY: plain Win32 call without pointers.
+        let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, id) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a handle just opened, owned by nothing else.
+        let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: the thread handle is live; it is not used afterwards.
+        let before = unsafe { ResumeThread(thread.as_raw_handle() as HANDLE) };
+        if before == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    impl Tree {
+        pub fn kill(&self, child: &mut Child) {
+            // SAFETY: the job handle is live and owned by `self`.
+            let ok = unsafe { TerminateJobObject(self.0.as_raw_handle() as HANDLE, 1) };
+            if ok == 0 {
+                let _ = child.kill();
             }
         }
     }
@@ -492,5 +597,53 @@ mod tests {
         write_captured(&mut out, b"").unwrap();
         write_captured(&mut out, b"with\n").unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "no newline\nwith\n");
+    }
+
+    #[test]
+    fn a_timeout_too_large_for_the_clock_waits_for_the_program() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit 0"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        let (mut child, tree) = process_tree::spawn(&mut cmd).unwrap();
+        let status = wait(&mut child, &tree, Some(Duration::MAX));
+        assert!(status.unwrap().unwrap().success());
+    }
+
+    /// Kills the program when the test ends, passed or not.
+    #[cfg(unix)]
+    struct KillOnDrop(Child);
+
+    #[cfg(unix)]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_collects_nothing_after_finish() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "while :; do echo x; sleep 0.01; done"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        let mut prog = KillOnDrop(cmd.spawn().unwrap());
+        let capture = Capture::start(prog.0.stdout.take());
+        let buf = Arc::clone(&capture.buf);
+        thread::sleep(Duration::from_millis(100));
+        // The pipe never closes: `finish` gives up at the deadline.
+        let got = capture.finish(Instant::now() + Duration::from_millis(100));
+        assert!(!got.is_empty());
+        assert!(got.iter().all(|&b| b == b'x' || b == b'\n'));
+        // The program is still printing; none of it is kept any more.
+        thread::sleep(Duration::from_millis(300));
+        assert!(buf.lock().unwrap().is_empty(), "the reader kept collecting");
     }
 }

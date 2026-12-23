@@ -243,18 +243,104 @@ fn a_leftover_child_holding_the_pipe_does_not_hang_a_passing_run() {
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
+#[test]
+fn a_timeout_too_large_for_the_clock_does_not_hang_or_panic() {
+    let d = dir();
+    let mut r = shell("ok", "exit 0", d.path());
+    r.timeout = Some(Duration::MAX);
+    let (s, out) = run(vec![r], &opts(1));
+    assert!(s.success(), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_leftover_logger_does_not_hang_or_flood_a_passing_run() {
+    let d = dir();
+    let pidfile = d.path().join("logger.pid");
+    let script = format!(
+        "sh -c 'while :; do echo x; sleep 0.01; done' & echo $! > '{}'",
+        pidfile.display()
+    );
+    let verbose = RunOptions {
+        verbose: true,
+        ..opts(1)
+    };
+    let t = Instant::now();
+    let (s, out) = run(vec![shell("bg", &script, d.path())], &verbose);
+    let took = t.elapsed();
+    // The logger is in the test's group, which a passing run leaves alone.
+    let pid = std::fs::read_to_string(&pidfile).unwrap();
+    let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+    assert!(s.success(), "{out}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // About two seconds of 100 lines a second, not an unbounded stream.
+    assert!(out.matches("x\n").count() < 1000, "{} bytes", out.len());
+}
+
+/// Whether the process `pid` has ended (or never existed).
+#[cfg(windows)]
+fn process_is_gone(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: plain Win32 calls; the handle is closed before returning.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return true; // no such process any more
+        }
+        let gone = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+        CloseHandle(h);
+        gone
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn a_timeout_kills_the_process_tree() {
     let d = dir();
-    // `ping` is a child of the `cmd` that the runner starts
-    let mut r = shell("slow", "ping -n 30 127.0.0.1 > nul", d.path());
-    r.timeout = Some(Duration::from_secs(1));
+    let pidfile = d.path().join("child.pid");
+    // PowerShell, the program the runner starts, starts a `ping` that
+    // outlives the timeout unless it is killed with the tree, and writes the
+    // pid of that `ping` down.
+    let script = format!(
+        "$p = Start-Process ping -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 60",
+        pidfile.display()
+    );
+    let r = TestRun {
+        name: "slow".into(),
+        program: PathBuf::from("powershell"),
+        cwd: d.path().to_path_buf(),
+        args: vec!["-NoProfile".into(), "-Command".into(), script],
+        timeout: Some(Duration::from_secs(10)),
+    };
     let t = Instant::now();
     let (s, out) = run(vec![r], &opts(1));
-    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-    assert_eq!(s.failed.len(), 1);
-    assert!(out.contains("FAIL slow (timed out after 1s)"), "{out}");
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    assert_eq!(s.failed.len(), 1, "{out}");
+    assert!(out.contains("FAIL slow (timed out after 10s)"), "{out}");
+
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .expect("the descendant did not start within the timeout")
+        .trim()
+        .parse()
+        .unwrap();
+    // give the system a moment to finish the termination
+    let mut gone = false;
+    for _ in 0..50 {
+        gone = process_is_gone(pid);
+        if gone {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !gone {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+    }
+    assert!(gone, "the descendant (pid {pid}) outlived the timeout");
 }
 
 #[test]
