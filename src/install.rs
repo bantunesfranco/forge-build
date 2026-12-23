@@ -5,6 +5,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -226,6 +228,14 @@ pub enum InstallError {
          so the library's `.pc` file cannot name it"
     )]
     NotPrepared { library: String, dependency: String },
+    #[error("cannot copy `{from}` to `{to}`: {reason}")]
+    Copy {
+        from: String,
+        to: String,
+        reason: String,
+    },
+    #[error("cannot write `{path}`: {reason}")]
+    Write { path: String, reason: String },
 }
 
 /// What to install for `selected` (names of libs and bins; none means every
@@ -361,6 +371,85 @@ pub fn plan(
         headers,
         libraries,
     })
+}
+
+// ------------------------------------------------------------------ copying
+
+/// Copies the files and headers of `plan` and writes the `.pc` files `pcs`
+/// (one per library of the plan, in its order: `pkgconfig::pc_files`), and
+/// says `Installing <path below the prefix>` on `out` after each. Files that
+/// exist are replaced. The first failure ends it; what was written stays.
+pub fn install_files(
+    plan: &InstallPlan,
+    pcs: &[(PathBuf, String)],
+    out: &mut dyn Write,
+) -> Result<(), InstallError> {
+    for file in plan.files.iter().chain(&plan.headers) {
+        copy_file(file)?;
+        say(out, &file.relative);
+    }
+    for ((path, text), library) in pcs.iter().zip(&plan.libraries) {
+        write_file(path, text.as_bytes())?;
+        say(out, &library.pc_relative);
+    }
+    Ok(())
+}
+
+fn say(out: &mut dyn Write, relative: &Path) {
+    let shown: Vec<_> = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    // Nobody to tell (a closed pipe) is not a reason to stop installing.
+    let _ = writeln!(out, "Installing {}", shown.join("/"));
+}
+
+/// Makes the directory of `dest`, and removes what is there: a program that
+/// runs cannot be written to, and a link would be followed.
+fn prepare_destination(dest: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(m) if !m.is_dir() => fs::remove_file(dest),
+        _ => Ok(()),
+    }
+}
+
+fn copy_file(file: &InstallFile) -> Result<(), InstallError> {
+    let failed = |e: std::io::Error| InstallError::Copy {
+        from: file.source.to_string_lossy().into_owned(),
+        to: file.dest.to_string_lossy().into_owned(),
+        reason: e.to_string(),
+    };
+    // A source that is not there must not cost the old installed file.
+    fs::metadata(&file.source).map_err(failed)?;
+    prepare_destination(&file.dest).map_err(failed)?;
+    // The content of a link's target, never the link.
+    fs::copy(&file.source, &file.dest).map_err(failed)?;
+    set_mode(&file.dest, file.executable).map_err(failed)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, executable: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if executable { 0o755 } else { 0o644 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
+    let failed = |e: std::io::Error| InstallError::Write {
+        path: path.to_string_lossy().into_owned(),
+        reason: e.to_string(),
+    };
+    prepare_destination(path).map_err(failed)?;
+    fs::write(path, bytes).map_err(failed)?;
+    set_mode(path, false).map_err(failed)
 }
 
 // ----------------------------------------------------------------- headers
