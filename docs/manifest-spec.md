@@ -427,7 +427,7 @@ timeout.windows = "4m"
 | `programs` | glob list            | no         | Each matching file becomes its own test program                                                               |
 | `labels`   | name list            | no         | Labels for selecting and filtering (`unit`, `slow`, ...). A label cannot contain `:`                          |
 | `args`     | string list          | no         | Arguments passed to every program of this table, before the ones given on the command line                    |
-| `timeout`  | duration             | no         | Per program: a number and a unit, `ms`, `s`, `m` or `h` (`"500ms"`, `"30s"`, `"2m"`). Default: none. A literal, not a lookup |
+| `timeout`  | duration             | no         | Per program: a number and a unit, `ms`, `s`, `m` or `h` (`"500ms"`, `"30s"`, `"2m"`). Default: none. At most 1 year. A literal, not a lookup |
 
 Conditions work on these keys as on any other (`timeout.windows`). Visibility
 suffixes mean nothing on a test, since nothing depends on a test, and are
