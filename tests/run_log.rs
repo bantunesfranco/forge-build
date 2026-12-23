@@ -317,3 +317,33 @@ fn a_disabled_log_does_nothing() {
     assert!(log.dep_log("a", "b").is_none());
     let _ = log.elapsed_ms();
 }
+
+#[test]
+fn a_named_file_collects_appended_text_in_the_run_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = RunLog::start(tmp.path(), header());
+    log.append_file("test.log", "PASS a\n");
+    log.append_file("test.log", "PASS b\n");
+    let text = fs::read_to_string(log.dir().unwrap().join("test.log")).unwrap();
+    assert_eq!(text, "PASS a\nPASS b\n");
+
+    // Other files in the directory are not touched.
+    let build = fs::read_to_string(log.build_log_path().unwrap()).unwrap();
+    assert!(!build.contains("PASS"), "{build}");
+}
+
+#[test]
+fn a_named_file_that_cannot_be_written_turns_the_log_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = RunLog::start(tmp.path(), header());
+    // A directory is in the way of the file.
+    fs::create_dir(log.dir().unwrap().join("test.log")).unwrap();
+    log.append_file("test.log", "PASS a\n");
+    assert!(log.dir().is_none());
+    assert!(log.build_log_path().is_none());
+}
+
+#[test]
+fn a_disabled_log_ignores_named_files() {
+    RunLog::disabled().append_file("test.log", "x");
+}

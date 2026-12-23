@@ -38,7 +38,9 @@ pub fn cli_main() -> std::process::ExitCode {
         // `forge run` passes the program's exit code on, whatever its size.
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("error: {e}");
+            for line in cli::error_report(e.as_ref()) {
+                eprintln!("{line}");
+            }
             std::process::ExitCode::FAILURE
         }
     }

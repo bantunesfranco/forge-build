@@ -9,6 +9,7 @@
 //! rest of the run. Nothing here returns an error to the caller.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -33,7 +34,7 @@ pub struct RunHeader {
     pub command_line: String,
     /// The build profile (`debug`, `release`, ...).
     pub profile: String,
-    /// The target platform, for example `linux-x86_64`.
+    /// The target platform, for example `x86_64-linux`.
     pub target: String,
 }
 
@@ -133,6 +134,8 @@ type Sink = Box<dyn Write + Send>;
 struct State {
     build: Sink,
     timings: Sink,
+    /// Files made by [`RunLog::append_file`], by name.
+    files: BTreeMap<String, File>,
 }
 
 struct Inner {
@@ -202,7 +205,11 @@ impl RunLog {
             started,
             inner: Some(Inner {
                 dir,
-                state: Mutex::new(State { build, timings }),
+                state: Mutex::new(State {
+                    build,
+                    timings,
+                    files: BTreeMap::new(),
+                }),
                 disabled: AtomicBool::new(false),
                 #[cfg(test)]
                 warnings: std::sync::atomic::AtomicUsize::new(0),
@@ -244,6 +251,26 @@ impl RunLog {
         self.write(|s| {
             s.timings.write_all(line.as_bytes())?;
             s.timings.flush()
+        });
+    }
+
+    /// Appends `text` to the file `name` in the run directory (`test.log`),
+    /// creating it first. A newline is added if the text doesn't end with one.
+    pub fn append_file(&self, name: &str, text: &str) {
+        let Some(dir) = self.dir() else { return };
+        let name = sanitize_file_name(name);
+        self.write(|s| {
+            let file = match s.files.entry(name.clone()) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(open_append(&dir.join(&name))?)
+                }
+            };
+            file.write_all(text.as_bytes())?;
+            if !text.ends_with('\n') {
+                file.write_all(b"\n")?;
+            }
+            Ok(())
         });
     }
 

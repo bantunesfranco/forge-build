@@ -1,14 +1,15 @@
 use clap::{ArgAction, Parser, Subcommand};
 use std::{
     env::current_dir,
-    fs,
+    error::Error,
+    fmt, fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
 
 use crate::{
-    build::{BuildOptions, Stream, build},
+    build::{BuildOptions, Stream, build_logged},
     compdb,
     config::{self, ConfigError, Diagnostics, Level, find_manifest, flat::Locations},
     configure::{
@@ -25,7 +26,8 @@ use crate::{
     pkgconfig::pc_files,
     platform::host_os_arch,
     project::{BuildTargetKind, Project},
-    test_runner::{RunOptions, run_tests, runs_for},
+    run_log::{RunHeader, RunLog, command_line_from_args},
+    test_runner::{RunOptions, Summary, TEST_LOG, run_tests_logged, runs_for},
     test_select::{self, Selected},
 };
 
@@ -246,10 +248,109 @@ fn load_project(
     Ok(project)
 }
 
-/// Runs the command and returns the process exit code: 0, except that `forge
-/// run` exits with the program's own code. Failures are errors.
-pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
-    let args: Cli = Cli::parse();
+/// An error from a command that has a run log, with the path of its
+/// `build.log`. It shows as the error it holds; [`error_report`] adds the
+/// pointer to the log.
+#[derive(Debug)]
+pub struct LoggedError {
+    error: Box<dyn Error>,
+    build_log: PathBuf,
+}
+
+impl fmt::Display for LoggedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl Error for LoggedError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.error.source()
+    }
+}
+
+/// The line that points at a log, the last one `forge` prints.
+fn log_note(path: &Path) -> String {
+    format!("note: full output in {}", path.display())
+}
+
+/// The lines `forge` prints to stderr for the error of a command: the error,
+/// then, if the command had a run log that is still being written, where to
+/// find the full output.
+pub fn error_report(error: &(dyn Error + 'static)) -> Vec<String> {
+    let mut lines = vec![format!("error: {error}")];
+    if let Some(logged) = error.downcast_ref::<LoggedError>() {
+        lines.push(log_note(&logged.build_log));
+    }
+    lines
+}
+
+/// The run log of a command that builds, and the end of its `build.log`.
+struct CommandLog {
+    log: RunLog,
+    /// Where the command's progress goes; `Logs:` follows it.
+    progress: Stream,
+    verbose: bool,
+}
+
+impl CommandLog {
+    /// Starts the log in the project's build directory. The command line,
+    /// profile and platform are the header of `build.log`.
+    fn start(project: &Project, progress: Stream, verbose: bool) -> CommandLog {
+        let platform = format!(
+            "{}-{}",
+            project.platform.arch.as_str(),
+            project.platform.os.as_str()
+        );
+        let header = RunHeader::new(command_line_from_args(), &project.profile, platform);
+        let build_dir = project.root.join(project.build_dir());
+        CommandLog {
+            log: RunLog::start(&build_dir, header),
+            progress,
+            verbose,
+        }
+    }
+
+    /// Writes the last line of `build.log`, `result` being `ok` or
+    /// `FAILED: <why>`.
+    fn done(&self, result: &str) {
+        let secs = self.log.elapsed_ms() as f64 / 1000.0;
+        self.log.entry(&format!("== done ({secs:.2}s, {result})"));
+    }
+
+    /// Ends the log with the result of the command. After a success,
+    /// `--verbose` says where the logs are; an error carries the path of
+    /// `build.log` out to [`error_report`].
+    fn finish<T>(&self, result: Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
+        match result {
+            Ok(value) => {
+                self.done("ok");
+                if self.verbose
+                    && let Some(dir) = self.log.dir()
+                {
+                    self.progress.line(format_args!("Logs: {}", dir.display()));
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                self.done(&format!("FAILED: {error}"));
+                Err(match self.log.build_log_path() {
+                    Some(build_log) => Box::new(LoggedError { error, build_log }),
+                    None => error,
+                })
+            }
+        }
+    }
+}
+
+/// Runs the command line of this process and returns the process exit code:
+/// 0, except that `forge run` exits with the program's own code. Failures are
+/// errors.
+pub fn run() -> Result<i32, Box<dyn Error>> {
+    run_with(Cli::parse(), &ProcessExecutor)
+}
+
+fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Error>> {
     // `init` makes the manifest, so it must not look for one (or find a
     // parent directory's).
     if let Some(Commands::Init { dir, name, lang }) = &args.command {
@@ -261,7 +362,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         update(&manifest, dep.as_deref())?;
         return Ok(0);
     }
-    let mut project: Project = load_project(&manifest, &args, &ProcessExecutor)?;
+    let mut project: Project = load_project(&manifest, &args, exec)?;
     let printed = print_diagnostics(&project.diagnostics, &project.locations, 0);
 
     match args.command {
@@ -276,8 +377,10 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 ..BuildOptions::default()
             };
 
-            build_project(&mut project, target.as_deref(), opts, printed)?;
-            println!("Build successful");
+            let log = CommandLog::start(&project, opts.progress, verbose);
+            let built = build_project(&mut project, target.as_deref(), opts, printed, exec, &log)
+                .inspect(|()| println!("Build successful"));
+            log.finish(built)?;
         }
         Some(Commands::Run {
             bin,
@@ -292,7 +395,10 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 progress: Stream::Stderr,
             };
             let name = select_bin(&project, bin.as_deref())?.to_string();
-            build_project(&mut project, Some(&name), opts, printed)?;
+            // The log is about the build; the program's output is not in it.
+            let log = CommandLog::start(&project, opts.progress, verbose);
+            let built = build_project(&mut project, Some(&name), opts, printed, exec, &log);
+            log.finish(built)?;
             return run_bin(&project, &name, &program_args);
         }
         Some(Commands::Test {
@@ -313,7 +419,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 verbose,
                 args: program_args,
             };
-            return test_project(&mut project, request, printed);
+            return test_project(&mut project, request, printed, exec);
         }
         Some(Commands::Install {
             targets,
@@ -329,9 +435,9 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 jobs: jobs.map_or_else(|| BuildOptions::default().jobs, |j| j.get()),
                 verbose,
             };
-            install_project(&mut project, request, printed)?;
+            install_project(&mut project, request, printed, exec)?;
         }
-        Some(Commands::Compdb) => write_compdb(&mut project, &ProcessExecutor, printed)?,
+        Some(Commands::Compdb) => write_compdb(&mut project, exec, printed)?,
         Some(Commands::Graph { target, dot }) => {
             let graph: Graph = match target.as_deref() {
                 Some(name) => Graph::with_tests(&project)?.select_target(&project, name)?,
@@ -361,7 +467,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         Some(Commands::Explain { target }) => {
             // A unit name prints its configuration, anything else is a path.
             let cwd: PathBuf = current_dir().unwrap();
-            let text = explain_arg(&project, target.as_deref(), &cwd, &ProcessExecutor)?;
+            let text = explain_arg(&project, target.as_deref(), &cwd, exec)?;
             println!("{}", text)
         }
         Some(Commands::Update { .. } | Commands::Init { .. }) | None => {}
@@ -414,14 +520,16 @@ fn build_project(
     target: Option<&str>,
     opts: BuildOptions,
     printed: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let all = prepare_build(project, opts.jobs, printed)?;
+    exec: &(dyn Executor + Sync),
+    log: &CommandLog,
+) -> Result<(), Box<dyn Error>> {
+    let all = prepare_build(project, opts.jobs, printed, exec)?;
     // Tests are only built when named (`forge build <test>`).
     let graph = match target {
         Some(name) => all.select_target(project, name)?,
         None => Graph::from_project(project)?,
     };
-    build(project, &graph, &ProcessExecutor, opts)?;
+    build_logged(project, &graph, exec, opts, &log.log)?;
     Ok(())
 }
 
@@ -432,11 +540,11 @@ fn prepare_build(
     project: &mut Project,
     jobs: usize,
     printed: usize,
-) -> Result<Graph, Box<dyn std::error::Error>> {
+    exec: &(dyn Executor + Sync),
+) -> Result<Graph, Box<dyn Error>> {
     // Whatever needs the network or a build system happens now; the
     // local kinds were prepared when the project was loaded.
-    prepare_all(project, Phase::Build, &ProcessExecutor, jobs)
-        .map_err(|e| project.locations.locate(e))?;
+    prepare_all(project, Phase::Build, exec, jobs).map_err(|e| project.locations.locate(e))?;
     // The build phase may warn too (CMake, system packages).
     print_diagnostics(&project.diagnostics, &project.locations, printed);
     project.rebuild_targets()?;
@@ -467,7 +575,8 @@ fn test_project(
     project: &mut Project,
     request: TestRequest,
     printed: usize,
-) -> Result<i32, Box<dyn std::error::Error>> {
+    exec: &(dyn Executor + Sync),
+) -> Result<i32, Box<dyn Error>> {
     let root = std::path::absolute(&project.root).unwrap_or_else(|_| project.root.clone());
     let names: Vec<String> = {
         let selected = test_select::select(
@@ -485,27 +594,54 @@ fn test_project(
         selected.iter().map(|s| s.name.to_string()).collect()
     };
 
+    let log = CommandLog::start(project, Stream::Stderr, request.verbose);
+    let summary = match build_and_run_tests(project, &names, request, printed, exec, &log.log) {
+        Ok(summary) => summary,
+        Err(e) => return log.finish(Err(e)),
+    };
+    if summary.success() {
+        return log.finish(Ok(0));
+    }
+    log.done(&format!(
+        "FAILED: {} test program(s) failed",
+        summary.failed.len()
+    ));
+    if let Some(dir) = log.log.dir() {
+        eprintln!("{}", log_note(&dir.join(TEST_LOG)));
+    }
+    Ok(1)
+}
+
+/// Builds the programs and runs them, printing the report to stdout.
+fn build_and_run_tests(
+    project: &mut Project,
+    names: &[String],
+    request: TestRequest,
+    printed: usize,
+    exec: &(dyn Executor + Sync),
+    log: &RunLog,
+) -> Result<Summary, Box<dyn Error>> {
     // The progress goes to stderr: stdout is the test report.
     let opts = BuildOptions {
         jobs: request.jobs,
         verbose: request.verbose,
         progress: Stream::Stderr,
     };
-    prepare_build(project, opts.jobs, printed)?;
+    prepare_build(project, opts.jobs, printed, exec)?;
     let programs: Vec<&str> = names.iter().map(String::as_str).collect();
     let graph = Graph::for_programs(project, &programs)?;
-    build(project, &graph, &ProcessExecutor, opts)?;
+    build_logged(project, &graph, exec, opts, log)?;
 
-    let runs = runs_for(project, &names)?;
+    let runs = runs_for(project, names)?;
     let run_opts = RunOptions {
         jobs: request.jobs,
         verbose: request.verbose,
         extra_args: request.args,
     };
     let mut stdout = std::io::stdout().lock();
-    let summary = run_tests(runs, &run_opts, &mut stdout);
+    let summary = run_tests_logged(runs, &run_opts, &mut stdout, log);
     let _ = std::io::Write::flush(&mut stdout);
-    Ok(if summary.success() { 0 } else { 1 })
+    Ok(summary)
 }
 
 /// What `forge install` was asked for.
@@ -536,17 +672,35 @@ fn install_project(
     project: &mut Project,
     request: InstallRequest,
     printed: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (prefix, destdir) = (request.prefix.as_deref(), request.destdir.as_deref());
-    // Mistakes in the command line cost no build.
-    install_plan(project, prefix, destdir, &request.targets)?;
+    exec: &(dyn Executor + Sync),
+) -> Result<(), Box<dyn Error>> {
+    // Mistakes in the command line cost no build, and no log.
+    install_plan(
+        project,
+        request.prefix.as_deref(),
+        request.destdir.as_deref(),
+        &request.targets,
+    )?;
+    let log = CommandLog::start(project, Stream::Stderr, request.verbose);
+    let installed = build_and_install(project, &request, printed, exec, &log.log);
+    log.finish(installed)
+}
 
+/// What `forge install` does once the command line is known to be right.
+fn build_and_install(
+    project: &mut Project,
+    request: &InstallRequest,
+    printed: usize,
+    exec: &(dyn Executor + Sync),
+    log: &RunLog,
+) -> Result<(), Box<dyn Error>> {
+    let (prefix, destdir) = (request.prefix.as_deref(), request.destdir.as_deref());
     let opts = BuildOptions {
         jobs: request.jobs,
         verbose: request.verbose,
         progress: Stream::Stderr,
     };
-    prepare_build(project, opts.jobs, printed)?;
+    prepare_build(project, opts.jobs, printed, exec)?;
     // The targets can differ now that the dependencies are prepared.
     let (dirs, plan) = install_plan(project, prefix, destdir, &request.targets)?;
     let pcs = pc_files(project, &plan)?;
@@ -557,7 +711,7 @@ fn install_project(
         .map(Path::to_path_buf)
         .collect();
     let graph = Graph::for_outputs(project, &outputs)?;
-    build(project, &graph, &ProcessExecutor, opts)?;
+    build_logged(project, &graph, exec, opts, log)?;
 
     let mut stdout = std::io::stdout().lock();
     let result = install::install_files(&plan, &pcs, &mut stdout);
@@ -1333,5 +1487,238 @@ cxx = \"my-c++\"
         assert_eq!(p.toolchains.c, "my-cc");
         assert_eq!(p.build_dir(), PathBuf::from("build/arm64-macos/debug"));
         assert_eq!(p.build_root(), PathBuf::from("build"));
+    }
+
+    /// Pretends to be clang and the archiver: every output is written, and
+    /// compiling `fail` fails.
+    struct Tools {
+        fail: Option<&'static str>,
+    }
+
+    impl Executor for Tools {
+        fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+            let args = &spec.args;
+            let after = |flag: &str| {
+                let i = args.iter().position(|a| a == flag)?;
+                Some(args[i + 1].clone())
+            };
+            let ok = |stdout: &str| {
+                Ok(Outcome {
+                    code: Some(0),
+                    stdout: stdout.to_string(),
+                    stderr: String::new(),
+                })
+            };
+            if args.iter().any(|a| a == "--version") {
+                return ok("clang version 17.0.0\n");
+            }
+            if let Some(source) = after("-c") {
+                if self.fail == Some(source.as_str()) {
+                    return Ok(Outcome {
+                        code: Some(1),
+                        stdout: String::new(),
+                        stderr: format!("{source}: error: boom\n"),
+                    });
+                }
+                let (out, depfile) = (after("-o").unwrap(), after("-MF").unwrap());
+                fs::write(spec.cwd.join(depfile), format!("{out}: {source}\n")).unwrap();
+                fs::write(spec.cwd.join(out), "object").unwrap();
+            } else {
+                let out = after("-o").unwrap_or_else(|| args[1].clone());
+                fs::write(spec.cwd.join(out), "binary").unwrap();
+            }
+            ok("")
+        }
+    }
+
+    /// The command line of a project in `root` that builds for Linux with
+    /// clang, wherever the tests run.
+    fn pinned(root: &Path, args: &[&str]) -> Cli {
+        fs::write(
+            root.join("tc.toml"),
+            "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\n",
+        )
+        .unwrap();
+        let (manifest, tc) = (root.join("project.toml"), root.join("tc.toml"));
+        let mut all = vec![
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--toolchain",
+            tc.to_str().unwrap(),
+            "--target",
+            "x86_64-linux",
+        ];
+        all.extend_from_slice(args);
+        cli(&all)
+    }
+
+    fn logs_dir(root: &Path, profile: &str) -> PathBuf {
+        root.join("build")
+            .join("x86_64-linux")
+            .join(profile)
+            .join("logs")
+    }
+
+    /// The one run directory of the profile.
+    fn only_run(root: &Path, profile: &str) -> PathBuf {
+        let runs: Vec<PathBuf> = fs::read_dir(logs_dir(root, profile))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        runs.into_iter().next().unwrap()
+    }
+
+    fn lines_of(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn a_build_logs_its_header_its_tasks_and_its_end() {
+        let (_t, root) = project_dir();
+        let code = run_with(pinned(&root, &["build"]), &Tools { fail: None }).unwrap();
+        assert_eq!(code, 0);
+
+        let lines = lines_of(&only_run(&root, "debug").join("build.log"));
+        assert!(lines[0].starts_with("forge "), "{lines:?}");
+        assert!(lines.contains(&"profile: debug".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&"target: x86_64-linux".to_string()),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.starts_with("== Compiling ")));
+        assert!(lines.iter().any(|l| l.starts_with("== Linking ")));
+        let last = lines.last().unwrap();
+        assert!(
+            last.starts_with("== done (") && last.ends_with("s, ok)"),
+            "{last}"
+        );
+        assert!(only_run(&root, "debug").join("timings.tsv").is_file());
+    }
+
+    #[test]
+    fn a_failed_build_points_at_its_log_in_the_last_line() {
+        let (_t, root) = project_dir();
+        let tools = Tools { fail: Some("a.c") };
+        let e = run_with(pinned(&root, &["build"]), &tools).unwrap_err();
+
+        let log = only_run(&root, "debug").join("build.log");
+        let lines = lines_of(&log);
+        assert_eq!(
+            lines.last().unwrap().split(", ").nth(1).unwrap(),
+            "FAILED: 1 task(s) failed)"
+        );
+        assert!(lines.iter().any(|l| l.contains("a.c: error: boom")));
+
+        // `cli_main` prints these, in this order, and nothing after them.
+        assert_eq!(
+            error_report(e.as_ref()),
+            [
+                "error: 1 task(s) failed".to_string(),
+                format!("note: full output in {}", log.display())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_error_without_a_log_has_no_note() {
+        let plain: Box<dyn Error> = "no such thing".into();
+        assert_eq!(error_report(plain.as_ref()), ["error: no such thing"]);
+
+        // The log cannot be made: a file is where `logs` should be.
+        let (_t, root) = project_dir();
+        fs::create_dir_all(logs_dir(&root, "debug").parent().unwrap()).unwrap();
+        fs::write(logs_dir(&root, "debug"), "in the way").unwrap();
+        let tools = Tools { fail: Some("a.c") };
+        let e = run_with(pinned(&root, &["build"]), &tools).unwrap_err();
+        assert_eq!(error_report(e.as_ref()), ["error: 1 task(s) failed"]);
+    }
+
+    #[test]
+    fn a_failure_before_the_build_is_in_the_log_too() {
+        let (_t, root) = project_dir();
+        let e = run_with(pinned(&root, &["build", "nope"]), &Tools { fail: None }).unwrap_err();
+        let log = only_run(&root, "debug").join("build.log");
+        assert!(lines_of(&log).last().unwrap().contains(", FAILED: "));
+        let report = error_report(e.as_ref());
+        assert_eq!(report.len(), 2, "{report:?}");
+        assert!(report[1].starts_with("note: full output in "));
+    }
+
+    #[test]
+    fn run_logs_its_build_and_not_the_program() {
+        let (_t, root) = project_dir();
+        // The program cannot run here: it is a text file, or for another
+        // platform. Either way the build has been logged and finished.
+        let e = run_with(pinned(&root, &["run"]), &Tools { fail: None }).unwrap_err();
+        let lines = lines_of(&only_run(&root, "debug").join("build.log"));
+        assert!(lines.iter().any(|l| l.starts_with("== Linking ")));
+        assert!(lines.last().unwrap().ends_with("s, ok)"), "{lines:?}");
+        // The error is the program's, so there is no log to point at.
+        assert_eq!(error_report(e.as_ref()).len(), 1);
+    }
+
+    #[test]
+    fn commands_that_build_nothing_make_no_run_directory() {
+        let (_t, root) = project_dir();
+        fs::write(root.join("t.c"), "").unwrap();
+        fs::write(
+            root.join("project.toml"),
+            format!("{MANIFEST}[test.unit]\nsources = [\"t.c\"]\n"),
+        )
+        .unwrap();
+        let tools = Tools { fail: None };
+        for args in [
+            &["test", "--list"][..],
+            &["test", "nope"],
+            &["graph"],
+            &["compdb"],
+            &["explain"],
+        ] {
+            let _ = run_with(pinned(&root, args), &tools);
+            assert!(
+                !logs_dir(&root, "debug").exists(),
+                "{args:?} made a run directory"
+            );
+        }
+        // A build does.
+        run_with(pinned(&root, &["build"]), &tools).unwrap();
+        assert!(logs_dir(&root, "debug").is_dir());
+        // And clean takes it away with everything else.
+        run_with(pinned(&root, &["clean"]), &tools).unwrap();
+        assert!(!logs_dir(&root, "debug").exists());
+    }
+
+    #[test]
+    fn install_logs_after_its_command_line_is_checked() {
+        let (_t, root) = project_dir();
+        let tools = Tools { fail: None };
+        let stage = root.join("stage");
+        let stage = stage.to_str().unwrap();
+
+        let bad = pinned(
+            &root,
+            &["install", "--prefix", "not/absolute", "--destdir", stage],
+        );
+        assert!(run_with(bad, &tools).is_err());
+        assert!(
+            !logs_dir(&root, "release").exists(),
+            "a mistake in the command line"
+        );
+
+        let good = pinned(
+            &root,
+            &["install", "--prefix", "/opt/x", "--destdir", stage],
+        );
+        assert_eq!(run_with(good, &tools).unwrap(), 0);
+        let lines = lines_of(&only_run(&root, "release").join("build.log"));
+        assert!(lines.iter().any(|l| l.starts_with("== Linking ")));
+        assert!(lines.last().unwrap().ends_with("s, ok)"), "{lines:?}");
+        // The install builds release unless told otherwise.
+        assert!(lines.contains(&"profile: release".to_string()), "{lines:?}");
     }
 }

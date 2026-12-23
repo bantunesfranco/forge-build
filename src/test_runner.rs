@@ -17,7 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::project::{BuildTargetKind, Project};
+use crate::{
+    project::{BuildTargetKind, Project},
+    run_log::{RunLog, TimingKind, TimingResult, TimingRow},
+};
+
+/// The file in the run directory that holds the report of `forge test`.
+pub const TEST_LOG: &str = "test.log";
 
 /// How long to wait for the output pipes of a program that is gone (it exited,
 /// or was killed). A child that outlived it may still hold them open; what
@@ -117,14 +123,28 @@ pub fn runs_for(project: &Project, programs: &[String]) -> Result<Vec<TestRun>, 
 /// Runs the programs and prints the report to `out`: a line per program as it
 /// finishes, then the totals.
 pub fn run_tests(runs: Vec<TestRun>, opts: &RunOptions, out: &mut dyn Write) -> Summary {
+    run_tests_logged(runs, opts, out, &RunLog::disabled())
+}
+
+/// Like [`run_tests`], and writes the same report to the run log's
+/// `test.log`, with the output of the programs that passed too, and a `test`
+/// row per program to its `timings.tsv`.
+pub fn run_tests_logged(
+    runs: Vec<TestRun>,
+    opts: &RunOptions,
+    out: &mut dyn Write,
+    log: &RunLog,
+) -> Summary {
     let jobs = opts.jobs.max(1);
     let mut summary = Summary::default();
+    let mut started_ms = vec![0u64; runs.len()];
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let (mut next, mut running) = (0, 0);
         while next < runs.len() || running > 0 {
             while running < jobs && next < runs.len() {
                 let (run, tx, index) = (&runs[next], tx.clone(), next);
+                started_ms[index] = log.elapsed_ms();
                 scope.spawn(move || {
                     let _ = tx.send((index, execute(run, &opts.extra_args)));
                 });
@@ -133,10 +153,25 @@ pub fn run_tests(runs: Vec<TestRun>, opts: &RunOptions, out: &mut dyn Write) -> 
             }
             let (index, finished) = rx.recv().expect("a test worker panicked");
             running -= 1;
-            report(&runs[index].name, finished, opts.verbose, &mut summary, out);
+            let name = &runs[index].name;
+            log.timing(TimingRow {
+                start_ms: started_ms[index],
+                duration_ms: u64::try_from(finished.elapsed.as_millis()).unwrap_or(u64::MAX),
+                kind: TimingKind::Test,
+                name: name.clone(),
+                result: match finished.ending {
+                    Ending::Passed => TimingResult::Ok,
+                    Ending::Failed(_) => TimingResult::Failed,
+                },
+            });
+            log.append_file(TEST_LOG, &program_report(name, &finished, true));
+            report(name, finished, opts.verbose, &mut summary, out);
         }
     });
-    write_totals(&summary, out);
+    let totals = totals_report(&summary);
+    let _ = out.write_all(totals.as_bytes());
+    let _ = out.flush();
+    log.append_file(TEST_LOG, &totals);
     summary
 }
 
@@ -153,6 +188,20 @@ struct Finished {
     stderr: Vec<u8>,
 }
 
+/// The line of a program, followed by its output if `with_output`.
+fn program_report(name: &str, finished: &Finished, with_output: bool) -> String {
+    let mut buf = Vec::new();
+    let _ = match &finished.ending {
+        Ending::Passed => writeln!(buf, "{}", pass_line(name, finished.elapsed)),
+        Ending::Failed(why) => writeln!(buf, "{}", fail_line(name, why)),
+    };
+    if with_output {
+        let _ = write_captured(&mut buf, &finished.stdout);
+        let _ = write_captured(&mut buf, &finished.stderr);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn report(
     name: &str,
     finished: Finished,
@@ -161,14 +210,8 @@ fn report(
     out: &mut dyn Write,
 ) {
     // Write errors (a closed pipe) must not stop the run or panic.
-    let _ = match &finished.ending {
-        Ending::Passed => writeln!(out, "{}", pass_line(name, finished.elapsed)),
-        Ending::Failed(why) => writeln!(out, "{}", fail_line(name, why)),
-    };
-    if verbose || matches!(finished.ending, Ending::Failed(_)) {
-        let _ = write_captured(out, &finished.stdout);
-        let _ = write_captured(out, &finished.stderr);
-    }
+    let shown = verbose || matches!(finished.ending, Ending::Failed(_));
+    let _ = out.write_all(program_report(name, &finished, shown).as_bytes());
     match finished.ending {
         Ending::Passed => summary.passed.push(name.to_string()),
         Ending::Failed(why) => summary.failed.push((name.to_string(), why)),
@@ -187,16 +230,16 @@ fn write_captured(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_totals(summary: &Summary, out: &mut dyn Write) {
-    let _ = writeln!(out);
-    let _ = writeln!(out, "{}", totals_line(summary));
+/// A blank line, the totals and the names of the failed programs.
+fn totals_report(summary: &Summary) -> String {
+    let mut text = format!("\n{}\n", totals_line(summary));
     if !summary.failed.is_empty() {
-        let _ = writeln!(out, "Failed:");
+        text.push_str("Failed:\n");
         for (name, _) in &summary.failed {
-            let _ = writeln!(out, "  {name}");
+            text.push_str(&format!("  {name}\n"));
         }
     }
-    let _ = out.flush();
+    text
 }
 
 fn pass_line(name: &str, elapsed: Duration) -> String {
