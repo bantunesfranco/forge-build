@@ -296,51 +296,119 @@ fn process_is_gone(pid: u32) -> bool {
     }
 }
 
+/// The `ping` processes below this test process (children, grandchildren, ...)
+/// that exist right now. Only `ping`: other tests of this binary run programs
+/// of their own at the same time.
+#[cfg(windows)]
+fn descendant_pings() -> Vec<u32> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+    let mut all: Vec<(u32, u32, String)> = Vec::new();
+    // SAFETY: plain Win32 calls. The struct is all integers and arrays, for
+    // which zero is valid, and `dwSize` is set as the API requires; the
+    // snapshot handle is closed before returning.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            all.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    let mut family = vec![std::process::id()];
+    loop {
+        let before = family.len();
+        for (pid, parent, _) in &all {
+            if family.contains(parent) && !family.contains(pid) {
+                family.push(*pid);
+            }
+        }
+        if family.len() == before {
+            break;
+        }
+    }
+    all.into_iter()
+        .filter(|(pid, _, name)| family.contains(pid) && name.eq_ignore_ascii_case("ping.exe"))
+        .map(|(pid, _, _)| pid)
+        .collect()
+}
+
 #[cfg(windows)]
 #[test]
 fn a_timeout_kills_the_process_tree() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
     let d = dir();
-    let pidfile = d.path().join("child.pid");
-    // PowerShell, the program the runner starts, starts a `ping` that
-    // outlives the timeout unless it is killed with the tree, and writes the
-    // pid of that `ping` down.
-    let script = format!(
-        "$p = Start-Process ping -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 60",
-        pidfile.display()
+    // Two `ping`s below the `cmd` the runner starts: one it waits for and one
+    // it does not. Both outlive the timeout unless the whole tree is killed.
+    let mut r = shell(
+        "slow",
+        "start /b ping -n 60 127.0.0.1 >nul & ping -n 60 127.0.0.1 >nul",
+        d.path(),
     );
-    let r = TestRun {
-        name: "slow".into(),
-        program: PathBuf::from("powershell"),
-        cwd: d.path().to_path_buf(),
-        args: vec!["-NoProfile".into(), "-Command".into(), script],
-        timeout: Some(Duration::from_secs(10)),
+    r.timeout = Some(Duration::from_secs(5));
+
+    // Notes the descendants while the run is in progress.
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut seen: Vec<u32> = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                for pid in descendant_pings() {
+                    if !seen.contains(&pid) {
+                        seen.push(pid);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            seen
+        })
     };
     let t = Instant::now();
     let (s, out) = run(vec![r], &opts(1));
+    stop.store(true, Ordering::Relaxed);
+    let seen = watcher.join().unwrap();
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
-    assert_eq!(s.failed.len(), 1, "{out}");
-    assert!(out.contains("FAIL slow (timed out after 10s)"), "{out}");
 
-    let pid: u32 = std::fs::read_to_string(&pidfile)
-        .expect("the descendant did not start within the timeout")
-        .trim()
-        .parse()
-        .unwrap();
-    // give the system a moment to finish the termination
-    let mut gone = false;
+    // Give the system a moment to finish the termination, then clean up
+    // whatever is left before asserting.
+    let mut left = seen.clone();
     for _ in 0..50 {
-        gone = process_is_gone(pid);
-        if gone {
+        left.retain(|&pid| !process_is_gone(pid));
+        if left.is_empty() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if !gone {
+    for pid in &left {
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/PID", &pid.to_string()])
             .output();
     }
-    assert!(gone, "the descendant (pid {pid}) outlived the timeout");
+    assert_eq!(s.failed.len(), 1, "{out}");
+    assert!(out.contains("FAIL slow (timed out after 5s)"), "{out}");
+    assert!(!seen.is_empty(), "no `ping` descendant was ever seen");
+    assert!(
+        left.is_empty(),
+        "descendants outlived the timeout: {left:?}"
+    );
 }
 
 #[test]
