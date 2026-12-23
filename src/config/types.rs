@@ -1,6 +1,6 @@
 //! Value types that appear in the manifest: macros and the closed enums.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, str::FromStr, time::Duration};
 
 use serde::de;
 use serde::{Deserialize, Deserializer};
@@ -150,6 +150,66 @@ pub fn check_flag(field: &str, flag: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- duration
+
+const DURATION_UNITS: &str = "ms, s, m or h";
+
+/// A duration such as `"500ms"`, `"30s"`, `"2m"` or `"1h"`: a whole number and
+/// a unit, written together and greater than zero.
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
+    let example = "e.g. \"30s\", \"2m\"";
+    if s.is_empty() {
+        return Err(format!(
+            "empty duration; write a number and a unit, {example}"
+        ));
+    }
+    if s.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "`{s}` contains whitespace; write the number and the unit together, {example}"
+        ));
+    }
+    if s.starts_with('-') {
+        return Err(format!("`{s}`: a duration cannot be negative"));
+    }
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (number, unit) = s.split_at(digits);
+    if number.is_empty() {
+        return Err(format!(
+            "`{s}` has no number before the unit; write a number and a unit, {example}"
+        ));
+    }
+    if unit.is_empty() {
+        return Err(format!(
+            "`{s}` has no unit (one of {DURATION_UNITS}), {example}"
+        ));
+    }
+    if unit.starts_with('.') {
+        return Err(format!(
+            "`{s}`: a duration is a whole number and a unit; use a smaller unit instead (`1500ms`, not `1.5s`)"
+        ));
+    }
+    let too_large = || format!("`{s}` is too large a duration");
+    let n: u64 = number.parse().map_err(|_| too_large())?;
+    if n == 0 {
+        return Err(format!("`{s}`: a duration must be greater than zero"));
+    }
+    match unit {
+        "ms" => Ok(Duration::from_millis(n)),
+        "s" => Ok(Duration::from_secs(n)),
+        "m" => n
+            .checked_mul(60)
+            .map(Duration::from_secs)
+            .ok_or_else(too_large),
+        "h" => n
+            .checked_mul(3600)
+            .map(Duration::from_secs)
+            .ok_or_else(too_large),
+        other => Err(format!(
+            "unknown unit `{other}` in `{s}` (expected {DURATION_UNITS})"
+        )),
+    }
+}
+
 // ------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -173,6 +233,37 @@ mod tests {
         assert!(check_flag("f", "").is_err());
         assert!(check_flag("f", "-O2 -g").is_err());
         assert!(check_flag("f", "-MD").is_err());
+    }
+
+    #[test]
+    fn durations_have_a_whole_number_and_a_unit() {
+        use std::time::Duration;
+        assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
+        assert_eq!(parse_duration("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_duration("2m"), Ok(Duration::from_secs(120)));
+        assert_eq!(parse_duration("1h"), Ok(Duration::from_secs(3600)));
+        assert_eq!(parse_duration("007s"), Ok(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn bad_durations_say_why() {
+        let why = |s: &str| parse_duration(s).unwrap_err();
+        assert!(why("0s").contains("greater than zero"), "{}", why("0s"));
+        assert!(why("0ms").contains("greater than zero"));
+        assert!(why("-5s").contains("negative"), "{}", why("-5s"));
+        assert!(why("30").contains("no unit"), "{}", why("30"));
+        assert!(why("30").contains("ms, s, m or h"));
+        let e = why("2d");
+        assert!(
+            e.contains("unknown unit `d`") && e.contains("ms, s, m or h"),
+            "{e}"
+        );
+        assert!(why("").contains("empty"));
+        assert!(why("s").contains("number"), "{}", why("s"));
+        assert!(why("1.5s").contains("whole number"), "{}", why("1.5s"));
+        assert!(why("30 s").contains("whitespace"), "{}", why("30 s"));
+        assert!(why("99999999999999999999s").contains("too large"));
+        assert!(why(&format!("{}h", u64::MAX)).contains("too large"));
     }
 
     #[test]
