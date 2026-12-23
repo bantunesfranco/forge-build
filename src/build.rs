@@ -361,11 +361,8 @@ pub fn build(
                 }
                 if opts.verbose {
                     opts.progress.line(format_args!("  reason: {}", dirty[&id]));
-                    opts.progress.line(format_args!(
-                        "  {} {}",
-                        specs[id].program,
-                        specs[id].args.join(" ")
-                    ));
+                    opts.progress
+                        .line(format_args!("  {}", specs[id].display()));
                 }
 
                 // snapshot the inputs *before* the command can see them change
