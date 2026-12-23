@@ -3,13 +3,19 @@
 //! real build of tests that call library-internal functions.
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 
 use common::{Fixture, VersionStub};
 use forge_build::{
     build::command_for,
     compdb,
     configure::model::Invocation,
+    executor::{CommandSpec, Executor, Outcome},
     explain::{explain_arg, explain_config},
     graph::{Graph, GraphError, Task, TaskKind},
     project::{BuildTargetKind, Project},
@@ -598,6 +604,137 @@ fn a_copy_task_copies_the_file_itself_and_is_tracked() {
             .dirty
             .is_empty()
     );
+}
+
+// A DLL copy sits downstream of the DLL's link, so early cutoff applies to it
+// like to an archive: when the DLL was rebuilt but came out identical, the copy
+// beside the test program is not made again.
+
+/// Runs no process. A compile writes the source's text as the object; a link
+/// writes `exe` for a program and, for the DLL, either a fixed `dll` or the
+/// objects it was given (plus a fixed import library).
+struct FakeToolchain {
+    log: Mutex<Vec<String>>,
+    dll_follows_objects: bool,
+}
+
+impl Executor for FakeToolchain {
+    fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+        let ok = |stdout: &str| {
+            Ok(Outcome {
+                code: Some(0),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        };
+        let args = &spec.args;
+        if args.iter().any(|a| a == "--version") {
+            return ok("clang version 17.0.0\n");
+        }
+        let after = |flag: &str| {
+            let i = args.iter().position(|a| a == flag)?;
+            args.get(i + 1).cloned()
+        };
+        let out = after("-o").expect("a compile or a link names its output with -o");
+        let bytes = if let Some(source) = after("-c") {
+            let depfile = after("-MF").expect("a compile writes a depfile");
+            std::fs::write(spec.cwd.join(depfile), format!("{out}: {source}\n"))?;
+            self.log.lock().unwrap().push(format!("compile {source}"));
+            std::fs::read(spec.cwd.join(&source))?
+        } else {
+            self.log.lock().unwrap().push(format!("link {out}"));
+            // the import library of a DLL
+            if let Some(implib) = args.iter().find_map(|a| a.strip_prefix("-Wl,/IMPLIB:")) {
+                std::fs::write(spec.cwd.join(implib), b"implib")?;
+            }
+            if !out.ends_with(".dll") {
+                b"exe".to_vec()
+            } else if self.dll_follows_objects {
+                args.iter()
+                    .take_while(|a| !a.starts_with('-'))
+                    .flat_map(|o| std::fs::read(spec.cwd.join(o)).unwrap())
+                    .collect()
+            } else {
+                b"dll".to_vec()
+            }
+        };
+        std::fs::write(spec.cwd.join(out), bytes)?;
+        ok("")
+    }
+}
+
+/// Builds the Windows test of a shared library, edits the library's source,
+/// builds again, and says whether the DLL copy beside the program was made
+/// again. The copy's modification time is set far in the past before the
+/// second build, so a copy made then shows.
+fn copy_made_again_after_edit(dll_follows_objects: bool) -> bool {
+    let manifest = concat!(
+        "[workspace]\nname = \"t\"\nversion = \"1\"\ncxx = \"17\"\n",
+        "[lib.util]\nkind = \"shared\"\nsources = [\"util.cpp\"]\n",
+        "[test.t]\nsources = [\"t.cpp\"]\ndeps = [\"util\"]\n",
+    );
+    let f = Fixture::new(manifest);
+    f.write("util.cpp", "int util() { return 1; }\n");
+    f.write("t.cpp", "int main() { return 0; }\n");
+    let p = load_for(&f, Some("x86_64-windows"));
+    let graph = Graph::with_tests(&p).unwrap();
+    let fake = FakeToolchain {
+        log: Mutex::new(vec![]),
+        dll_follows_objects,
+    };
+    let copy = f.root.join("build/x86_64-windows/debug/test/util.dll");
+
+    forge_build::build::build(&p, &graph, &fake, common::jobs(1)).unwrap();
+    assert!(copy.is_file(), "the first build copies the DLL");
+    assert!(
+        fake.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("util.dll")),
+        "{:?}",
+        fake.log
+    );
+
+    // The copy's content is what the planner looks at, not its time.
+    let past = SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    {
+        let dirty = forge_build::build::prepare(&graph, &p, &fake).dirty;
+        assert!(dirty.is_empty(), "{dirty:?}");
+    }
+
+    // A comment edit: the compile runs and its object differs from the last.
+    f.write("util.cpp", "int util() { return 1; } // comment\n");
+    fake.log.lock().unwrap().clear();
+    forge_build::build::build(&p, &graph, &fake, common::jobs(1)).unwrap();
+    let log = fake.log.lock().unwrap().clone();
+    assert!(log.iter().any(|l| l == "compile util.cpp"), "{log:?}");
+    assert!(
+        log.iter().any(|l| l.ends_with("util.dll")),
+        "the DLL is relinked: {log:?}"
+    );
+    assert!(
+        forge_build::build::prepare(&graph, &p, &fake)
+            .dirty
+            .is_empty()
+    );
+    std::fs::metadata(&copy).unwrap().modified().unwrap() > past
+}
+
+#[test]
+fn a_dll_copy_is_cut_off_when_the_rebuilt_dll_is_identical() {
+    assert!(!copy_made_again_after_edit(false));
+}
+
+#[test]
+fn a_dll_copy_is_made_again_when_the_rebuilt_dll_differs() {
+    assert!(copy_made_again_after_edit(true));
 }
 
 // -------------------------------------------------------- explain / compdb
