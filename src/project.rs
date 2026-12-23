@@ -485,13 +485,14 @@ impl Project {
             // Every program has its own run path, as its directory has its
             // own depth below the build directory.
             let program_links: Vec<Vec<String>> = match (test, &target.test) {
-                (Some((_, eff)), Some(tt)) => tt
+                (Some((t, eff)), Some(tt)) => tt
                     .programs
                     .iter()
                     .map(|p| {
                         flags::test_link_args(
                             c,
                             eff,
+                            t.unit.subsystem,
                             &artifact,
                             &external,
                             p.name.split('/').count(),

@@ -352,6 +352,7 @@ pub fn link_args(
 pub fn test_link_args(
     c: &Configured,
     eff: &TestEffective,
+    subsystem: Option<Subsystem>,
     artifact: &dyn Fn(usize) -> PathBuf,
     external_libs: &[PathBuf],
     depth: usize,
@@ -363,7 +364,12 @@ pub fn test_link_args(
         external: external_libs,
         run_depth: depth,
     };
-    link_args_for(c, None, &inputs, artifact)
+    let mut args = link_args_for(c, None, &inputs, artifact);
+    // A test is configured like a bin, so its `subsystem` applies like a bin's.
+    if c.platform.os == Os::Windows && subsystem == Some(Subsystem::Windows) {
+        args.extend(subsystem_args(c.platform.compiler));
+    }
+    args
 }
 
 /// What a link takes in, besides the object files.
@@ -1337,6 +1343,40 @@ sources = [\"m.c\"]
                 .iter()
                 .any(|a| a.starts_with("--sysroot"))
         );
+    }
+
+    #[test]
+    fn a_test_programs_subsystem_follows_the_bin_rules() {
+        let src = |extra: &str| format!("[test.t]\nsources = [\"t.c\"]\n{extra}");
+        let args = |platform: Platform, extra: &str| {
+            let c = build(&src(extra), &["t.c"], platform, None);
+            let t = &c.tests[0];
+            let eff = crate::configure::model::test_effective(&c, t);
+            test_link_args(&c, &eff, t.unit.subsystem, &artifact_of(&c), &[], 1)
+        };
+        let gui = "subsystem = \"windows\"\n";
+        let a = args(windows(Compiler::Msvc), gui);
+        assert_eq!(
+            &a[a.len() - 2..],
+            ["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]
+        );
+        let a = args(windows(Compiler::Gcc), gui);
+        assert_eq!(a.last().unwrap(), "-mwindows");
+        // Ignored elsewhere, and the console subsystem adds nothing.
+        for (p, extra) in [
+            (linux(Compiler::Gcc), gui),
+            (plat(Os::Macos, Compiler::AppleClang), gui),
+            (windows(Compiler::Msvc), "subsystem = \"console\"\n"),
+            (windows(Compiler::Msvc), ""),
+        ] {
+            let a = args(p, extra);
+            assert!(
+                !a.iter().any(|x| x.contains("indows")
+                    || x.contains("ENTRY")
+                    || x.contains("SUBSYSTEM")),
+                "{a:?}"
+            );
+        }
     }
 
     #[test]
