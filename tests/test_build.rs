@@ -87,6 +87,15 @@ fn fixture(manifest: &str, files: &[&str]) -> Fixture {
     f
 }
 
+/// A path below the build directory of the pinned Linux target. The graph
+/// tests pin the target (the compiler is a stub, so any host can plan for it)
+/// so that file names, library names and run paths do not depend on the host.
+macro_rules! d {
+    ($rest:literal) => {
+        concat!("build/x86_64-linux/debug/", $rest)
+    };
+}
+
 fn load_for(f: &Fixture, target: Option<&str>) -> Project {
     let inv = Invocation {
         target: target.map(String::from),
@@ -95,8 +104,18 @@ fn load_for(f: &Fixture, target: Option<&str>) -> Project {
     f.load_with(&inv, &VersionStub).unwrap()
 }
 
+/// The project as planned for `x86_64-linux`, whatever the host is.
+fn linux(f: &Fixture) -> Project {
+    load_for(f, Some("x86_64-linux"))
+}
+
 fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// `text` with `/` between path components, as on Unix.
+fn unix(text: String) -> String {
+    text.replace('\\', "/")
 }
 
 fn paths(list: &[PathBuf]) -> Vec<String> {
@@ -128,7 +147,7 @@ fn outputs(graph: &Graph) -> Vec<String> {
 #[test]
 fn a_plain_build_has_no_test_tasks() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::from_project(&p).unwrap();
     let all = outputs(&graph);
     assert!(
@@ -150,7 +169,7 @@ fn a_plain_build_has_no_test_tasks() {
 #[test]
 fn shared_sources_are_compiled_once_per_table() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::with_tests(&p).unwrap();
     for src in [
         "engine/tests/support/helper.cpp",
@@ -162,11 +181,11 @@ fn shared_sources_are_compiled_once_per_table() {
     let helper = &compiles_of(&graph, "engine/tests/support/helper.cpp")[0].outputs[0];
     assert_eq!(
         slashed(helper),
-        "build/debug/obj/test/engine/unit/engine/tests/support/helper.cpp.o"
+        d!("obj/test/engine/unit/engine/tests/support/helper.cpp.o")
     );
     // Both programs link that one object; the entry object is the program's own.
-    let pool = link(&graph, "build/debug/test/engine/unit/pool");
-    let vec = link(&graph, "build/debug/test/engine/unit/vec");
+    let pool = link(&graph, d!("test/engine/unit/pool"));
+    let vec = link(&graph, d!("test/engine/unit/vec"));
     assert!(pool.inputs.contains(helper) && vec.inputs.contains(helper));
     let own = |t: &Task| -> Vec<String> {
         paths(&t.inputs)
@@ -176,29 +195,29 @@ fn shared_sources_are_compiled_once_per_table() {
     };
     assert_eq!(
         own(pool),
-        ["build/debug/obj/test/engine/unit/engine/tests/pool.cpp.o"]
+        [d!("obj/test/engine/unit/engine/tests/pool.cpp.o")]
     );
     assert_eq!(
         own(vec),
-        ["build/debug/obj/test/engine/unit/engine/tests/vec.cpp.o"]
+        [d!("obj/test/engine/unit/engine/tests/vec.cpp.o")]
     );
 }
 
 #[test]
 fn a_table_without_programs_is_one_program_named_after_it() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::with_tests(&p).unwrap();
-    let scenes = link(&graph, "build/debug/test/scenes");
+    let scenes = link(&graph, d!("test/scenes"));
     assert_eq!(scenes.kind, TaskKind::Link);
     assert_eq!(
         paths(&scenes.inputs),
         [
-            "build/debug/obj/test/scenes/tests/scenes/a.cpp.o",
-            "build/debug/obj/test/scenes/tests/scenes/b.cpp.o"
+            d!("obj/test/scenes/tests/scenes/a.cpp.o"),
+            d!("obj/test/scenes/tests/scenes/b.cpp.o")
         ]
     );
-    let solo = link(&graph, "build/debug/test/engine/solo");
+    let solo = link(&graph, d!("test/engine/solo"));
     assert!(
         paths(&solo.inputs)
             .iter()
@@ -209,13 +228,13 @@ fn a_table_without_programs_is_one_program_named_after_it() {
 #[test]
 fn a_scoped_test_links_the_library_objects_not_its_archive() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::with_tests(&p).unwrap();
-    let pool = link(&graph, "build/debug/test/engine/unit/pool");
+    let pool = link(&graph, d!("test/engine/unit/pool"));
     let inputs = paths(&pool.inputs);
     for object in [
-        "build/debug/obj/engine/engine/src/a.cpp.o",
-        "build/debug/obj/engine/engine/src/b.cpp.o",
+        d!("obj/engine/engine/src/a.cpp.o"),
+        d!("obj/engine/engine/src/b.cpp.o"),
     ] {
         assert!(inputs.contains(&object.to_string()), "{inputs:?}");
     }
@@ -249,14 +268,14 @@ fn a_scoped_test_links_the_library_objects_not_its_archive() {
 #[test]
 fn a_scoped_test_of_a_shared_library_links_its_objects_too() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::with_tests(&p).unwrap();
-    let unit = link(&graph, "build/debug/test/util/unit");
+    let unit = link(&graph, d!("test/util/unit"));
     assert_eq!(
         paths(&unit.inputs),
         [
-            "build/debug/obj/test/util/unit/util/tests/u.cpp.o",
-            "build/debug/obj/util/util/util.cpp.o"
+            d!("obj/test/util/unit/util/tests/u.cpp.o"),
+            d!("obj/util/util/util.cpp.o")
         ]
     );
     assert!(
@@ -272,9 +291,9 @@ fn a_scoped_test_of_a_shared_library_links_its_objects_too() {
 #[test]
 fn a_top_level_test_links_the_archive() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::with_tests(&p).unwrap();
-    let scenes = link(&graph, "build/debug/test/scenes");
+    let scenes = link(&graph, d!("test/scenes"));
     let implicit = paths(&scenes.implicit_inputs);
     assert!(
         implicit.iter().any(|i| i.ends_with("lib/libengine.a")),
@@ -292,7 +311,7 @@ fn a_top_level_test_links_the_archive() {
 #[test]
 fn a_test_compiles_with_the_library_settings_but_not_its_warnings() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::with_tests(&p).unwrap();
     let scoped = common::compile_args_of(&p, &graph, "engine/tests/pool.cpp");
     assert!(
@@ -327,28 +346,28 @@ fn a_test_compiles_with_the_library_settings_but_not_its_warnings() {
 #[test]
 fn building_a_test_builds_that_table_and_what_it_needs() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let all = Graph::with_tests(&p).unwrap();
     let unit = outputs(&all.select_target(&p, "engine/unit").unwrap());
     for want in [
-        "build/debug/test/engine/unit/pool",
-        "build/debug/test/engine/unit/vec",
-        "build/debug/lib/libutil.so",
-        "build/debug/obj/engine/engine/src/a.cpp.o",
+        d!("test/engine/unit/pool"),
+        d!("test/engine/unit/vec"),
+        d!("lib/libutil.so"),
+        d!("obj/engine/engine/src/a.cpp.o"),
     ] {
         assert!(unit.contains(&want.to_string()), "{want} in {unit:?}");
     }
     for not in [
-        "build/debug/test/scenes",
-        "build/debug/test/engine/solo",
-        "build/debug/bin/app",
-        "build/debug/lib/libengine.a",
+        d!("test/scenes"),
+        d!("test/engine/solo"),
+        d!("bin/app"),
+        d!("lib/libengine.a"),
     ] {
         assert!(!unit.contains(&not.to_string()), "{not} in {unit:?}");
     }
     let scenes = outputs(&all.select_target(&p, "scenes").unwrap());
-    assert!(scenes.contains(&"build/debug/lib/libengine.a".to_string()));
-    assert!(scenes.contains(&"build/debug/test/scenes".to_string()));
+    assert!(scenes.contains(&d!("lib/libengine.a").to_string()));
+    assert!(scenes.contains(&d!("test/scenes").to_string()));
     assert!(
         !scenes.iter().any(|o| o.contains("test/engine")),
         "{scenes:?}"
@@ -364,12 +383,12 @@ fn building_a_test_builds_that_table_and_what_it_needs() {
 #[test]
 fn selected_programs_build_alone() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::for_programs(&p, &["engine/unit/pool", "scenes"]).unwrap();
     let out = outputs(&graph);
-    assert!(out.contains(&"build/debug/test/engine/unit/pool".to_string()));
-    assert!(out.contains(&"build/debug/test/scenes".to_string()));
-    assert!(!out.contains(&"build/debug/test/engine/unit/vec".to_string()));
+    assert!(out.contains(&d!("test/engine/unit/pool").to_string()));
+    assert!(out.contains(&d!("test/scenes").to_string()));
+    assert!(!out.contains(&d!("test/engine/unit/vec").to_string()));
     assert!(
         !out.iter().any(|o| o.contains("vec.cpp")),
         "the other program's object is not built: {out:?}"
@@ -393,7 +412,7 @@ fn two_tables_may_share_a_helper_without_sharing_objects() {
         MANIFEST.split("[lib.engine]").next().unwrap()
     );
     let f = fixture(&manifest, &["one.cpp", "two.cpp", "shared/h.cpp"]);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::with_tests(&p).unwrap();
     let objects: Vec<String> = compiles_of(&graph, "shared/h.cpp")
         .iter()
@@ -402,8 +421,8 @@ fn two_tables_may_share_a_helper_without_sharing_objects() {
     assert_eq!(
         objects,
         [
-            "build/debug/obj/test/one/shared/h.cpp.o",
-            "build/debug/obj/test/two/shared/h.cpp.o"
+            d!("obj/test/one/shared/h.cpp.o"),
+            d!("obj/test/two/shared/h.cpp.o")
         ]
     );
 }
@@ -413,11 +432,11 @@ fn two_tables_may_share_a_helper_without_sharing_objects() {
 #[test]
 fn programs_go_below_the_test_directory() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     for (name, want) in [
-        ("scenes", "build/debug/test/scenes"),
-        ("engine/unit/pool", "build/debug/test/engine/unit/pool"),
-        ("engine/solo", "build/debug/test/engine/solo"),
+        ("scenes", d!("test/scenes")),
+        ("engine/unit/pool", d!("test/engine/unit/pool")),
+        ("engine/solo", d!("test/engine/solo")),
     ] {
         assert_eq!(slashed(&p.program_output_path(name)), want);
     }
@@ -467,7 +486,7 @@ fn rpaths(args: &[String]) -> Vec<&str> {
 fn run_paths_climb_from_the_programs_directory_to_lib() {
     let f = fixture(MANIFEST, FILES);
     for (target, here, up) in [
-        (None, "$ORIGIN", "$ORIGIN"),
+        (Some("x86_64-linux"), "$ORIGIN", "$ORIGIN"),
         (Some("arm64-macos"), "@loader_path", "@loader_path"),
     ] {
         let p = load_for(&f, target);
@@ -476,12 +495,12 @@ fn run_paths_climb_from_the_programs_directory_to_lib() {
             let out = p.program_output_path(name);
             command_for(link(&graph, &slashed(&out)), &p).args
         };
-        // build/debug/test/scenes: lib is one directory up
+        // <build>/test/scenes: lib is one directory up
         assert_eq!(
             rpaths(&args("scenes")),
             [format!("{up}/../lib"), here.to_string()]
         );
-        // build/debug/test/engine/unit/pool: three up
+        // <build>/test/engine/unit/pool: three up
         assert_eq!(
             rpaths(&args("engine/unit/pool")),
             [format!("{up}/../../../lib"), here.to_string()]
@@ -491,9 +510,9 @@ fn run_paths_climb_from_the_programs_directory_to_lib() {
         assert!(rpaths(&args("engine/solo")).is_empty());
     }
     // A bin is unchanged.
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::from_project(&p).unwrap();
-    let app = command_for(link(&graph, "build/debug/bin/app"), &p).args;
+    let app = command_for(link(&graph, d!("bin/app")), &p).args;
     assert!(rpaths(&app).is_empty(), "no shared library: {app:?}");
 }
 
@@ -504,9 +523,9 @@ fn the_run_path_of_a_table_without_programs_counts_its_name() {
         "[lib.engine.test.solo]\nsources = [\"engine/tests/solo/*.cpp\"]\ndeps = [\"util\"]\n",
     );
     let f = fixture(&manifest, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let graph = Graph::with_tests(&p).unwrap();
-    let args = command_for(link(&graph, "build/debug/test/engine/solo"), &p).args;
+    let args = command_for(link(&graph, d!("test/engine/solo")), &p).args;
     assert_eq!(
         rpaths(&args),
         ["$ORIGIN/../../lib".to_string(), "$ORIGIN".to_string()]
@@ -561,9 +580,9 @@ fn windows_programs_get_the_dlls_they_load_next_to_them() {
         "{copies:?}"
     );
     // And nowhere else is a DLL copied.
-    let linux = load_for(&f, None);
+    let elsewhere = linux(&f);
     assert!(
-        Graph::with_tests(&linux)
+        Graph::with_tests(&elsewhere)
             .unwrap()
             .tasks
             .iter()
@@ -574,7 +593,7 @@ fn windows_programs_get_the_dlls_they_load_next_to_them() {
 #[test]
 fn a_copy_task_copies_the_file_itself_and_is_tracked() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     f.write("from/util.dll", "dll bytes");
     let task = Task {
         kind: TaskKind::Copy,
@@ -742,15 +761,15 @@ fn a_dll_copy_is_made_again_when_the_rebuilt_dll_differs() {
 #[test]
 fn explain_shows_the_merged_settings_and_what_a_scoped_test_gets() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
-    let scoped = explain_config(&p, "engine/unit").unwrap();
+    let p = linux(&f);
+    let scoped = unix(explain_config(&p, "engine/unit").unwrap());
     for want in [
         "lib.engine.test.unit  [test, scoped to lib.engine]",
         "deps (private):",
         "util",
         "programs:",
         "engine/unit/pool",
-        "-> build/debug/test/engine/unit/pool",
+        concat!("-> ", d!("test/engine/unit/pool")),
         "engine/unit/vec",
         "from lib.engine (full access; its objects are linked, not its archive):",
         "defines: ENGINE_INTERNAL",
@@ -760,8 +779,11 @@ fn explain_shows_the_merged_settings_and_what_a_scoped_test_gets() {
         assert!(scoped.contains(want), "{want:?} in\n{scoped}");
     }
     // The table can be named as written, too.
-    assert_eq!(explain_config(&p, "lib.engine.test.unit").unwrap(), scoped);
-    let top = explain_config(&p, "scenes").unwrap();
+    assert_eq!(
+        unix(explain_config(&p, "lib.engine.test.unit").unwrap()),
+        scoped
+    );
+    let top = unix(explain_config(&p, "scenes").unwrap());
     assert!(top.contains("test.scenes  [test]"), "{top}");
     assert!(!top.contains("full access"), "{top}");
     assert!(top.contains("from deps:"), "{top}");
@@ -771,11 +793,11 @@ fn explain_shows_the_merged_settings_and_what_a_scoped_test_gets() {
 #[test]
 fn explain_names_the_test_tables_and_explains_their_links() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let cwd = f.root.clone();
-    let summary = explain_arg(&p, None, &cwd, &VersionStub).unwrap();
+    let summary = unix(explain_arg(&p, None, &cwd, &VersionStub).unwrap());
     // The plan covers what `forge build` builds; the tests are listed beside it.
-    assert!(!summary.contains("build/debug/test/scenes:"), "{summary}");
+    assert!(!summary.contains(d!("test/scenes:")), "{summary}");
     assert!(
         summary.contains("Tests (not built by `forge build`"),
         "{summary}"
@@ -786,14 +808,14 @@ fn explain_names_the_test_tables_and_explains_their_links() {
     );
     assert!(summary.contains("scenes  [scenes]"), "{summary}");
 
-    let text = explain_arg(&p, Some(Path::new("engine/unit")), &cwd, &VersionStub).unwrap();
+    let text = unix(explain_arg(&p, Some(Path::new("engine/unit")), &cwd, &VersionStub).unwrap());
     assert!(
         text.contains("lib.engine.test.unit  [test, scoped"),
         "{text}"
     );
     for want in [
-        "build/debug/test/engine/unit/pool  [link C++]",
-        "build/debug/test/engine/unit/vec  [link C++]",
+        d!("test/engine/unit/pool  [link C++]"),
+        d!("test/engine/unit/vec  [link C++]"),
         "reason:   no previous build record",
     ] {
         assert!(text.contains(want), "{want:?} in\n{text}");
@@ -801,9 +823,7 @@ fn explain_names_the_test_tables_and_explains_their_links() {
     // A test's object or program can be asked for by path.
     let object = explain_arg(
         &p,
-        Some(Path::new(
-            "build/debug/obj/test/scenes/tests/scenes/a.cpp.o",
-        )),
+        Some(Path::new(d!("obj/test/scenes/tests/scenes/a.cpp.o"))),
         &cwd,
         &VersionStub,
     )
@@ -822,9 +842,9 @@ fn explain_names_the_test_tables_and_explains_their_links() {
 #[test]
 fn compile_commands_include_every_test_source_without_building() {
     let f = fixture(MANIFEST, FILES);
-    let p = load_for(&f, None);
+    let p = linux(&f);
     let entries = compdb::entries(&p, &Graph::with_tests(&p).unwrap());
-    let files: Vec<&str> = entries.iter().map(|e| e.file.as_str()).collect();
+    let files: Vec<String> = entries.iter().map(|e| unix(e.file.clone())).collect();
     for src in [
         "engine/tests/pool.cpp",
         "engine/tests/vec.cpp",
@@ -837,15 +857,14 @@ fn compile_commands_include_every_test_source_without_building() {
     }
     let pool = entries
         .iter()
-        .find(|e| e.file.ends_with("engine/tests/pool.cpp"))
+        .find(|e| unix(e.file.clone()).ends_with("engine/tests/pool.cpp"))
         .unwrap();
     assert!(
         pool.arguments.contains(&"-DENGINE_INTERNAL".to_string()),
         "{pool:?}"
     );
     assert!(
-        pool.output
-            .ends_with("build/debug/obj/test/engine/unit/engine/tests/pool.cpp.o"),
+        unix(pool.output.clone()).ends_with(d!("obj/test/engine/unit/engine/tests/pool.cpp.o")),
         "{pool:?}"
     );
 }
@@ -986,11 +1005,11 @@ fn run_program(f: &Fixture, name: &str) {
 
 fn forge_ok(f: &Fixture, args: &[&str]) -> String {
     let out = f.forge(args);
-    let text = format!(
+    let text = unix(format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    ));
     assert!(out.status.success(), "forge {args:?}: {text}");
     text
 }

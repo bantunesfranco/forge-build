@@ -3,9 +3,9 @@
 //! tests have. The link side of a scoped test's full access is computed by
 //! `model::test_effective`.
 //!
-//! Tests are configured in two steps: [`configure_tests`] after the targets
+//! Tests are configured in two steps: `configure_tests` after the targets
 //! (they need the libs and bins, and merge like a bin does), and
-//! [`check_tests`] once the dependencies are in the unit list and the unit graph
+//! `check_tests` once the dependencies are in the unit list and the unit graph
 //! is known.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
