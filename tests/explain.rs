@@ -143,7 +143,9 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
 
     exec.clear();
     build(&project, &graph, &exec, jobs(2)).unwrap();
-    assert_eq!(exec.real_runs(), 2, "exactly one compile and the link");
+    // A comment on the header's own line leaves the object byte-identical
+    // (the commands are deterministic), so the planned link is cut off.
+    assert_eq!(exec.real_runs(), 1, "one compile; the link is skipped");
 }
 
 // ---- explain <unit>: the merged configuration with value origins ----

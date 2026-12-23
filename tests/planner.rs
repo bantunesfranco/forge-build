@@ -112,8 +112,15 @@ fn incremental_behaviour() {
     run(&f, &exec, 2).unwrap();
     assert!(exec.runs().is_empty(), "no-op build ran {:?}", exec.runs());
 
-    // header used by main.cpp only: one compile + relink
+    // header used by main.cpp only: one compile. A comment on the same line
+    // leaves the object byte-identical, so the link is cut off.
     f.write("include/a.hpp", "inline int a() { return 1; } // edited\n");
+    exec.clear();
+    run(&f, &exec, 2).unwrap();
+    assert_eq!(exec.runs(), vec!["src/main.cpp".to_string()]);
+
+    // a header edit that changes the object does relink
+    f.write("include/a.hpp", "inline int a() { return 1 + 0; }\n");
     exec.clear();
     run(&f, &exec, 2).unwrap();
     assert_eq!(
@@ -126,16 +133,13 @@ fn incremental_behaviour() {
     run(&f, &exec, 2).unwrap();
     assert!(exec.runs().is_empty(), "{:?}", exec.runs());
 
-    // deleted object is recreated, and the link reruns
+    // a deleted object is recreated; it comes out the same, so no relink
     let project = f.load().unwrap();
     let obj = project.target_object_path("app", std::path::Path::new("src/other.cpp"));
     fs::remove_file(f.root.join(obj)).unwrap();
     exec.clear();
     run(&f, &exec, 2).unwrap();
-    assert_eq!(
-        sorted(exec.runs()),
-        vec!["link".to_string(), "src/other.cpp".to_string()]
-    );
+    assert_eq!(exec.runs(), vec!["src/other.cpp".to_string()]);
 }
 
 #[test]
@@ -196,9 +200,14 @@ fn changed_flags_rebuild_everything() {
             "include = [\"include\"]\ndefines = [\"CHANGED\"]",
         ),
     );
+    // The define is unused, so both objects come out the same and the link,
+    // whose own command did not change, is cut off.
     exec.clear();
     run(&f, &exec, 2).unwrap();
-    assert_eq!(exec.runs().len(), 3, "{:?}", exec.runs());
+    assert_eq!(
+        sorted(exec.runs()),
+        vec!["src/main.cpp".to_string(), "src/other.cpp".to_string()]
+    );
 }
 
 #[test]
@@ -266,10 +275,8 @@ fn changing_one_targets_defines_rebuilds_only_that_target() {
     );
     exec.clear();
     run(&f, &exec, 2).unwrap();
-    assert_eq!(
-        sorted(exec.runs()),
-        vec!["a/main.cpp".to_string(), "link".to_string()]
-    );
+    // the unused define changes nothing in the object, so no relink
+    assert_eq!(exec.runs(), vec!["a/main.cpp".to_string()]);
 }
 
 #[test]
@@ -310,7 +317,8 @@ fn option_change_rebuilds() {
 
     exec.clear();
     run_with(&f, &inv, &exec, 2).unwrap();
-    assert_eq!(exec.runs().len(), 3, "{:?}", exec.runs());
+    // two compiles; the link's command is unchanged and the objects are the same
+    assert_eq!(exec.runs().len(), 2, "{:?}", exec.runs());
     assert!(
         exec.0
             .lock()

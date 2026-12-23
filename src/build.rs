@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -300,6 +300,32 @@ fn make_record(
     })
 }
 
+/// Whether `task`, planned only because something upstream was rebuilt, still
+/// matches its saved record now that the upstream has finished.
+///
+/// Everything is hashed fresh from disk: the task's outputs, its inputs, and
+/// the recorded inputs (which include discovered headers). That is the
+/// snapshot `planner::record_reason` needs to be trustworthy. Without a record
+/// the answer is `false`, so the task runs.
+fn rebuilt_inputs_unchanged(
+    root: &Path,
+    task: &Task,
+    db: &Database,
+    command_hash: &[u8; 32],
+) -> bool {
+    let Some(rec) = db.tasks.get(&task.outputs[0]) else {
+        return false;
+    };
+    let paths: BTreeSet<&PathBuf> = task
+        .outputs
+        .iter()
+        .chain(task.all_inputs())
+        .chain(rec.inputs.keys())
+        .collect();
+    let snap = database::states(root, paths);
+    planner::record_reason(task, rec, &snap, command_hash).is_none()
+}
+
 pub fn build(
     project: &Project,
     graph: &Graph,
@@ -345,8 +371,24 @@ pub fn build(
             while failed == 0 && running < jobs {
                 let Some(id) = ready.pop_front() else { break };
 
+                let task = &graph.tasks[id];
+                let out = &task.outputs[0];
+
+                // Early cutoff: planned only because an upstream task is being
+                // rebuilt. If that task has finished and its output came out
+                // the same, nothing about this one changed. This is decided
+                // before the archive is deleted or anything is printed.
+                let cut_off = matches!(dirty.get(&id), Some(DirtyReason::InputRebuilt(_)))
+                    && rebuilt_inputs_unchanged(root, task, &db, &hashes[id]);
+                if cut_off && opts.verbose {
+                    opts.progress.line(format_args!(
+                        "Skipping {} (rebuilt inputs are unchanged)",
+                        out.display()
+                    ));
+                }
+
                 // up to date: nothing to run, but its dependents may proceed
-                if !dirty.contains_key(&id) {
+                if cut_off || !dirty.contains_key(&id) {
                     for &next in graph.dependents(id) {
                         pending[next] -= 1;
                         if pending[next] == 0 {
@@ -355,9 +397,6 @@ pub fn build(
                     }
                     continue;
                 }
-
-                let task = &graph.tasks[id];
-                let out = &task.outputs[0];
 
                 // every output needs its directory (the depfile lives apart from the object)
                 let mut dir_failed = false;
