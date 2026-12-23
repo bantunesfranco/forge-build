@@ -71,16 +71,20 @@ variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries
 
 | Command | What it does |
 | --- | --- |
-| `forge build [NAME] [-j N] [-v]` | Build all libraries and bins, or the named target and its dependency closure. Test programs are built only when named. `-v` prints each command and why it runs. |
-| `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [-- ARGS...]` | Build the selected test programs and run them in parallel. See Tests below. |
-| `forge run [NAME] [-j N] [-v] [-- ARGS...]` | Build the bin (and its dependency closure, like `forge build NAME`), then run it. Without a name, the manifest's only bin; with several bins you must name one. Arguments after `--` go to the program unchanged. It runs in the directory you started `forge` from, with your environment and standard streams, and `forge` exits with its exit code (128 plus the signal number on Unix when a signal killed it). A `Running <path>` line and the build progress (`Compiling ...`, `Build is up to date`) go to stderr, so stdout holds only the program's output. If the build fails the program is not run. With `--target` for another platform it builds but refuses to run. |
-| `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-j N] [-v]` | Build the libraries and bins (or the named ones) in the `release` profile and copy them, their public headers and a `pkg-config` file per library to a prefix. See Installing below. |
+| `forge build [NAME] [-j N] [-v] [--refresh-deps]` | Build all libraries and bins, or the named target and its dependency closure. Test programs are built only when named. `-v` prints each command and why it runs. |
+| `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [--refresh-deps] [-- ARGS...]` | Build the selected test programs and run them in parallel. See Tests below. |
+| `forge run [NAME] [-j N] [-v] [--refresh-deps] [-- ARGS...]` | Build the bin (and its dependency closure, like `forge build NAME`), then run it. Without a name, the manifest's only bin; with several bins you must name one. Arguments after `--` go to the program unchanged. It runs in the directory you started `forge` from, with your environment and standard streams, and `forge` exits with its exit code (128 plus the signal number on Unix when a signal killed it). A `Running <path>` line and the build progress (`Compiling ...`, `Build is up to date`) go to stderr, so stdout holds only the program's output. If the build fails the program is not run. With `--target` for another platform it builds but refuses to run. |
+| `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-j N] [-v] [--refresh-deps]` | Build the libraries and bins (or the named ones) in the `release` profile and copy them, their public headers and a `pkg-config` file per library to a prefix. See Installing below. |
 | `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. A new project also gets `tests/smoke.cpp` (or `.c`), a test with plain asserts, and a `[test.smoke]` table for it; for existing sources it does so only when there is no `tests/` directory and the generated globs would not match the file. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
 | `forge compdb` | Write `compile_commands.json` for editors without building anything (see Editor support). |
 | `forge explain [NAME\|PATH]` | With a lib, bin or dependency name: its merged configuration and where every value came from, then why its archive or link task would rebuild. With a path: why that file is rebuilt. With nothing: one line per task. |
 | `forge graph [NAME] [--dot]` | Print all tasks or a target's dependency closure; `--dot` emits Graphviz (`... \| dot -Tpng -o graph.png`). |
 | `forge clean [--all]` | Remove the selected profile's build directory, or all of `build/`. |
 | `forge update [DEP]` | Resolve git dependencies again and rewrite `project.lock`. Builds nothing. |
+
+`build`, `run`, `test` and `install` take `--refresh-deps`: probe and build the
+dependencies again instead of reusing the results of the last build (see Dependency
+cache below). They also write a log of the build (see Build logs below).
 
 Global options:
 
@@ -355,6 +359,47 @@ Windows the Visual Studio default for `cl` (plus `-T ClangCL` for `clang-cl`) or
 are passed on as `CMAKE_AR`, so LTO builds archive the same way as forge's own
 libraries. A changed `options` entry or generator configures from a clean cache.
 
+#### Dependency cache
+
+Probing a `system` dependency and building a `cmake` dependency take time, so forge
+records their results in `deps.db` in the build directory (`build/<profile>/deps.db`,
+or `build/<arch>-<os>/<profile>/deps.db` with `--target`) and reuses them when nothing they depend on has changed. A missing, corrupt or older
+`deps.db` is ignored, and only successful results are recorded. Nothing is printed
+for a reused result unless you pass `--verbose`.
+
+- **`system`.** The recorded probe is used when the dependency's settings, the target
+  platform, the compiler, the `pkg-config` program that would run, the toolchain's
+  `sysroot` and these environment variables are the same as before: `PKG_CONFIG_PATH`,
+  `PKG_CONFIG_LIBDIR`, `PKG_CONFIG_SYSROOT_DIR`, `CMAKE_PREFIX_PATH`,
+  `CMAKE_MODULE_PATH`, `CMAKE_FRAMEWORK_PATH`, `CMAKE_APPBUNDLE_PATH` and `PATH`. The
+  files the probe reported must also still have their size and modification time: the
+  libraries, the `.pc` file and the include directories. An upgraded package changes
+  them, so it is probed again. A dependency that is not found is not cached, so
+  installing it is noticed on the next build, and neither is a result that names no
+  file to check.
+- **`cmake` from `git`.** The configure step is skipped when its settings are the
+  same, as before. `cmake --build` is skipped as well when the configuration and the
+  compiler are the same and the files forge read after the last build (CMake's File API
+  reply and the exposed libraries) still have the same content. forge still reads the
+  reply, so the exposed targets are the same as after a full build.
+- **`cmake` from `path`.** Always runs `cmake --build`: its sources may have been
+  edited, and only CMake knows which files it depends on. When nothing changed this is
+  quick.
+
+`--refresh-deps` ignores the cache for one command: probes and builds run, and their
+results are recorded again. `forge clean` removes `deps.db` with the build directory.
+`--verbose` says what happened to each dependency:
+
+```text
+$ forge build -v
+Using cached glfw (configuration, compiler and 2 files unchanged)
+Using cached zlib (inputs and 3 files unchanged)
+...
+$ forge build -v
+Building glfw: compiler changed
+Probing zlib: PKG_CONFIG_PATH changed
+```
+
 ### Cross builds
 
 With `--target`, `clang`, Apple clang and `clang-cl` are given `--target=<triple>`
@@ -381,6 +426,57 @@ plain `pkg-config` when the toolchain has a `sysroot` or `PKG_CONFIG_LIBDIR` or
 `usr/share/pkgconfig` and `usr/lib/<gnu-triple>/pkgconfig`, except for a variable
 that your environment already sets. There is no CMake fallback when cross-compiling;
 without a usable `pkg-config` the dependency is an error that says what to set.
+
+### Build logs
+
+`build`, `run`, `test` and `install` write a log of the command to a new directory
+named after its start time in UTC, `build/<profile>/logs/20261223T190512Z/`. The five
+newest are kept and older ones are deleted; a second run in the same second gets
+`-2`, `-3`, ... after the name. A build with nothing to do still writes one. Commands
+that build nothing (`explain`, `compdb`, `graph`, `clean`, `test --list`) write none,
+and neither does one that stops before the build starts, for example on an error in
+the manifest.
+
+```text
+build/<profile>/logs/20261223T190512Z/
+  build.log
+  timings.tsv
+  deps/glfw-configure.log     CMake output, per dependency
+  deps/glfw-build.log
+  deps/zlib-probe.log         what a system probe ran and printed
+  test.log                    forge test only
+```
+
+- **`build.log`** starts with the forge version, the command line, the profile, the
+  target platform and the start time. Then come the finished tasks in the order they
+  finished: `== Compiling <output> (1.23s, ok)` (or `Archiving`, `Linking`, `Copying`;
+  `FAILED (exit 1)` for a failed one), the command that ran after a `$`, and its full
+  stdout and stderr. A task skipped by early cutoff is `== Skipped <output> (rebuilt
+  inputs are unchanged)`. A dependency step is one line, for example
+  `== cmake build glfw (0.19s, ok) -> deps/glfw-build.log`, or `(cached)` when its
+  result was reused. A build with nothing to do says `Build is up to date`. The last
+  line is `== done (<seconds>s, ok)` or `== done (<seconds>s, FAILED: <error>)`.
+  Tasks that were up to date are not listed.
+- **`timings.tsv`** has one tab-separated row per task or dependency step that was
+  considered, written as it finishes, after the header
+  `start_ms	duration_ms	kind	name	result`. `start_ms` counts from the start of the
+  command. `kind` is `compile`, `archive`, `link`, `copy`, `cmake-configure`,
+  `cmake-build`, `probe` or `test`; `name` is the output path, or the name of the
+  dependency or test program; `result` is `ok`, `failed`, `cutoff` (skipped by early
+  cutoff) or `cached` (a dependency result that was reused).
+- **`deps/`** holds the complete output of each CMake configure and build and of each
+  system probe, which a failure message only excerpts.
+- **`test.log`** (`forge test`) has each program's `PASS` or `FAIL` line and its full
+  output, passing programs too, then the summary. Each program is also a `test` row in
+  `timings.tsv`.
+
+`forge run` logs its build; the program's own output is not logged.
+
+When a command fails, its last line on stderr is `note: full output in <path>`, the
+`build.log` of that run, or the log of the dependency step that failed, or `test.log`
+when test programs failed. With `--verbose`, a successful command ends with
+`Logs: <run directory>`. A log that cannot be written (disk full, no permission) is
+one warning, and the build goes on.
 
 ### Migrating from the old format
 
@@ -412,6 +508,12 @@ project.toml -> config (shape) -> configure (options, features, merge)
         '-> on success: read the depfile, hash inputs and outputs, record
         '-> forge.db, written atomically
 ```
+
+Before the graph is built, the dependencies are prepared: git ones are fetched, `system`
+ones probed and `cmake` ones configured and built. `deps.db` lets a build reuse a
+probe or a CMake build whose inputs have not changed (see Dependency cache). From the
+start of a command that builds, everything it does is also written to a run
+directory under `logs/` (see Build logs).
 
 **Graph.** Tasks declare input and output files, and edges are derived by matching
 outputs to inputs, as Ninja does. Compile tasks produce an object and a depfile; the
@@ -483,6 +585,8 @@ build/<profile>/lib/lib<target>.a        static library targets
 build/<profile>/lib/lib<target>.so       shared library targets (Linux; `.dylib` on macOS)
 build/<profile>/bin/<target>.dll         shared library targets (Windows), import library in lib/
 build/<profile>/forge.db                 records for this profile
+build/<profile>/deps.db                  cached probes and CMake builds of dependencies
+build/<profile>/logs/<UTC time>/         build.log, timings.tsv, deps/, test.log; newest 5
 build/<profile>/compile_commands.json    compilation database for editors
 build/compile_commands.json              copy of the one written last
 build/options.toml                       cached --opt values (host builds)
@@ -547,10 +651,6 @@ Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, 
 - **Ctrl-C is not handled specially.** A partially written output is caught on the
   next build, because its hash will not match the record.
 - **Deferred features** are listed in section 15 of the [manifest specification](docs/manifest-spec.md).
-
-## Roadmap
-
-1. Dependency task caching and build logs.
 
 ## License
 
