@@ -549,10 +549,11 @@ def progress_lines(output: str, verb: str) -> list[str]:
 def test_early_cutoff(temp_root: Path) -> None:
     """Rebuilt inputs that come out identical skip the archive and the link.
 
-    This relies on the compilers, archivers and linkers producing the same
-    bytes for the same input, which Forge asks for with its deterministic-output
-    flags. Debug info embeds source checksums on clang and MSVC, so the
-    profile has none.
+    This checks that the compiler produces the same object for an edit that
+    changes no code (Forge asks for deterministic output), and that the
+    cutoff then skips the archive and the link; neither of those runs in the
+    second build, so their own determinism is not compared here. Debug info
+    embeds source checksums on clang and MSVC, so the profile has none.
     """
     print("[TEST] early-cutoff")
 
