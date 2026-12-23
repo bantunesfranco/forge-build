@@ -27,6 +27,7 @@ pub mod pkgconfig;
 pub mod planner;
 pub mod platform;
 pub mod project;
+pub mod run_log;
 pub mod test_runner;
 pub mod test_select;
 
