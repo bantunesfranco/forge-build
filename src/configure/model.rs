@@ -252,7 +252,7 @@ pub fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
 
 // ---------------------------------------------------------------- propagation
 
-fn name_index(c: &Configured) -> HashMap<&str, usize> {
+pub(crate) fn name_index(c: &Configured) -> HashMap<&str, usize> {
     c.units
         .iter()
         .enumerate()
@@ -261,7 +261,11 @@ fn name_index(c: &Configured) -> HashMap<&str, usize> {
 }
 
 /// Dependency edges of `unit` as indices. Names were validated by `configure`.
-fn edges(c: &Configured, index: &HashMap<&str, usize>, unit: usize) -> Vec<(usize, Visibility)> {
+pub(crate) fn edges(
+    c: &Configured,
+    index: &HashMap<&str, usize>,
+    unit: usize,
+) -> Vec<(usize, Visibility)> {
     c.units[unit]
         .deps
         .iter()
