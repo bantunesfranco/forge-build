@@ -10,7 +10,7 @@ use std::{
 
 use walkdir::WalkDir;
 
-use crate::lang::Lang;
+use crate::{discover::glob_match, lang::Lang};
 
 const MANIFEST: &str = "project.toml";
 const GITIGNORE: &str = ".gitignore";
@@ -57,15 +57,17 @@ pub fn init(dir: &Path, name: Option<&str>, lang: Option<Lang>) -> Result<Create
     let test;
     if found.files == 0 {
         let lang = lang.unwrap_or(Lang::Cxx);
+        let globs = [glob_for("src", lang)];
+        let smoke = smoke_fits(dir, &globs, lang).then_some(lang);
         manifest = manifest_text(
             &name,
             &BTreeSet::from([lang]),
-            &[glob_for("src", lang)],
+            &globs,
             &[],
-            Some(smoke_table(&name, lang).as_str()),
+            smoke.map(|l| smoke_table(&name, l)).as_deref(),
         );
         starter = Some(lang);
-        test = Some(lang);
+        test = smoke;
     } else {
         let mut langs = found.langs.clone();
         langs.extend(lang);
@@ -74,16 +76,15 @@ pub fn init(dir: &Path, name: Option<&str>, lang: Option<Lang>) -> Result<Create
         // user's is mixed up with it, and only where the program's globs do not
         // reach it: a top-level `**/*.cpp` would build it into the program.
         // The globs are never changed to make room for it.
-        let smoke = (!dir.join(TESTS_DIR).exists())
-            .then(|| {
-                // the explicit language, else C++ when the sources have any
-                lang.unwrap_or(if langs.contains(&Lang::Cxx) {
-                    Lang::Cxx
-                } else {
-                    Lang::C
-                })
-            })
-            .filter(|l| !globs.contains(&format!("**/*.{}", lang_ext(*l))));
+        let smoke = Some(
+            // the explicit language, else C++ when the sources have any
+            lang.unwrap_or(if langs.contains(&Lang::Cxx) {
+                Lang::Cxx
+            } else {
+                Lang::C
+            }),
+        )
+        .filter(|l| smoke_fits(dir, &globs, *l));
         let include: Vec<String> = INCLUDE_DIRS
             .iter()
             .filter(|d| dir.join(d).is_dir())
@@ -315,6 +316,13 @@ fn manifest_text(
         text.push_str(test);
     }
     text
+}
+
+/// Whether the starter test can be added: nothing is named `tests` yet, and
+/// none of the program's globs matches the test's file.
+fn smoke_fits(dir: &Path, globs: &[String], lang: Lang) -> bool {
+    let (file, _) = smoke_source(lang);
+    !dir.join(TESTS_DIR).exists() && !globs.iter().any(|g| glob_match(g, &file))
 }
 
 /// The extension of the starter test's file.
@@ -594,6 +602,48 @@ mod tests {
             fs::read_to_string(dir.join("tests")).unwrap(),
             "not a directory"
         );
+    }
+
+    #[test]
+    fn a_file_named_tests_in_an_empty_directory_gets_no_test_either() {
+        let (_t, dir) = tmp();
+        put(&dir, "tests", "not a directory");
+        let created = init(&dir, Some("app"), None).unwrap();
+        assert!(!created.tests);
+        assert_eq!(
+            fs::read_to_string(dir.join("tests")).unwrap(),
+            "not a directory"
+        );
+        let manifest = manifest_of(&dir);
+        assert!(!manifest.contains("[test"), "{manifest}");
+        assert!(dir.join("src/main.cpp").is_file());
+        assert!(created.files.iter().all(|f| !f.starts_with("tests")));
+    }
+
+    #[test]
+    fn any_glob_that_matches_the_smoke_file_skips_the_test() {
+        let (_t, dir) = tmp();
+        // Not the plain `**/*.cpp`, but they reach tests/smoke.cpp all the same.
+        for glob in [
+            "t*/**/*.cpp",
+            "tests/**/*.cpp",
+            "te?ts/*.cpp",
+            "**/smoke.cpp",
+            "**/*.cpp",
+        ] {
+            assert!(!smoke_fits(&dir, &[glob.to_string()], Lang::Cxx), "{glob}");
+        }
+        // These cannot.
+        for glob in ["src/**/*.cpp", "t*/**/*.c", "tests2/**/*.cpp", "**/*.cc"] {
+            assert!(smoke_fits(&dir, &[glob.to_string()], Lang::Cxx), "{glob}");
+        }
+        assert!(!smoke_fits(&dir, &["t*/*.c".to_string()], Lang::C));
+        // One matching glob among others is enough.
+        assert!(!smoke_fits(
+            &dir,
+            &["src/**/*.cpp".to_string(), "t*/**/*.cpp".to_string()],
+            Lang::Cxx
+        ));
     }
 
     #[test]

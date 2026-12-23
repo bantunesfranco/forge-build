@@ -101,7 +101,7 @@ pub fn slash_relative(root: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn glob_match(pattern: &str, path: &str) -> bool {
+pub fn glob_match(pattern: &str, path: &str) -> bool {
     fn go(p: &[u8], s: &[u8]) -> bool {
         if p.is_empty() {
             return s.is_empty();
