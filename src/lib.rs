@@ -26,6 +26,7 @@ pub mod planner;
 pub mod platform;
 pub mod project;
 pub mod test_runner;
+pub mod test_select;
 
 /// Shared entry point for every binary name.
 pub fn cli_main() -> std::process::ExitCode {
