@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.0
+
+Third test release. Adds `forge test`, `forge install`, early cutoff, a dependency cache and build logs. Manifests written for 0.2.0 keep working, except that `test` is now reserved in `lib` tables (see Changed).
+
 ### Added
 
 - **`forge install`:** copies programs, libraries and public headers to a prefix, in a `bin/`, `lib/`, `include/` layout, and writes a `pkg-config` file for every installed library, so other projects (forge, CMake, Makefiles) can use it.
@@ -27,15 +31,21 @@
   - A failure ends with `note: full output in <path>`, naming `build.log`, the failed dependency step's log or `test.log`. A failed CMake step also adds `(full output: <path>)` to its error. `--verbose` ends a successful command with `Logs: <directory>`. A log that cannot be written is a warning and never fails the build.
 - `dev/test_examples.py` checks early cutoff, and the dependency cache and the build logs (a git CMake dependency built, reused, refreshed, logged and pruned), against the real compilers and CMake in CI.
 
-### Security
-
-- `serde_json` updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659); also `serde` 1.0.230 (1.0.229 was yanked) and `rustix` 1.1.7 (RUSTSEC-2026-0486).
-
 ### Changed
 
 - `test` is reserved in `lib` tables, where it can only hold test sub-tables. A manifest with a `test` key on a `lib` is now an error.
 - The first build after upgrading rebuilds tasks whose commands gained a flag or an environment variable: MSVC, `clang-cl` and Windows `clang` compiles, archives and links, MinGW `gcc` links, and macOS archives and links.
 - Fewer dependencies: `postcard` no longer enables its default `heapless-cas` feature, which drops `heapless` 0.7 (several unsoundness advisories), the unmaintained `atomic-polyfill` and nine other crates. Unused `clap` features are no longer requested.
+
+### Security
+
+- `serde_json` updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659); also `serde` 1.0.230 (1.0.229 was yanked) and `rustix` 1.1.7 (RUSTSEC-2026-0486).
+
+### Known limitations
+
+- Environment variables that change compilation (`CPATH`, `SDKROOT`, ...) are not part of the task fingerprint, and a new header earlier in the include path that shadows an existing one is not detected (see the roadmap).
+- `forge install` has no uninstall and writes no CMake config files; a public `header-only` dependency, and a `sources`, `cmake` or `prebuilt` dependency a consumer would need to link, are errors.
+- Files changed by hand inside a dependency's CMake build directory are not all noticed by the dependency cache; `--refresh-deps` rebuilds after such a change.
 
 ## 0.2.0
 
