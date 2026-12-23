@@ -35,7 +35,9 @@ fn load(f: &Fixture, target: &str) -> Project {
         target: Some(target.to_string()),
         ..f.invocation()
     };
-    f.load_with(&inv, &VersionStub).unwrap()
+    // Nothing is fetched, found (`pkg-config`, CMake) or built: planning does
+    // not look at what a dependency found, so no tool of the host matters.
+    Project::load_unprepared(&f.manifest(), &inv, &VersionStub).unwrap()
 }
 
 fn dirs(prefix: &str) -> InstallDirs {
@@ -209,11 +211,13 @@ fn windows_layout_puts_dlls_in_bin_and_import_libraries_in_lib() {
 #[test]
 fn files_follow_the_profile_of_the_loaded_project() {
     let f = layout();
+    // The target is pinned: the host's own platform judges prefixes differently.
     let inv = Invocation {
         profile: Some("debug".to_string()),
+        target: Some("x86_64-linux".to_string()),
         ..f.invocation()
     };
-    let project = f.load_with(&inv, &VersionStub).unwrap();
+    let project = Project::load_unprepared(&f.manifest(), &inv, &VersionStub).unwrap();
     let p = plan(&project, &[], &dirs("/opt/t")).unwrap();
     assert_eq!(
         p.files[0].source,
@@ -880,6 +884,16 @@ fn the_root_of_the_installed_files_is_the_prefix_below_the_destdir() {
         PathBuf::from("/stage")
     );
     assert_eq!(root(Os::Windows, "C:\\X", None), PathBuf::from("C:\\X"));
+    // The destdir is a path of the machine running forge; the prefix is split
+    // by the target's rules, whatever that machine is.
+    assert_eq!(
+        root(Os::Linux, "/usr/local", Some("C:\\stage")),
+        Path::new("C:\\stage").join("usr").join("local")
+    );
+    assert_eq!(
+        root(Os::Windows, "D:\\a b\\c", Some("/stage")),
+        Path::new("/stage").join("a b").join("c")
+    );
 }
 
 // ----------------------------------------------------------------- headers
