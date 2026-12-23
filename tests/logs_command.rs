@@ -112,7 +112,8 @@ fn a_failed_build_without_a_writable_log_has_no_note() {
     let (stdout, stderr) = text(&out);
     assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
     assert!(stderr.contains("cannot write build logs"), "{stderr}");
-    assert!(!stderr.contains("note:"), "{stderr}");
+    // The compiler may print notes of its own; forge's pointer is not there.
+    assert!(!stderr.contains("note: full output in"), "{stderr}");
     assert_eq!(stderr.lines().last().unwrap(), "error: 1 task(s) failed");
 }
 
@@ -159,7 +160,8 @@ fn test_log_keeps_the_output_of_passing_programs() {
         !stdout.contains("smoke says hello"),
         "hidden on the terminal"
     );
-    assert!(!stderr.contains("note:"), "{stderr}");
+    // The compiler may print notes of its own; forge's pointer is not there.
+    assert!(!stderr.contains("note: full output in"), "{stderr}");
 
     let dir = run_dir(&f);
     let log = read(&dir.join("test.log"));
