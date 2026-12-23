@@ -436,7 +436,6 @@ fn log_failed_start(log: &RunLog, task: &Task, why: &str) {
 struct Launch {
     at: SystemTime,
     inputs: Snapshot,
-    timer: Instant,
     /// Milliseconds into the run, for `timings.tsv`.
     start_ms: u64,
 }
@@ -489,7 +488,7 @@ pub fn build_logged(
     let mut running = 0usize;
     let mut failed = 0usize;
     let mut db_changed = false;
-    let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>)>();
+    let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration)>();
 
     thread::scope(|s| {
         loop {
@@ -596,7 +595,6 @@ pub fn build_logged(
                     Launch {
                         at: SystemTime::now(),
                         inputs: database::states(root, task.all_inputs()),
-                        timer: Instant::now(),
                         start_ms: log.elapsed_ms(),
                     },
                 );
@@ -606,13 +604,16 @@ pub fn build_logged(
                 let copy = (task.kind == TaskKind::Copy)
                     .then(|| (root.join(&task.inputs[0]), root.join(out)));
                 s.spawn(move || {
+                    // timed here: a result waiting in the channel while the
+                    // scheduler is busy is not run time
+                    let timer = Instant::now();
                     let result =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &copy {
                             Some((from, to)) => copy_file(from, to),
                             None => exec.run(&spec),
                         }))
                         .unwrap_or_else(|_| Err(io::Error::other("executor panicked")));
-                    let _ = tx.send((id, result));
+                    let _ = tx.send((id, result, timer.elapsed()));
                 });
                 running += 1;
             }
@@ -623,12 +624,11 @@ pub fn build_logged(
             }
 
             // 3. wait for one result
-            let (id, result) = rx.recv().expect("worker dropped its sender");
+            let (id, result, took) = rx.recv().expect("worker dropped its sender");
             running -= 1;
             let task = &graph.tasks[id];
             let out = task.outputs[0].display();
             let launch = launched.remove(&id).expect("launched task has a snapshot");
-            let took = launch.timer.elapsed();
             let status = log_status(&result);
             log.entry(&task_entry(
                 task,
