@@ -493,6 +493,7 @@ pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
         tests,
         locations: Locations::default(),
     };
+    check_test_names(&manifest)?;
     check_no_test_deps(&manifest)?;
     Ok(manifest)
 }
@@ -657,8 +658,29 @@ fn test_strings<'a>(origin: &str, e: &'a Entry) -> Result<Vec<&'a str>, ConfigEr
         .collect()
 }
 
-/// A test is run, not linked: no `deps` list may name one. Names that are also
-/// a library or a dependency mean that one.
+/// A test name is also what `forge build <name>` takes, so it must differ from
+/// the name of every lib, bin and dependency.
+fn check_test_names(m: &Manifest) -> Result<(), ConfigError> {
+    for (name, test) in &m.tests {
+        let other = match m.targets.get(name) {
+            Some(t) => match t.kind {
+                TargetKind::Lib => "lib",
+                TargetKind::Bin => "bin",
+            },
+            None if m.dependencies.contains_key(name) => "dependency",
+            None => continue,
+        };
+        return Err(ConfigError::invalid(
+            &test.settings.origin,
+            format!(
+                "test `{name}` has the same name as {other} `{name}`: test names must differ from targets and dependencies (`forge build {name}` would be ambiguous)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A test is run, not linked: no `deps` list may name one.
 fn check_no_test_deps(m: &Manifest) -> Result<(), ConfigError> {
     let mut tables: Vec<&Table> = vec![&m.workspace.settings];
     for feature in m.features.values() {
@@ -682,10 +704,7 @@ fn check_no_test_deps(m: &Manifest) -> Result<(), ConfigError> {
                 continue;
             };
             for dep in items.iter().filter_map(toml::Value::as_str) {
-                if m.tests.contains_key(dep)
-                    && !m.targets.contains_key(dep)
-                    && !m.dependencies.contains_key(dep)
-                {
+                if m.tests.contains_key(dep) {
                     return Err(ConfigError::at_key(
                         &table.origin,
                         &e.raw_key,
@@ -1655,12 +1674,6 @@ sources = ["tests/smoke.cpp"]
     }
 
     #[test]
-    fn a_top_level_test_may_share_a_lib_name() {
-        let x = m("[lib.engine]\nsources=[\"a.c\"]\n[test.engine]\nsources=[\"t.c\"]\n").unwrap();
-        assert!(x.tests.contains_key("engine") && x.targets.contains_key("engine"));
-    }
-
-    #[test]
     fn a_manifest_without_tests_has_none() {
         let x = m(include_str!("../../tests/fixtures/spec_example.toml")).unwrap();
         assert!(x.tests.is_empty());
@@ -1918,8 +1931,25 @@ sources = ["tests/smoke.cpp"]
     }
 
     #[test]
-    fn a_dep_named_like_a_test_and_a_lib_is_the_lib() {
-        m("[lib.engine]\nsources=[\"a.c\"]\n[test.engine]\nsources=[\"t.c\"]\n[test.t]\ndeps=[\"engine\"]\n")
+    fn a_test_may_not_be_named_like_a_target_or_dependency() {
+        for (decl, other) in [
+            ("[lib.engine]\nsources=[\"a.c\"]\n", "lib"),
+            ("[bin.engine]\nsources=[\"a.c\"]\n", "bin"),
+            (
+                "[dependency.engine]\npath=\"d\"\nkind=\"header-only\"\n",
+                "dependency",
+            ),
+        ] {
+            let e = err(&format!("{decl}[test.engine]\nsources=[\"t.c\"]\n"));
+            assert!(
+                e.starts_with("test.engine: ")
+                    && e.contains(&format!("test `engine` has the same name as {other} `engine`"))
+                    && e.contains("`forge build engine` would be ambiguous"),
+                "{other}: {e}"
+            );
+        }
+        // A scoped test is `<lib>/<name>` and never clashes.
+        m("[lib.engine]\nsources=[\"a.c\"]\n[lib.engine.test.engine]\nsources=[\"t.c\"]\n")
             .unwrap();
     }
 
