@@ -938,10 +938,28 @@ pub fn build_cmake(
     // Only a `git` dependency's build can be skipped: its sources are its
     // locked commit, which the stamp names.
     let git = matches!(dep.source, DepSource::Git { .. });
-    let reuse = git && {
-        let inputs = build_inputs(&stamp, cache.identity(), &build);
-        cache.reuse_cmake(&u.name, &inputs, root, !up_to_date)
+    // ... and edits to that checkout, which the commit does not show.
+    let checkout = git
+        .then(|| {
+            dep.source_dir
+                .as_deref()
+                .ok_or_else(|| "has no source directory".to_string())
+                .and_then(git::work_tree_state)
+        })
+        .transpose();
+    let checkout = match checkout {
+        Ok(state) => state,
+        Err(_) => {
+            cache.cannot_reuse_cmake(&u.name, "cannot read the checkout's state");
+            // What gets built now is not what the entry describes.
+            cache.forget_cmake(&u.name);
+            None
+        }
     };
+    let reuse = checkout.as_deref().is_some_and(|checkout| {
+        let inputs = build_inputs(&stamp, cache.identity(), &build, checkout);
+        cache.reuse_cmake(&u.name, &inputs, root, !up_to_date)
+    });
     if reuse {
         record_cached(log, TimingKind::CmakeBuild, &u.name);
     } else {
@@ -970,10 +988,17 @@ pub fn build_cmake(
         diags,
         false,
     )?;
-    if git
-        && !reuse
+    if !reuse
+        && let Some(checkout) = &checkout
         && let Some(prepared) = &prepared
-        && let Some(entry) = build_entry(&stamp, cache.identity(), root, &rel_build, prepared)
+        && let Some(entry) = build_entry(
+            &stamp,
+            cache.identity(),
+            checkout,
+            root,
+            &rel_build,
+            prepared,
+        )
     {
         cache.record_cmake(&u.name, entry);
     }
@@ -981,13 +1006,15 @@ pub fn build_cmake(
 }
 
 /// What a recorded build depends on: the configure stamp, the compilers
-/// (`identity`) and the File API reply that is in `build` (its newest index).
-fn build_inputs(stamp: &str, identity: &str, build: &Path) -> Vec<Input> {
+/// (`identity`), the state of the source checkout and the File API reply that
+/// is in `build` (its newest index).
+fn build_inputs(stamp: &str, identity: &str, build: &Path, checkout: &str) -> Vec<Input> {
     let reply = newest_index(&build.join(REPLY_DIR))
         .and_then(|index| index.file_name().map(|n| n.to_string_lossy().into_owned()));
     vec![
         input("configuration", Some(stamp.to_string())),
         input("compiler", Some(identity.to_string())),
+        input("checkout", Some(checkout.to_string())),
         input("reply", reply),
     ]
 }
@@ -998,6 +1025,7 @@ fn build_inputs(stamp: &str, identity: &str, build: &Path) -> Vec<Input> {
 fn build_entry(
     stamp: &str,
     identity: &str,
+    checkout: &str,
     root: &Path,
     rel_build: &Path,
     prepared: &Prepared,
@@ -1013,7 +1041,7 @@ fn build_entry(
         }
     }
     Some(CmakeEntry {
-        inputs: build_inputs(stamp, identity, &build),
+        inputs: build_inputs(stamp, identity, &build, checkout),
         files,
     })
 }

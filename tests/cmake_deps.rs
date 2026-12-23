@@ -891,6 +891,34 @@ fn a_changed_library_builds_again() {
 }
 
 #[test]
+fn an_edit_to_the_checkout_builds_again() {
+    let Some(g) = git_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(cached(&run_texts(&log).0));
+
+    // The commit is the locked one, the file is not.
+    let source = forge_build::deps::git::source_dir(&g.f.root, "m").join("m.c");
+    fs::write(&source, "#include <m.h>\nint m_value(void) { return 3; }\n").unwrap();
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let (text, _) = run_texts(&log);
+    assert!(built(&text), "{text}");
+    assert!(!text.contains("== cmake configure"), "{text}");
+    // The edited checkout is what was recorded.
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(cached(&run_texts(&log).0));
+
+    // A new file, and then its removal.
+    fs::write(source.with_file_name("extra.c"), "").unwrap();
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(built(&run_texts(&log).0));
+    fs::remove_file(source.with_file_name("extra.c")).unwrap();
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(built(&run_texts(&log).0));
+}
+
+#[test]
 fn another_compiler_builds_again() {
     let Some(g) = git_fixture() else { return };
     let logs = tempfile::tempdir().unwrap();

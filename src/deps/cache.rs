@@ -329,6 +329,14 @@ impl DepCache {
         }
     }
 
+    /// Says why the build of `name` runs when its recorded build could not be
+    /// looked at (`--verbose`, and only if there is an entry).
+    pub fn cannot_reuse_cmake(&mut self, name: &str, why: &str) {
+        if self.db.cmake.contains_key(name) {
+            self.say(format!("Building {name}: {why}"));
+        }
+    }
+
     pub fn record_system(&mut self, name: &str, entry: SystemEntry) {
         self.db.system.insert(name.to_string(), entry);
         self.changed = true;
