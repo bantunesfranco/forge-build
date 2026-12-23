@@ -882,6 +882,63 @@ fn a_test_source_is_checked_for_its_language_standard() {
     assert!(e.contains("no C++ standard is set"), "{e}");
 }
 
+const TEST_ONLY_DEP: &str = r#"[workspace]
+name = "t"
+version = "1"
+cxx = "17"
+
+[dependency.helper]
+path = "vendor/helper"
+kind = "sources"
+files = ["src/*.cpp"]
+include.public = ["include"]
+deps = ["inner"]
+
+[dependency.inner]
+path = "vendor/inner"
+kind = "sources"
+files = ["src/*.cpp"]
+
+[bin.app]
+sources = ["app.cpp"]
+
+[test.t]
+sources = ["tests/t.cpp"]
+deps = ["helper"]
+"#;
+
+#[test]
+fn a_dependency_only_a_test_uses_is_prepared_and_built() {
+    let f = fixture(
+        TEST_ONLY_DEP,
+        &[
+            "app.cpp",
+            "tests/t.cpp",
+            "vendor/helper/src/helper.cpp",
+            "vendor/inner/src/inner.cpp",
+        ],
+    );
+    let p = linux(&f);
+    for name in ["helper", "inner"] {
+        let t = p.targets.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(t.kind, BuildTargetKind::StaticLibrary, "{name}");
+        assert_eq!(t.sources.len(), 1, "{name} has its files");
+    }
+    let graph = Graph::with_tests(&p).unwrap();
+    let t = link(&graph, d!("test/t"));
+    let implicit = paths(&t.implicit_inputs);
+    assert!(
+        implicit.iter().any(|i| i.ends_with("lib/libhelper.a")),
+        "{implicit:?}"
+    );
+    assert!(
+        implicit.iter().any(|i| i.ends_with("lib/libinner.a")),
+        "{implicit:?}"
+    );
+    link(&graph, d!("lib/libhelper.a"));
+    link(&graph, d!("lib/libinner.a"));
+}
+
 // ------------------------------------------------------ a real compiler
 
 const REAL: &str = r#"[workspace]
@@ -1070,4 +1127,29 @@ fn tests_call_internal_functions_of_static_and_shared_libraries() {
         Some(1),
         "the changed library is in the test"
     );
+}
+
+#[test]
+fn a_test_builds_and_runs_with_a_sources_dependency_nothing_else_uses() {
+    let Some(cxx) = common::real_cxx() else {
+        eprintln!("skipping: no C++ compiler can be run");
+        return;
+    };
+    let f = Fixture::with_toolchain(TEST_ONLY_DEP, &cxx, &cxx);
+    f.write("app.cpp", "int main() { return 0; }\n");
+    f.write("vendor/helper/include/helper.hpp", "int helper_value();\n");
+    f.write(
+        "vendor/helper/src/helper.cpp",
+        "#include \"helper.hpp\"\nint inner_value();\nint helper_value() { return inner_value() + 1; }\n",
+    );
+    f.write(
+        "vendor/inner/src/inner.cpp",
+        "int inner_value() { return 6; }\n",
+    );
+    f.write(
+        "tests/t.cpp",
+        "#include \"helper.hpp\"\nint main() { return helper_value() == 7 ? 0 : 1; }\n",
+    );
+    forge_ok(&f, &["build", "t"]);
+    run_program(&f, "t");
 }

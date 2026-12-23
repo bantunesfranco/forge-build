@@ -548,6 +548,20 @@ pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
     }
 }
 
+/// The units a test starts from: its own `deps`, and for a scoped test those
+/// of its library (the library itself is a unit of its own).
+pub fn test_roots(c: &Configured, test: &TestUnit) -> Vec<usize> {
+    let index = name_index(c);
+    let mut roots: Vec<usize> = edges_of(&index, &test.unit.deps)
+        .into_iter()
+        .map(|(u, _)| u)
+        .collect();
+    if let Some(lib) = test.lib_unit {
+        roots.extend(edges(c, &index, lib).into_iter().map(|(u, _)| u));
+    }
+    roots
+}
+
 /// `deps` as indices into the units. Names were validated by `configure`.
 fn edges_of(
     index: &HashMap<&str, usize>,
