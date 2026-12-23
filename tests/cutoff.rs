@@ -18,8 +18,8 @@ use std::{
 use common::{Fixture, VersionStub};
 use forge_build::{
     build::{BuildError, BuildOptions, build},
-    executor::{CommandSpec, Executor, Outcome},
-    graph::Graph,
+    executor::{CommandSpec, Executor, Outcome, path_arg},
+    graph::{Graph, TaskKind},
 };
 
 const MANIFEST: &str = concat!(
@@ -195,8 +195,35 @@ impl Project {
         self.exec.take()
     }
 
+    /// The project-relative primary output of the one task of `kind`, as the
+    /// graph plans it (so `.exe` and the path separator follow the platform).
+    fn output_of(&self, kind: TaskKind) -> PathBuf {
+        let project = self
+            .f
+            .load_with(&self.f.invocation(), &VersionStub)
+            .unwrap();
+        let graph = Graph::from_project(&project).unwrap();
+        let mut outputs = graph
+            .tasks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .map(|t| t.outputs[0].clone());
+        let out = outputs.next().expect("the graph has such a task");
+        assert!(outputs.next().is_none(), "only one such task");
+        out
+    }
+
     fn archive(&self) -> PathBuf {
-        self.f.root.join("build/debug/lib/libutil.a")
+        self.f.root.join(self.output_of(TaskKind::Archive))
+    }
+
+    fn link(&self) -> PathBuf {
+        self.f.root.join(self.output_of(TaskKind::Link))
+    }
+
+    /// The log entry the fake executor writes for the archive.
+    fn archive_entry(&self) -> String {
+        format!("archive {}", path_arg(&self.output_of(TaskKind::Archive)))
     }
 }
 
@@ -225,7 +252,7 @@ fn changed_bytes_run_the_archive_and_the_link() {
     p.f.write("util.c", "int util(void) { return 2; }\n");
     let ran = p.run();
     assert_eq!(ran.len(), 3, "{ran:?}");
-    assert_eq!(ran[0], "archive build/debug/lib/libutil.a");
+    assert_eq!(ran[0], p.archive_entry());
     assert_eq!(ran[1], compile_util());
     assert!(ran[2].starts_with("link "), "{ran:?}");
     assert_eq!(
@@ -263,7 +290,7 @@ fn reverting_after_a_failed_build_skips_the_archive_and_the_link() {
     let p = Project::new();
     assert_eq!(p.run().len(), 4);
     let archive = p.archive();
-    let link = p.f.root.join("build/debug/bin/app");
+    let link = p.link();
     let (archive_before, link_before) = (fs::read(&archive).unwrap(), fs::read(&link).unwrap());
 
     // util.o changes and main.c breaks in the same build (one job, and util
@@ -297,7 +324,7 @@ fn a_skipped_archive_is_still_on_disk() {
     let p = Project::new();
     p.run();
     let archive = p.archive();
-    let link = p.f.root.join("build/debug/bin/app");
+    let link = p.link();
     let (archive_before, link_before) = (fs::read(&archive).unwrap(), fs::read(&link).unwrap());
 
     p.f.write("util.c", UTIL_COMMENT);
