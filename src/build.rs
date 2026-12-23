@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    config::vocab::Compiler,
+    config::vocab::{Compiler, Os},
     database::{self, Database, FileState, Snapshot, TaskRecord},
     executor::{CommandSpec, Executor, Outcome, path_arg},
     fingerprint, flags,
@@ -79,6 +79,20 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
     let msvc = project.uses_msvc();
     let compiler = project.platform.compiler;
     let lto = project.configured.profile_scalars.lto;
+    // The target decides, not the host, so cross builds get the right flags.
+    // forge treats `clang` on Windows as the MSVC-ABI driver (see
+    // `flags::archiver` and the link flags); `gcc` on Windows is MinGW.
+    let os = project.platform.os;
+    let clang_windows = compiler == Compiler::Clang && os == Os::Windows;
+    let mingw = compiler == Compiler::Gcc && os == Os::Windows;
+    // Archives and links embed dates on macOS unless told otherwise.
+    let zero_ar_date = || {
+        if os == Os::Macos {
+            vec![("ZERO_AR_DATE".to_string(), "1".to_string())]
+        } else {
+            vec![]
+        }
+    };
     let target = &project.targets[task.target];
     let program = |lang: Lang| match lang {
         Lang::C => project.toolchains.c.clone(),
@@ -96,6 +110,10 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 if lto && compiler == Compiler::Msvc {
                     args.push("/LTCG".to_string());
                 }
+                // llvm-lib rejects /Brepro and is deterministic without it.
+                if !is_llvm_lib(&project.archiver) {
+                    args.push("/Brepro".to_string());
+                }
                 args.push(format!("/OUT:{out}"));
             } else {
                 args.push("crs".to_string());
@@ -106,7 +124,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 program: project.archiver.clone(),
                 args,
                 cwd,
-                env: vec![],
+                env: zero_ar_date(),
             }
         }
         TaskKind::Compile => {
@@ -118,6 +136,8 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
             let source = path_arg(&task.inputs[0]);
             if msvc {
                 args.extend(["/nologo".to_string(), "/FS".to_string(), "/c".to_string()]);
+                // No timestamp in the object (clang-cl spells it the same).
+                args.push("/Brepro".to_string());
                 if compiler == Compiler::ClangCl {
                     // clang-cl ignores /sourceDependencies; the GNU options
                     // are passed through to the clang driver.
@@ -136,6 +156,9 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 ));
                 args.extend([format!("/Fo{out}"), source]);
             } else {
+                if clang_windows {
+                    args.push("-mno-incremental-linker-compatible".to_string());
+                }
                 args.extend([
                     "-MMD".to_string(),
                     "-MF".to_string(),
@@ -164,10 +187,16 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 }
                 args.push("/nologo".to_string());
                 args.push("/link".to_string());
+                args.push("/Brepro".to_string());
                 args.extend(target.link.iter().cloned());
                 args.push(format!("/OUT:{out}"));
             } else {
                 args.extend(target.link.iter().cloned());
+                if clang_windows {
+                    args.push("-Wl,/Brepro".to_string());
+                } else if mingw {
+                    args.push("-Wl,--no-insert-timestamp".to_string());
+                }
                 args.push("-o".to_string());
                 args.push(out);
             }
@@ -175,10 +204,19 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 program: program(task.lang),
                 args,
                 cwd,
-                env: vec![],
+                env: zero_ar_date(),
             }
         }
     }
+}
+
+/// Whether the archiver is LLVM's `lib.exe` clone, named by its file stem
+/// (`llvm-lib`, `llvm-lib.exe`, `llvm-lib-18`).
+fn is_llvm_lib(archiver: &str) -> bool {
+    Path::new(archiver)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("llvm-lib"))
 }
 
 /// `cl` and `lib` are only on the PATH of a Developer Command Prompt, and forge
