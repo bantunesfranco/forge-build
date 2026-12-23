@@ -237,17 +237,21 @@ fn by_path(tests: &[TestUnit], root: &Path, word: &str) -> BTreeSet<Key> {
     found
 }
 
-/// Drops `.` and resolves `..` against what precedes it.
+/// Drops `.` and resolves `..` against what precedes it. A `..` at an absolute
+/// root stays at the root, and a relative path keeps the ones it cannot resolve.
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(Component::ParentDir) | None => out.push(".."),
+                // The root, or a drive prefix: nothing above it.
+                Some(_) => {}
+            },
             other => out.push(other),
         }
     }
@@ -536,6 +540,30 @@ mod tests {
             "/other/x"
         };
         assert!(pick(&[outside], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn dot_dot_above_an_absolute_root_stays_at_the_root() {
+        let root = if cfg!(windows) { "C:/proj" } else { "/proj" };
+        let word = format!("{root}/../../proj/tests/smoke.cpp");
+        assert_eq!(pick(&[&word], &[], &[]).unwrap(), ["smoke"]);
+        // `--skip` takes the same paths
+        let got = pick(&[], &[], &[&word]).unwrap();
+        assert!(!got.contains(&"smoke".to_string()), "{got:?}");
+        assert_eq!(got.len(), ALL.len() - 1);
+        // a relative path resolves what it can and keeps the leading `..`
+        assert_eq!(
+            normalize(Path::new("a/../../b/./c")),
+            Path::new("..").join("b").join("c")
+        );
+        assert_eq!(
+            normalize(Path::new("../../a")),
+            Path::new("..").join("..").join("a")
+        );
+        let abs = Path::new(root).join("..").join("..").join("x");
+        let flat = normalize(&abs);
+        assert!(flat.is_absolute() && flat.ends_with("x"));
+        assert!(!flat.components().any(|c| c == Component::ParentDir));
     }
 
     #[test]
