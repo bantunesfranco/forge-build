@@ -221,6 +221,11 @@ pub enum InstallError {
         dependency: String,
         kind: &'static str,
     },
+    #[error(
+        "the system dependency `{dependency}` of library {library} has not been found, \
+         so the library's `.pc` file cannot name it"
+    )]
+    NotPrepared { library: String, dependency: String },
 }
 
 /// What to install for `selected` (names of libs and bins; none means every

@@ -23,6 +23,7 @@ pub mod headers;
 pub mod init;
 pub mod install;
 pub mod lang;
+pub mod pkgconfig;
 pub mod planner;
 pub mod platform;
 pub mod project;

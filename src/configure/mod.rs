@@ -770,6 +770,8 @@ pub fn configure(
         cross_triple,
         sysroot: None,
         profile,
+        workspace_name: m.workspace.name.clone(),
+        workspace_version: m.workspace.version.clone(),
         profile_scalars,
         profile_settings,
         options,

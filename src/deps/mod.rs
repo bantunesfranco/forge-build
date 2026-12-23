@@ -36,6 +36,9 @@ pub struct Prepared {
     pub lib_dirs: Vec<PathBuf>,
     pub libs: Vec<String>,
     pub extra: Settings,
+    /// A `system` dependency that `pkg-config` found: the module name it was
+    /// found by (what a `.pc` file lists in `Requires`).
+    pub pkg_config: Option<String>,
     /// A `cmake` dependency that `Phase::Configure` has not built yet.
     pub not_built: bool,
 }
