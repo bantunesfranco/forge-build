@@ -362,9 +362,10 @@ fn a_new_c_project_gets_a_c_smoke_test() {
 #[test]
 fn existing_sources_without_tests_get_a_smoke_test_and_stay_untouched() {
     let f = parent();
-    // top-level sources: a recursive `**/*.cpp` would swallow tests/smoke.cpp
-    f.write("proj/main.cpp", "int main() {}\n");
-    f.write("proj/util/u.cpp", "int u() { return 0; }\n");
+    f.write("proj/src/main.cpp", "int main() {}\n");
+    f.write("proj/src/util/u.cpp", "int u() { return 0; }\n");
+    // a recursive glob for another extension cannot reach tests/smoke.cpp
+    f.write("proj/gen.cc", "int g() { return 0; }\n");
     let before = snapshot(&f.root.join("proj"));
 
     let out = init(&f, "proj", &[]);
@@ -384,8 +385,42 @@ fn existing_sources_without_tests_get_a_smoke_test_and_stay_untouched() {
 
     // the manifest loads: the overlap check does not fire
     let project = load(&f, "proj");
-    assert_eq!(sources_of(&project), ["main.cpp", "util/u.cpp"]);
+    assert_eq!(
+        sources_of(&project),
+        ["gen.cc", "src/main.cpp", "src/util/u.cpp"]
+    );
     assert_eq!(test_sources(&project), ["tests/smoke.cpp"]);
+}
+
+#[test]
+fn a_top_level_recursive_glob_of_the_tests_extension_skips_the_scaffold() {
+    for (top, below, ext, main) in [
+        ("main.cpp", "util/u.cpp", "cpp", "int main() {}\n"),
+        ("main.c", "util/u.c", "c", "int main(void) { return 0; }\n"),
+    ] {
+        let f = parent();
+        f.write(&format!("proj/{top}"), main);
+        f.write(&format!("proj/{below}"), "int u(void) { return 0; }\n");
+        let before = snapshot(&f.root.join("proj"));
+
+        let out = init(&f, "proj", &[]);
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stdout}{stderr}");
+
+        // the globs are what they always were, and no test is added
+        let manifest = read(&f, "proj/project.toml");
+        assert!(
+            manifest.contains(&format!("sources = [\"**/*.{ext}\"]")),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("[test"), "{manifest}");
+        assert!(!f.root.join("proj/tests").exists());
+        assert!(!stdout.contains("forge test"), "{stdout}");
+        let after = snapshot(&f.root.join("proj"));
+        let added: Vec<_> = after.keys().filter(|p| !before.contains_key(*p)).collect();
+        assert_eq!(added, [&PathBuf::from("project.toml")]);
+        assert!(test_sources(&load(&f, "proj")).is_empty());
+    }
 }
 
 #[test]
@@ -412,12 +447,12 @@ fn an_existing_tests_directory_means_no_test_at_all() {
 #[test]
 fn existing_c_sources_get_a_c_test() {
     let f = parent();
-    f.write("cproj/main.c", "int main(void) { return 0; }\n");
+    f.write("cproj/src/main.c", "int main(void) { return 0; }\n");
     assert!(init(&f, "cproj", &[]).status.success());
     assert!(f.root.join("cproj/tests/smoke.c").is_file());
     assert!(!f.root.join("cproj/tests/smoke.cpp").exists());
     let project = load(&f, "cproj");
-    assert_eq!(sources_of(&project), ["main.c"]);
+    assert_eq!(sources_of(&project), ["src/main.c"]);
     assert_eq!(test_sources(&project), ["tests/smoke.c"]);
 }
 
@@ -492,7 +527,7 @@ fn a_new_c_project_passes_forge_test() {
 }
 
 #[test]
-fn existing_top_level_sources_still_build_and_test() {
+fn existing_top_level_sources_still_build_without_a_test() {
     let Some(cxx) = real_cxx() else {
         eprintln!("skipped: no C++ compiler");
         return;
@@ -504,10 +539,7 @@ fn existing_top_level_sources_still_build_and_test() {
     );
     f.write("old/main.cpp", "int main() { return 0; }\n");
     assert!(f.forge(&["init", "old"]).status.success());
-    let root = f.root.join("old");
-    let out = f.forge_in(&root, &["test"]);
-    let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    let out = f.forge_in(&root, &["build"]);
+    let out = f.forge_in(&f.root.join("old"), &["build"]);
     assert!(out.status.success(), "{}", text(&out).1);
+    assert!(!f.root.join("old/tests").exists());
 }

@@ -69,22 +69,21 @@ pub fn init(dir: &Path, name: Option<&str>, lang: Option<Lang>) -> Result<Create
     } else {
         let mut langs = found.langs.clone();
         langs.extend(lang);
+        let globs = found.globs();
         // A starter test only where there is no `tests` yet, so nothing of the
-        // user's is mixed up with it.
-        let smoke = (!dir.join(TESTS_DIR).exists()).then(|| {
-            // the explicit language, else C++ when the sources have any
-            lang.unwrap_or(if langs.contains(&Lang::Cxx) {
-                Lang::Cxx
-            } else {
-                Lang::C
+        // user's is mixed up with it, and only where the program's globs do not
+        // reach it: a top-level `**/*.cpp` would build it into the program.
+        // The globs are never changed to make room for it.
+        let smoke = (!dir.join(TESTS_DIR).exists())
+            .then(|| {
+                // the explicit language, else C++ when the sources have any
+                lang.unwrap_or(if langs.contains(&Lang::Cxx) {
+                    Lang::Cxx
+                } else {
+                    Lang::C
+                })
             })
-        });
-        // The program's globs must not reach the test: a top-level `**/*.cpp`
-        // would, and the file would be built into the program.
-        let globs = match smoke {
-            Some(lang) => found.globs_without_recursive_top(lang_ext(lang)),
-            None => found.globs(),
-        };
+            .filter(|l| !globs.contains(&format!("**/*.{}", lang_ext(*l))));
         let include: Vec<String> = INCLUDE_DIRS
             .iter()
             .filter(|d| dir.join(d).is_dir())
@@ -248,18 +247,6 @@ impl Found {
     /// One glob per extension and top-most directory: `src/**/*.cpp`, or
     /// `**/*.cpp` when the files are at the top level.
     fn globs(&self) -> Vec<String> {
-        self.glob_list(None)
-    }
-
-    /// Like `globs`, but the recursive top-level glob for `ext` is spelled
-    /// out: `*.cpp` for the project directory and `dir/**/*.cpp` for each
-    /// directory below it. It finds the same files, and not the ones in a
-    /// `tests` directory made later.
-    fn globs_without_recursive_top(&self, ext: &str) -> Vec<String> {
-        self.glob_list(Some(ext))
-    }
-
-    fn glob_list(&self, spelled_out: Option<&str>) -> Vec<String> {
         let mut by_ext: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (dir, ext) in &self.places {
             by_ext.entry(ext).or_default().push(dir);
@@ -267,19 +254,7 @@ impl Found {
         let mut globs: Vec<(String, String)> = Vec::new();
         for (ext, dirs) in by_ext {
             if dirs.contains(&"") {
-                if spelled_out == Some(ext) {
-                    globs.push((String::new(), format!("*.{ext}")));
-                    let top: BTreeSet<&str> = dirs
-                        .iter()
-                        .filter_map(|d| d.split('/').next().filter(|t| !t.is_empty()))
-                        .collect();
-                    globs.extend(
-                        top.into_iter()
-                            .map(|d| (d.to_string(), format!("{d}/**/*.{ext}"))),
-                    );
-                } else {
-                    globs.push((String::new(), format!("**/*.{ext}")));
-                }
+                globs.push((String::new(), format!("**/*.{ext}")));
                 continue;
             }
             for dir in &dirs {
@@ -622,76 +597,36 @@ mod tests {
     }
 
     #[test]
-    fn top_level_sources_do_not_swallow_the_test() {
-        use crate::discover::discover_globs;
-        for (top, below, test) in [
-            (
-                "main.cpp",
-                ["util/u.cpp", "util/deep/d.cpp"],
-                "tests/smoke.cpp",
-            ),
-            ("main.c", ["util/u.c", "util/deep/d.c"], "tests/smoke.c"),
+    fn a_top_level_recursive_glob_of_the_tests_extension_skips_the_test() {
+        for (top, below, ext) in [
+            ("main.cpp", "util/u.cpp", "cpp"),
+            ("main.c", "util/u.c", "c"),
         ] {
             let (_t, dir) = tmp();
             put(&dir, top, "int main() {}\n");
-            for f in below {
-                put(&dir, f, "int f() { return 0; }\n");
-            }
-            put(&dir, ".hidden/h.cpp", "int h();\n");
-            init(&dir, Some("app"), None).unwrap();
+            put(&dir, below, "int f() { return 0; }\n");
+            let created = init(&dir, Some("app"), None).unwrap();
+            assert!(!created.tests);
+            assert_eq!(created.detected.unwrap().globs, [format!("**/*.{ext}")]);
             let manifest = manifest_of(&dir);
-            // the bin's globs, as written, match no file of the test
-            let globs: Vec<String> = manifest
-                .lines()
-                .find(|l| l.starts_with("sources = ") && !l.contains("tests/"))
-                .map(|l| {
-                    l.trim_start_matches("sources = [")
-                        .trim_end_matches(']')
-                        .split(", ")
-                        .map(|g| g.trim_matches('"').to_string())
-                        .collect()
-                })
-                .unwrap();
-            let found = discover_globs(&dir, &dir, &globs).unwrap();
-            let found: Vec<String> = found
-                .iter()
-                .map(|p| p.display().to_string().replace('\\', "/"))
-                .collect();
-            assert!(found.iter().all(|f| !f.starts_with("tests/")), "{found:?}");
-            for f in [top, below[0], below[1]] {
-                assert!(found.contains(&f.to_string()), "{f}: {found:?} {globs:?}");
-            }
-            assert!(dir.join(test).is_file());
+            assert!(
+                manifest.contains(&format!("sources = [\"**/*.{ext}\"]")),
+                "{manifest}"
+            );
+            assert!(!manifest.contains("[test"), "{manifest}");
+            assert!(!dir.join("tests").exists());
         }
     }
 
     #[test]
-    fn globs_avoid_a_directory_only_for_the_extension_that_would_match() {
-        let found = Found {
-            files: 4,
-            langs: BTreeSet::new(),
-            places: [
-                ("", "cpp"),
-                ("util", "cpp"),
-                ("util/deep", "cpp"),
-                ("", "cc"),
-                ("ui", "c"),
-            ]
-            .iter()
-            .map(|(d, e)| (d.to_string(), e.to_string()))
-            .collect(),
-        };
-        assert_eq!(
-            found.globs(),
-            ["**/*.cc", "**/*.cpp", "ui/**/*.c"],
-            "unchanged by default"
-        );
-        assert_eq!(
-            found.globs_without_recursive_top("cpp"),
-            ["**/*.cc", "*.cpp", "ui/**/*.c", "util/**/*.cpp"]
-        );
-        // nothing to avoid: no top-level source of that extension
-        assert_eq!(found.globs_without_recursive_top("c"), found.globs());
+    fn a_top_level_glob_of_another_extension_does_not_skip_the_test() {
+        // `**/*.cc` cannot match tests/smoke.cpp
+        let (_t, dir) = tmp();
+        put(&dir, "main.cc", "int main() {}\n");
+        let created = init(&dir, Some("app"), None).unwrap();
+        assert!(created.tests);
+        assert_eq!(created.detected.unwrap().globs, ["**/*.cc"]);
+        assert!(dir.join("tests/smoke.cpp").is_file());
     }
 
     #[test]
