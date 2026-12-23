@@ -373,15 +373,23 @@ for a reused result unless you pass `--verbose`.
   `PKG_CONFIG_LIBDIR`, `PKG_CONFIG_SYSROOT_DIR`, `CMAKE_PREFIX_PATH`,
   `CMAKE_MODULE_PATH`, `CMAKE_FRAMEWORK_PATH`, `CMAKE_APPBUNDLE_PATH` and `PATH`. The
   files the probe reported must also still have their size and modification time: the
-  libraries, the `.pc` file and the include directories. An upgraded package changes
-  them, so it is probed again. A dependency that is not found is not cached, so
-  installing it is noticed on the next build, and neither is a result that names no
-  file to check.
+  libraries, the include directories, and, when `pkg-config` is on the machine, the
+  `.pc` file of the package and of every package it requires (the private ones too for
+  a static library) and the directories `pkg-config` looks in for `.pc` files
+  (`PKG_CONFIG_PATH`, and `PKG_CONFIG_LIBDIR` or the program's own search path), so a
+  `.pc` file installed later is noticed even when CMake found the package. An upgraded
+  package changes them, so it is probed again. A dependency that is not found is not
+  cached, so installing it is noticed on the next build, and neither is a result that
+  names no file to check or whose `.pc` files and search directories cannot be listed.
 - **`cmake` from `git`.** The configure step is skipped when its settings are the
-  same, as before. `cmake --build` is skipped as well when the configuration and the
-  compiler are the same and the files forge read after the last build (CMake's File API
-  reply and the exposed libraries) still have the same content. forge still reads the
-  reply, so the exposed targets are the same as after a full build.
+  same, as before. `cmake --build` is skipped as well when the configuration, the
+  compiler and the state of the checkout (`git status --porcelain`, so a file edited,
+  added or deleted in `build/deps/<name>/source` builds again) are the same and the
+  files forge read after the last build (CMake's File API reply and the exposed
+  libraries) still have the same content. forge still reads the reply, so the exposed
+  targets are the same as after a full build. Files changed or deleted by hand inside
+  a dependency's checkout or CMake build directory under the build directory are not
+  all noticed (an edited git checkout is): use `--refresh-deps` after such a change.
 - **`cmake` from `path`.** Always runs `cmake --build`: its sources may have been
   edited, and only CMake knows which files it depends on. When nothing changed this is
   quick.
@@ -393,7 +401,7 @@ results are recorded again. `forge clean` removes `deps.db` with the build direc
 ```text
 $ forge build -v
 Using cached glfw (configuration, compiler and 2 files unchanged)
-Using cached zlib (inputs and 3 files unchanged)
+Using cached zlib (inputs and 4 files unchanged)
 ...
 $ forge build -v
 Building glfw: compiler changed
