@@ -1073,7 +1073,7 @@ def test_dependency_cache_and_logs(temp_root: Path) -> None:
     note_path = Path(last[len(prefix):])
     if not note_path.is_absolute():
         note_path = project / note_path
-    if not note_path.is_file() or note_path.resolve() != (failed_run / "build.log").resolve():
+    if not note_path.is_file() or not note_path.samefile(failed_run / "build.log"):
         raise IntegrationTestFailure(
             f"the note names {note_path}, expected {failed_run / 'build.log'}"
         )

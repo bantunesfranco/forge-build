@@ -324,7 +324,7 @@ impl Error for LoggedError {
 
 /// The line that points at a log, the last one `forge` prints.
 fn log_note(path: &Path) -> String {
-    format!("note: full output in {}", path.display())
+    format!("note: full output in {}", path_arg(path))
 }
 
 /// The lines `forge` prints to stderr for the error of a command: the error,
@@ -384,7 +384,7 @@ impl CommandLog {
                 if self.verbose
                     && let Some(dir) = self.log.dir()
                 {
-                    self.progress.line(format_args!("Logs: {}", dir.display()));
+                    self.progress.line(format_args!("Logs: {}", path_arg(dir)));
                 }
                 Ok(value)
             }

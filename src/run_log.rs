@@ -449,7 +449,7 @@ impl RunLog {
 fn warn(dir: &Path, err: &io::Error) {
     eprintln!(
         "warning: cannot write build logs in {}: {err}; continuing without them",
-        dir.display()
+        crate::executor::path_arg(dir)
     );
 }
 

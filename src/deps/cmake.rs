@@ -705,7 +705,7 @@ fn with_full_output(message: String, log: Option<&Path>) -> String {
         None => message,
         Some(path) => {
             let sep = if message.contains('\n') { '\n' } else { ' ' };
-            format!("{message}{sep}(full output: {})", path.display())
+            format!("{message}{sep}(full output: {})", path_arg(path))
         }
     }
 }
