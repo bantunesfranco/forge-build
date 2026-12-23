@@ -154,8 +154,12 @@ pub fn check_flag(field: &str, flag: &str) -> Result<(), ConfigError> {
 
 const DURATION_UNITS: &str = "ms, s, m or h";
 
+/// The longest duration a manifest may write: a year. A larger one is a
+/// mistake, and could not be added to the current time anyway.
+const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+
 /// A duration such as `"500ms"`, `"30s"`, `"2m"` or `"1h"`: a whole number and
-/// a unit, written together and greater than zero.
+/// a unit, written together, greater than zero and at most a year.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let example = "e.g. \"30s\", \"2m\"";
     if s.is_empty() {
@@ -188,26 +192,23 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
             "`{s}`: a duration is a whole number and a unit; use a smaller unit instead (`1500ms`, not `1.5s`)"
         ));
     }
-    let too_large = || format!("`{s}` is too large a duration");
+    let too_large = || format!("`{s}` is too large a duration (at most 1 year)");
     let n: u64 = number.parse().map_err(|_| too_large())?;
     if n == 0 {
         return Err(format!("`{s}`: a duration must be greater than zero"));
     }
-    match unit {
-        "ms" => Ok(Duration::from_millis(n)),
-        "s" => Ok(Duration::from_secs(n)),
-        "m" => n
-            .checked_mul(60)
-            .map(Duration::from_secs)
-            .ok_or_else(too_large),
-        "h" => n
-            .checked_mul(3600)
-            .map(Duration::from_secs)
-            .ok_or_else(too_large),
-        other => Err(format!(
-            "unknown unit `{other}` in `{s}` (expected {DURATION_UNITS})"
-        )),
-    }
+    let d = match unit {
+        "ms" => Some(Duration::from_millis(n)),
+        "s" => Some(Duration::from_secs(n)),
+        "m" => n.checked_mul(60).map(Duration::from_secs),
+        "h" => n.checked_mul(3600).map(Duration::from_secs),
+        other => {
+            return Err(format!(
+                "unknown unit `{other}` in `{s}` (expected {DURATION_UNITS})"
+            ));
+        }
+    };
+    d.filter(|d| *d <= MAX_DURATION).ok_or_else(too_large)
 }
 
 // ------------------------------------------------------------------------
@@ -243,6 +244,7 @@ mod tests {
         assert_eq!(parse_duration("2m"), Ok(Duration::from_secs(120)));
         assert_eq!(parse_duration("1h"), Ok(Duration::from_secs(3600)));
         assert_eq!(parse_duration("007s"), Ok(Duration::from_secs(7)));
+        assert_eq!(parse_duration("8760h"), Ok(Duration::from_secs(31_536_000)));
     }
 
     #[test]
@@ -264,6 +266,11 @@ mod tests {
         assert!(why("30 s").contains("whitespace"), "{}", why("30 s"));
         assert!(why("99999999999999999999s").contains("too large"));
         assert!(why(&format!("{}h", u64::MAX)).contains("too large"));
+        assert!(why("18446744073709551615s").contains("too large"));
+        assert!(why("8761h").contains("at most 1 year"));
+        assert!(why("31536001s").contains("too large"));
+        assert!(why("525601m").contains("too large"));
+        assert!(why("31536000001ms").contains("too large"));
     }
 
     #[test]
