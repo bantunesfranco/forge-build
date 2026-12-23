@@ -881,3 +881,307 @@ fn the_root_of_the_installed_files_is_the_prefix_below_the_destdir() {
     );
     assert_eq!(root(Os::Windows, "C:\\X", None), PathBuf::from("C:\\X"));
 }
+
+// ----------------------------------------------------------------- headers
+
+/// The headers to install below the prefix, `/`-separated, in plan order.
+fn header_relatives(p: &InstallPlan) -> Vec<String> {
+    p.headers.iter().map(|h| slashed(&h.relative)).collect()
+}
+
+/// A static library `a` with the public include directories `dirs`, with the
+/// manifest's `files` and the header `files` created.
+fn with_headers(include: &str, files: &[&str]) -> Fixture {
+    fixture(
+        &format!("[lib.a]\nsources = [\"a.cpp\"]\ninclude.public = {include}\n"),
+        &[&["a.cpp"], files].concat(),
+    )
+}
+
+#[test]
+fn headers_keep_their_structure_below_the_include_directory() {
+    let f = with_headers(
+        "[\"a/include\"]",
+        &[
+            "a/include/a/world.hpp",
+            "a/include/a/detail/impl.h",
+            "a/include/top.h",
+        ],
+    );
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert_eq!(
+        header_relatives(&p),
+        [
+            "include/a/detail/impl.h",
+            "include/a/world.hpp",
+            "include/top.h"
+        ]
+    );
+    let world = &p.headers[1];
+    assert_eq!(slashed(&world.dest), "/opt/t/include/a/world.hpp");
+    assert_eq!(world.source, f.root.join("a/include/a/world.hpp"));
+    assert!(!world.executable);
+}
+
+#[test]
+fn headers_go_below_the_destdir_too() {
+    let f = with_headers("[\"inc\"]", &["inc/x.h"]);
+    let dirs = InstallDirs {
+        prefix: PathBuf::from("/opt/t"),
+        destdir: Some(PathBuf::from("/stage")),
+    };
+    let p = plan(&load(&f, "x86_64-linux"), &[], &dirs).unwrap();
+    assert_eq!(
+        p.headers[0].dest,
+        Path::new("/stage")
+            .join("opt")
+            .join("t")
+            .join("include/x.h")
+    );
+    assert_eq!(slashed(&p.headers[0].relative), "include/x.h");
+}
+
+#[test]
+fn only_header_extensions_are_installed_whatever_their_case() {
+    let f = with_headers(
+        "[\"inc\"]",
+        &[
+            "inc/a.h",
+            "inc/b.hh",
+            "inc/c.hpp",
+            "inc/d.hxx",
+            "inc/e.h++",
+            "inc/f.inl",
+            "inc/g.ipp",
+            "inc/h.tpp",
+            "inc/i.tcc",
+            "inc/UPPER.H",
+            "inc/Mixed.HpP",
+            "inc/plus.H++",
+            "inc/QString",
+            "inc/not.cpp",
+            "inc/not.c",
+            "inc/notes.txt",
+            "inc/h",
+            "inc/a.h.bak",
+            "inc/a.hpp.in",
+        ],
+    );
+    let p = ok(&f, "x86_64-linux", &[]);
+    let mut got = header_relatives(&p);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "include/Mixed.HpP",
+            "include/UPPER.H",
+            "include/a.h",
+            "include/b.hh",
+            "include/c.hpp",
+            "include/d.hxx",
+            "include/e.h++",
+            "include/f.inl",
+            "include/g.ipp",
+            "include/h.tpp",
+            "include/i.tcc",
+            "include/plus.H++",
+        ]
+    );
+}
+
+#[test]
+fn the_project_root_as_an_include_directory_installs_only_headers() {
+    let f = with_headers(
+        "[\".\"]",
+        &[
+            "a.h",
+            "sub/b.hpp",
+            "sub/b.cpp",
+            "build/release/gen.h",
+            "build/x86_64-linux/release/gen2.h",
+            ".git/hooks/x.h",
+            ".hidden/y.h",
+            "sub/.cache/z.h",
+            "toolchain.toml",
+            "notes.md",
+        ],
+    );
+    let p = ok(&f, "x86_64-linux", &[]);
+    // `project.toml`, the sources, the build directory and hidden directories
+    // are left out.
+    assert_eq!(header_relatives(&p), ["include/a.h", "include/sub/b.hpp"]);
+}
+
+#[test]
+fn a_file_named_project_toml_is_left_out_but_other_dirs_called_build_are_not_special() {
+    let f = with_headers(
+        "[\"inc\"]",
+        &["inc/project.toml", "inc/build/b.h", "inc/x.h"],
+    );
+    let p = ok(&f, "x86_64-linux", &[]);
+    // Only the project's own build directory is skipped.
+    assert_eq!(header_relatives(&p), ["include/build/b.h", "include/x.h"]);
+}
+
+#[test]
+fn a_hidden_include_directory_itself_is_installed() {
+    let f = with_headers("[\".inc\"]", &[".inc/x.h", ".inc/.sub/y.h"]);
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert_eq!(header_relatives(&p), ["include/x.h"]);
+}
+
+#[test]
+fn a_missing_include_directory_installs_nothing() {
+    let f = with_headers("[\"nowhere\"]", &[]);
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert!(p.headers.is_empty());
+}
+
+#[test]
+fn private_includes_are_never_installed() {
+    let f = fixture(
+        "[lib.a]\nsources = [\"a.cpp\"]\ninclude = [\"priv\"]\ninclude.public = [\"pub\"]\n",
+        &["a.cpp", "priv/secret.h", "pub/api.h"],
+    );
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert_eq!(header_relatives(&p), ["include/api.h"]);
+}
+
+#[test]
+fn a_header_only_library_installs_its_headers() {
+    let f = fixture(
+        "[lib.h]\ninclude.public = [\"h/include\"]\n",
+        &["h/include/h/h.hpp"],
+    );
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert_eq!(header_relatives(&p), ["include/h/h.hpp"]);
+}
+
+#[test]
+fn the_headers_of_a_folded_static_library_are_installed_with_the_shared_one() {
+    let f = fixture(
+        r#"
+[lib.engine]
+kind = "shared"
+sources = ["e.cpp"]
+include.public = ["engine/include"]
+deps.public = ["math"]
+deps = ["inner"]
+[lib.math]
+sources = ["m.cpp"]
+include.public = ["math/include"]
+[lib.inner]
+sources = ["i.cpp"]
+include.public = ["inner/include"]
+"#,
+        &[
+            "e.cpp",
+            "m.cpp",
+            "i.cpp",
+            "engine/include/engine.h",
+            "math/include/math/vec.h",
+            "inner/include/inner.h",
+        ],
+    );
+    let p = plan_for(&f, "x86_64-linux", &["engine"], "/opt/t").unwrap();
+    // `inner` is private: inside the library, nothing of it is installed.
+    assert_eq!(
+        header_relatives(&p),
+        ["include/engine.h", "include/math/vec.h"]
+    );
+}
+
+#[test]
+fn only_the_headers_of_the_selected_libraries_are_installed() {
+    let f = fixture(
+        "[lib.a]\nsources = [\"a.cpp\"]\ninclude.public = [\"a\"]\n[lib.b]\nsources = [\"b.cpp\"]\ninclude.public = [\"b\"]\n",
+        &["a.cpp", "b.cpp", "a/a.h", "b/b.h"],
+    );
+    let p = plan_for(&f, "x86_64-linux", &["b"], "/opt/t").unwrap();
+    assert_eq!(header_relatives(&p), ["include/b.h"]);
+}
+
+#[test]
+fn the_same_path_from_two_libraries_with_different_contents_is_an_error() {
+    let f = fixture(
+        "[lib.a]\nsources = [\"a.cpp\"]\ninclude.public = [\"a\"]\n[lib.b]\nsources = [\"b.cpp\"]\ninclude.public = [\"b\"]\n",
+        &["a.cpp", "b.cpp"],
+    );
+    f.write("a/common.h", "// from a\n");
+    f.write("b/common.h", "// from b\n");
+    let e = plan_for(&f, "x86_64-linux", &[], "/opt/t").unwrap_err();
+    assert!(matches!(e, InstallError::HeaderCollision { .. }), "{e:?}");
+    let text = e.to_string();
+    let a = f.root.join("a").join("common.h");
+    let b = f.root.join("b").join("common.h");
+    assert!(text.contains(&*a.to_string_lossy()), "{text}");
+    assert!(text.contains(&*b.to_string_lossy()), "{text}");
+    assert!(text.contains("include/common.h"), "{text}");
+}
+
+#[test]
+fn two_directories_of_one_library_can_collide_too() {
+    let f = fixture(
+        "[lib.a]\nsources = [\"a.cpp\"]\ninclude.public = [\"x\", \"y\"]\n",
+        &["a.cpp"],
+    );
+    f.write("x/c.h", "1");
+    f.write("y/c.h", "2");
+    let text = err(&f, "x86_64-linux", &[]);
+    assert!(text.contains("include/c.h"), "{text}");
+}
+
+#[test]
+fn the_same_path_with_identical_contents_is_installed_once() {
+    let f = fixture(
+        "[lib.a]\nsources = [\"a.cpp\"]\ninclude.public = [\"a\"]\n[lib.b]\nsources = [\"b.cpp\"]\ninclude.public = [\"b\"]\n",
+        &["a.cpp", "b.cpp"],
+    );
+    f.write("a/common.h", "// same\n");
+    f.write("b/common.h", "// same\n");
+    f.write("b/only_b.h", "// b\n");
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert_eq!(
+        header_relatives(&p),
+        ["include/common.h", "include/only_b.h"]
+    );
+    // The first library provides it.
+    assert_eq!(p.headers[0].source, f.root.join("a").join("common.h"));
+}
+
+#[test]
+fn a_directory_listed_by_two_libraries_is_installed_once() {
+    let f = fixture(
+        "[lib.a]\nsources = [\"a.cpp\"]\ninclude.public = [\"shared\"]\n[lib.b]\nsources = [\"b.cpp\"]\ninclude.public = [\"shared\"]\n",
+        &["a.cpp", "b.cpp"],
+    );
+    f.write("shared/s.h", "// not empty\n");
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert_eq!(header_relatives(&p), ["include/s.h"]);
+}
+
+#[test]
+fn a_directory_inside_another_include_directory_is_not_a_collision() {
+    // `outer/in/x.h` is `include/in/x.h` from `outer` and `include/x.h` from
+    // `outer/in`: different destinations.
+    let f = fixture(
+        "[lib.a]\nsources = [\"a.cpp\"]\ninclude.public = [\"outer\", \"outer/in\"]\n",
+        &["a.cpp", "outer/in/x.h"],
+    );
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert_eq!(header_relatives(&p), ["include/in/x.h", "include/x.h"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn symbolic_links_to_files_are_recorded_and_to_directories_are_not_followed() {
+    let f = with_headers("[\"inc\"]", &["inc/real.h", "elsewhere/other.h"]);
+    std::os::unix::fs::symlink(f.root.join("elsewhere/other.h"), f.root.join("inc/link.h"))
+        .unwrap();
+    // A cycle, and a directory outside.
+    std::os::unix::fs::symlink(f.root.join("inc"), f.root.join("inc/loop")).unwrap();
+    std::os::unix::fs::symlink(f.root.join("elsewhere"), f.root.join("inc/out")).unwrap();
+    let p = ok(&f, "x86_64-linux", &[]);
+    assert_eq!(header_relatives(&p), ["include/link.h", "include/real.h"]);
+    assert_eq!(p.headers[0].source, f.root.join("inc/link.h"));
+}

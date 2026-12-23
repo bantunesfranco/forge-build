@@ -163,6 +163,10 @@ pub struct InstallPlan {
     pub destdir: Option<PathBuf>,
     /// Programs first, then library files, each in the order of the project.
     pub files: Vec<InstallFile>,
+    /// The public headers, below `include/`: each library's `header_dirs`
+    /// without what is in two of them twice, in the order of the libraries
+    /// and then of the directories. Never executable.
+    pub headers: Vec<InstallFile>,
     /// The libraries that get headers and a `.pc`, in the order of the
     /// project. A shared library that a program only loads is not here.
     pub libraries: Vec<InstallLibrary>,
@@ -182,6 +186,18 @@ pub enum InstallError {
     Unknown { name: String, known: String },
     #[error("nothing to install: the project has no lib or bin")]
     Nothing,
+    #[error("cannot read the header directory `{dir}`: {reason}")]
+    HeaderDir { dir: String, reason: String },
+    #[error(
+        "the headers `{first}` and `{second}` would both be installed as `{dest}`, \
+         and they differ"
+    )]
+    HeaderCollision {
+        first: String,
+        second: String,
+        /// Below the prefix, `/`-separated.
+        dest: String,
+    },
     #[error(
         "library {library} depends publicly on the header-only dependency `{dependency}`, \
          whose headers would not be installed; installing this is not supported yet"
@@ -331,12 +347,111 @@ pub fn plan(
         });
     }
 
+    let headers = collect_headers(project, &libraries, &root)?;
+
     Ok(InstallPlan {
         prefix: dirs.prefix.clone(),
         destdir: dirs.destdir.clone(),
         files,
+        headers,
         libraries,
     })
+}
+
+// ----------------------------------------------------------------- headers
+
+/// The extensions of the files installed as headers, lower case.
+const HEADER_EXTENSIONS: [&str; 9] = ["h", "hh", "hpp", "hxx", "h++", "inl", "ipp", "tpp", "tcc"];
+
+fn is_header(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| HEADER_EXTENSIONS.iter().any(|h| e.eq_ignore_ascii_case(h)))
+}
+
+/// The headers of every installed library (design, "Headers"): the header
+/// files below each of its `header_dirs`, installed as `include/<path below
+/// that directory>`.
+fn collect_headers(
+    project: &Project,
+    libraries: &[InstallLibrary],
+    root: &Path,
+) -> Result<Vec<InstallFile>, InstallError> {
+    let build = project.root.join(project.build_root());
+    let mut headers: Vec<InstallFile> = Vec::new();
+    let mut by_relative: HashMap<PathBuf, usize> = HashMap::new();
+    for dir in libraries.iter().flat_map(|l| &l.header_dirs) {
+        for source in header_files(dir, &build)? {
+            let below = source.strip_prefix(dir).expect("found below the directory");
+            let relative = Path::new("include").join(below);
+            let Some(&taken) = by_relative.get(&relative) else {
+                by_relative.insert(relative.clone(), headers.len());
+                headers.push(InstallFile {
+                    source,
+                    dest: root.join(&relative),
+                    relative,
+                    executable: false,
+                });
+                continue;
+            };
+            // The same file again, or another with the same content.
+            let first = &headers[taken].source;
+            if *first != source && !same_content(first, &source) {
+                return Err(InstallError::HeaderCollision {
+                    first: first.to_string_lossy().into_owned(),
+                    second: source.to_string_lossy().into_owned(),
+                    dest: relative.to_string_lossy().replace('\\', "/"),
+                });
+            }
+        }
+    }
+    Ok(headers)
+}
+
+/// The header files below `dir`, sorted by path. Not looked into: `build`
+/// (forge's build directory), hidden directories and symbolic links to
+/// directories. (`project.toml` is not a header by its extension.) A directory that does not
+/// exist has none.
+fn header_files(dir: &Path, build: &Path) -> Result<Vec<PathBuf>, InstallError> {
+    let walk = walkdir::WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !(e.file_type().is_dir()
+                    && (e.path() == build || e.file_name().to_string_lossy().starts_with('.')))
+        });
+    let mut files = Vec::new();
+    for entry in walk {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.depth() == 0 && e.io_error().is_some_and(is_not_found) => break,
+            Err(e) => {
+                return Err(InstallError::HeaderDir {
+                    dir: dir.to_string_lossy().into_owned(),
+                    reason: e.to_string(),
+                });
+            }
+        };
+        let path = entry.path();
+        // A link to a file counts as the file; one to a directory is not
+        // followed (it may lead back).
+        let is_file = entry.file_type().is_file()
+            || (entry.path_is_symlink() && path.metadata().is_ok_and(|m| m.is_file()));
+        if is_file && is_header(path) {
+            files.push(entry.into_path());
+        }
+    }
+    Ok(files)
+}
+
+fn is_not_found(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+}
+
+/// Both files can be read and hold the same bytes.
+fn same_content(a: &Path, b: &Path) -> bool {
+    matches!((std::fs::read(a), std::fs::read(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn is_lib(c: &Configured, unit: usize) -> bool {
