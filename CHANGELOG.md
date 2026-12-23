@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- `serde_json` updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659); also `serde` 1.0.230 (1.0.229 was yanked) and `rustix` 1.1.7 (RUSTSEC-2026-0486).
+
+### Changed
+
+- Fewer dependencies: `postcard` no longer enables its default `heapless-cas` feature, which drops `heapless` 0.7 (several unsoundness advisories), the unmaintained `atomic-polyfill` and nine other crates. Unused `clap` features are no longer requested.
+
 ## 0.2.0
 
 Second test release. Adds shared libraries; manifests written for 0.1.0 keep working unchanged (libraries stay static unless they say `kind = "shared"`).
