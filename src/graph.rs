@@ -321,7 +321,16 @@ impl Graph {
         all.closure_of(&outputs, "")
     }
 
-    /// The tasks that write `outputs` (their primary output) and what those need.
+    /// The tasks that write the files `outputs` (any output of a task, such as
+    /// the import library of a shared library) and everything they need. This
+    /// is what `forge install` builds: exactly the files it copies. Taken from
+    /// the graph of `with_tests`; a name nothing writes is an error.
+    pub fn for_outputs(project: &Project, outputs: &[PathBuf]) -> Result<Graph, GraphError> {
+        let all = Self::with_tests(project)?;
+        all.closure_of(outputs, "")
+    }
+
+    /// The tasks that write `outputs` and what those need.
     fn closure_of(&self, outputs: &[PathBuf], name: &str) -> Result<Graph, GraphError> {
         let mut keep = HashSet::new();
         let mut stack = Vec::new();
@@ -329,8 +338,15 @@ impl Graph {
             let root = self
                 .tasks
                 .iter()
-                .position(|t| t.outputs.first() == Some(output))
-                .ok_or_else(|| GraphError::UnknownTarget(name.to_string()))?;
+                .position(|t| t.outputs.contains(output))
+                .ok_or_else(|| {
+                    let what = if name.is_empty() {
+                        output.display().to_string()
+                    } else {
+                        name.to_string()
+                    };
+                    GraphError::UnknownTarget(what)
+                })?;
             stack.push(root);
         }
         while let Some(id) = stack.pop() {

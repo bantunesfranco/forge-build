@@ -28,6 +28,8 @@ pub struct Found {
     pub lib_dirs: Vec<PathBuf>,
     pub libs: Vec<String>,
     pub ldflags: Vec<String>,
+    /// `pkg-config` found the package (not CMake).
+    pub pkg_config: bool,
 }
 
 /// Environment variables to set for a run, on top of the process's own.
@@ -173,7 +175,8 @@ fn pkg_config(
 ) -> Result<Found, String> {
     run(program, &["--exists".into(), name.into()], env)?;
     let mut args = vec!["--cflags".to_string(), "--libs".into(), name.into()];
-    let found = split_flags(&run(program, &args, env)?);
+    let mut found = split_flags(&run(program, &args, env)?);
+    found.pkg_config = true;
     // A package that resolves to a static archive needs the libraries that the
     // archive uses (e.g. GLFW's X11 dependencies, in Libs.private). A shared
     // one does not: asking for them would over-link.
@@ -181,7 +184,9 @@ fn pkg_config(
         return Ok(found);
     }
     args.insert(0, "--static".to_string());
-    Ok(split_flags(&run(program, &args, env)?))
+    found = split_flags(&run(program, &args, env)?);
+    found.pkg_config = true;
+    Ok(found)
 }
 
 fn cmake(name: &str, run: Runner) -> Result<Found, String> {
@@ -450,13 +455,14 @@ pub fn prepare_system(project: &mut Project, unit: usize) -> Result<Prepared, Co
         project.platform.compiler,
         Compiler::Msvc | Compiler::ClangCl
     );
-    let prepared = to_prepared(
+    let mut prepared = to_prepared(
         &found,
         system_headers,
         msvc,
         &name,
         &mut project.diagnostics,
     );
+    prepared.pkg_config = found.pkg_config.then_some(find);
 
     let public = &mut project.configured.units[unit].public;
     for dir in &prepared.include {
@@ -603,6 +609,7 @@ mod tests {
         let f = find_package("Thing", &run, &|_| false).unwrap();
         assert_eq!(f.include, [PathBuf::from("/a")]);
         assert_eq!(f.libs, ["b"]);
+        assert!(!f.pkg_config);
     }
 
     #[test]
@@ -611,7 +618,10 @@ mod tests {
             assert_eq!(program, "pkg-config");
             Ok("-lz".into())
         };
-        assert_eq!(find_package("zlib", &run, &|_| false).unwrap().libs, ["z"]);
+        let found = find_package("zlib", &run, &|_| false).unwrap();
+        assert_eq!(found.libs, ["z"]);
+        // What an installed `.pc` needs to know: `pkg-config` found it.
+        assert!(found.pkg_config);
     }
 
     #[test]

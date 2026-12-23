@@ -133,6 +133,10 @@ pub struct Configured {
     /// `--sysroot=`. Set by the project, which knows the toolchain.
     pub sysroot: Option<PathBuf>,
     pub profile: String,
+    /// The workspace `name` and `version`, for what is written about the
+    /// project (the `pkg-config` files).
+    pub workspace_name: String,
+    pub workspace_version: String,
     pub profile_scalars: ProfileScalars,
     /// The profile's `defines` and `flags` (both visibilities); these apply to
     /// dependency compiles (spec 8.1).
@@ -252,7 +256,7 @@ pub fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
 
 // ---------------------------------------------------------------- propagation
 
-fn name_index(c: &Configured) -> HashMap<&str, usize> {
+pub(crate) fn name_index(c: &Configured) -> HashMap<&str, usize> {
     c.units
         .iter()
         .enumerate()
@@ -261,7 +265,11 @@ fn name_index(c: &Configured) -> HashMap<&str, usize> {
 }
 
 /// Dependency edges of `unit` as indices. Names were validated by `configure`.
-fn edges(c: &Configured, index: &HashMap<&str, usize>, unit: usize) -> Vec<(usize, Visibility)> {
+pub(crate) fn edges(
+    c: &Configured,
+    index: &HashMap<&str, usize>,
+    unit: usize,
+) -> Vec<(usize, Visibility)> {
     c.units[unit]
         .deps
         .iter()

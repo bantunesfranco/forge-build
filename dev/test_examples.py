@@ -16,6 +16,7 @@ Optional environment variables:
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -484,6 +485,141 @@ def test_shared_library(temp_root: Path) -> None:
     print("[PASS] shared-library")
 
 
+def installed_files(prefix: Path, name: str, bin_name: str) -> list[Path]:
+    """Return the files `forge install` places for the shared-library example."""
+    if sys.platform == "win32":
+        files = [
+            prefix / "bin" / f"{bin_name}.exe",
+            prefix / "bin" / f"{name}.dll",
+            prefix / "lib" / f"{name}.lib",
+        ]
+    else:
+        suffix = "dylib" if sys.platform == "darwin" else "so"
+        files = [prefix / "bin" / bin_name, prefix / "lib" / f"lib{name}.{suffix}"]
+
+    return [
+        *files,
+        prefix / "include" / "geometry.hpp",
+        prefix / "include" / "vec.hpp",
+        prefix / "lib" / "pkgconfig" / f"{name}.pc",
+    ]
+
+
+def pc_value(pc: Path, key: str) -> str | None:
+    """Return the value of a `key=value` variable line of a .pc file."""
+    for line in pc.read_text().splitlines():
+        if line.startswith(f"{key}="):
+            return line[len(key) + 1 :]
+    return None
+
+
+def test_install(temp_root: Path) -> None:
+    """Install the shared-library example, run it from the prefix, consume it."""
+    print("[TEST] install")
+
+    source = require_project("shared-library")
+    project = copy_project(source, temp_root)
+
+    # What the example prints, from the build tree.
+    build(project, profile="release")
+    expected = run_program(project, "shared-library", "release", [])
+    if "geometry is shared" not in expected:
+        raise IntegrationTestFailure(f"unexpected example output:\n{expected}")
+
+    prefix = temp_root / "prefix"
+    result = forge(project, "install", "--prefix", str(prefix))
+    if f"Installed to {prefix}" not in result.stdout:
+        raise IntegrationTestFailure(
+            f"forge install did not report the prefix:\n{result.stdout}"
+        )
+
+    for path in installed_files(prefix, "geometry", "shared-library"):
+        if not path.is_file():
+            raise IntegrationTestFailure(f"forge install did not install {path}")
+
+    # The installed program runs from the prefix, with no environment set up.
+    installed_bin = prefix / "bin" / (
+        "shared-library.exe" if sys.platform == "win32" else "shared-library"
+    )
+    output = run([str(installed_bin)], cwd=prefix).stdout
+    if output != expected:
+        raise IntegrationTestFailure(
+            "the installed program prints something else than the built one:\n"
+            f"installed:\n{output}\nbuilt:\n{expected}"
+        )
+
+    pc = prefix / "lib" / "pkgconfig" / "geometry.pc"
+    if "-DGEOMETRY_SHARED" not in pc.read_text():
+        raise IntegrationTestFailure(
+            f"geometry.pc does not define GEOMETRY_SHARED:\n{pc.read_text()}"
+        )
+
+    # --destdir stages under <destdir>/<prefix>, and the .pc names the real prefix.
+    destdir = temp_root / "stage"
+    forge(project, "install", "--prefix", str(prefix), "--destdir", str(destdir))
+    staged = destdir.joinpath(*prefix.parts[1:])
+    for path in installed_files(staged, "geometry", "shared-library"):
+        if not path.is_file():
+            raise IntegrationTestFailure(f"--destdir did not stage {path}")
+    staged_prefix = pc_value(staged / "lib" / "pkgconfig" / "geometry.pc", "prefix")
+    if staged_prefix is None or Path(staged_prefix) != prefix:
+        raise IntegrationTestFailure(
+            f"the staged geometry.pc has prefix={staged_prefix!r}, expected {str(prefix)!r}"
+        )
+
+    # A consumer builds against the installed library through pkg-config.
+    if sys.platform == "win32" or not shutil.which("pkg-config"):
+        print("[SKIP] install consumer step skipped: needs pkg-config on a non-Windows system")
+    else:
+        consumer = temp_root / "consumer.cpp"
+        consumer.write_text(
+            "#include <iostream>\n"
+            '#include "geometry.hpp"\n'
+            "\n"
+            "int main() {\n"
+            '    std::cout << "consumer area = " << geometry::area(3, 4) << "\\n";\n'
+            "    return 0;\n"
+            "}\n"
+        )
+        environment = {
+            **os.environ,
+            "PKG_CONFIG_PATH": str(prefix / "lib" / "pkgconfig"),
+        }
+        flags = subprocess.run(
+            ["pkg-config", "--cflags", "--libs", "geometry"],
+            env=environment,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if flags.returncode != 0:
+            raise IntegrationTestFailure(
+                f"pkg-config could not find the installed geometry:\n{flags.stderr}"
+            )
+        compiler = os.environ.get("CXX") or shutil.which("clang++") or "g++"
+        program = temp_root / "consumer"
+        run(
+            [
+                compiler,
+                "-std=c++17",
+                str(consumer),
+                *shlex.split(flags.stdout),
+                f"-Wl,-rpath,{prefix / 'lib'}",
+                "-o",
+                str(program),
+            ],
+            cwd=temp_root,
+        )
+        consumed = run([str(program)], cwd=temp_root).stdout
+        if "consumer area = 12" not in consumed:
+            raise IntegrationTestFailure(
+                f"the consumer printed something unexpected:\n{consumed}"
+            )
+
+    print("[PASS] install")
+
+
 def test_programs(project: Path, profile: str = "debug") -> list[Path]:
     """Return the built test programs of a project (empty if there are none)."""
     test_dir = project / "build" / profile / "test"
@@ -799,6 +935,7 @@ def main() -> int:
             test_dependencies(temp_root)
             test_features(temp_root)
             test_shared_library(temp_root)
+            test_install(temp_root)
             test_testing(temp_root)
             test_early_cutoff(temp_root)
 

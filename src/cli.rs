@@ -20,7 +20,9 @@ use crate::{
     explain::explain_arg,
     graph::Graph,
     init,
+    install::{self, InstallDirs, InstallError, InstallPlan},
     lang::Lang,
+    pkgconfig::pc_files,
     platform::host_os_arch,
     project::{BuildTargetKind, Project},
     test_runner::{RunOptions, run_tests, runs_for},
@@ -109,6 +111,26 @@ enum Commands {
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
     },
+    /// Build the libs and bins (default: every one) in the release profile,
+    /// then copy them, their public headers and a pkg-config file for each
+    /// library into the prefix. Nothing is installed if the build fails.
+    Install {
+        /// The libs and bins to install (default: all of them).
+        #[arg(value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Where to install, an absolute path (default: /usr/local; required
+        /// when installing for Windows).
+        #[arg(long, value_name = "DIR")]
+        prefix: Option<PathBuf>,
+        /// Write the files below this directory instead, as `<DIR>/<prefix>`;
+        /// the installed files still name the prefix. For packaging.
+        #[arg(long, value_name = "DIR")]
+        destdir: Option<PathBuf>,
+        #[arg(short, long)]
+        jobs: Option<NonZeroUsize>,
+        #[arg(short, long)]
+        verbose: bool,
+    },
     /// Create a project in a directory (the current one by default): a
     /// manifest, and for a directory without sources a hello-world program.
     /// Needs no existing project.toml.
@@ -195,8 +217,12 @@ fn load_project(
         .iter()
         .map(|o| parse_cli_opt(o).map_err(|m| ConfigError::invalid("--opt", m)))
         .collect::<Result<Vec<_>, _>>()?;
+    // `install` ships optimized code unless `-p` says otherwise.
+    let profile = args.profile.clone().or_else(|| {
+        matches!(args.command, Some(Commands::Install { .. })).then(|| "release".to_string())
+    });
     let inv = Invocation {
-        profile: args.profile.clone(),
+        profile,
         options,
         target: args.platform_target.clone(),
         toolchain: args.toolchain.clone(),
@@ -288,6 +314,22 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 args: program_args,
             };
             return test_project(&mut project, request, printed);
+        }
+        Some(Commands::Install {
+            targets,
+            prefix,
+            destdir,
+            jobs,
+            verbose,
+        }) => {
+            let request = InstallRequest {
+                targets,
+                prefix,
+                destdir,
+                jobs: jobs.map_or_else(|| BuildOptions::default().jobs, |j| j.get()),
+                verbose,
+            };
+            install_project(&mut project, request, printed)?;
         }
         Some(Commands::Compdb) => write_compdb(&mut project, &ProcessExecutor, printed)?,
         Some(Commands::Graph { target, dot }) => {
@@ -464,6 +506,71 @@ fn test_project(
     let summary = run_tests(runs, &run_opts, &mut stdout);
     let _ = std::io::Write::flush(&mut stdout);
     Ok(if summary.success() { 0 } else { 1 })
+}
+
+/// What `forge install` was asked for.
+struct InstallRequest {
+    targets: Vec<String>,
+    prefix: Option<PathBuf>,
+    destdir: Option<PathBuf>,
+    jobs: usize,
+    verbose: bool,
+}
+
+/// Where to install and what: errors in the directories or the selection.
+fn install_plan(
+    project: &Project,
+    prefix: Option<&Path>,
+    destdir: Option<&Path>,
+    targets: &[String],
+) -> Result<(InstallDirs, InstallPlan), InstallError> {
+    let dirs = InstallDirs::resolve(project.platform.os, prefix, destdir)?;
+    let plan = install::plan(project, targets, &dirs)?;
+    Ok((dirs, plan))
+}
+
+/// `forge install`: checks the prefix and the selection, builds exactly the
+/// files to install and, only if that worked, copies them and writes the
+/// `.pc` files. The progress goes to stderr, the list of files to stdout.
+fn install_project(
+    project: &mut Project,
+    request: InstallRequest,
+    printed: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (prefix, destdir) = (request.prefix.as_deref(), request.destdir.as_deref());
+    // Mistakes in the command line cost no build.
+    install_plan(project, prefix, destdir, &request.targets)?;
+
+    let opts = BuildOptions {
+        jobs: request.jobs,
+        verbose: request.verbose,
+        progress: Stream::Stderr,
+    };
+    prepare_build(project, opts.jobs, printed)?;
+    // The targets can differ now that the dependencies are prepared.
+    let (dirs, plan) = install_plan(project, prefix, destdir, &request.targets)?;
+    let pcs = pc_files(project, &plan)?;
+    let outputs: Vec<PathBuf> = plan
+        .files
+        .iter()
+        .map(|f| f.source.strip_prefix(&project.root).unwrap_or(&f.source))
+        .map(Path::to_path_buf)
+        .collect();
+    let graph = Graph::for_outputs(project, &outputs)?;
+    build(project, &graph, &ProcessExecutor, opts)?;
+
+    let mut stdout = std::io::stdout().lock();
+    let result = install::install_files(&plan, &pcs, &mut stdout);
+    let _ = std::io::Write::flush(&mut stdout);
+    result?;
+    let root = dirs.root(project.platform.os);
+    let prefix = plan.prefix.display();
+    if dirs.destdir.is_some() {
+        println!("Installed to {} (prefix {prefix})", root.display());
+    } else {
+        println!("Installed to {prefix}");
+    }
+    Ok(())
 }
 
 /// Programs built for another platform cannot run here (`--list` and
@@ -1005,6 +1112,115 @@ cxx = \"my-c++\"
         check_runnable(&p, &[]).unwrap();
         let p = load_project(&root.join("project.toml"), &cli(&["test"]), &Clang).unwrap();
         check_runnable(&p, &[]).unwrap();
+    }
+
+    #[test]
+    fn install_takes_targets_directories_and_the_shared_flags() {
+        let a = cli(&[
+            "install",
+            "engine",
+            "app",
+            "--prefix",
+            "/opt/x",
+            "--destdir",
+            "stage",
+            "-j",
+            "2",
+            "-v",
+            "--target",
+            "arm64-macos",
+            "--opt",
+            "a=b",
+        ]);
+        assert_eq!(a.platform_target.as_deref(), Some("arm64-macos"));
+        assert_eq!(a.opt, ["a=b"]);
+        let Some(Commands::Install {
+            targets,
+            prefix,
+            destdir,
+            jobs,
+            verbose,
+        }) = a.command
+        else {
+            panic!("expected install");
+        };
+        assert_eq!(targets, ["engine", "app"]);
+        assert_eq!(prefix, Some(PathBuf::from("/opt/x")));
+        assert_eq!(destdir, Some(PathBuf::from("stage")));
+        assert_eq!(jobs.map(|j| j.get()), Some(2));
+        assert!(verbose);
+
+        let Some(Commands::Install {
+            targets,
+            prefix,
+            destdir,
+            jobs,
+            verbose,
+        }) = cli(&["install"]).command
+        else {
+            panic!("expected install");
+        };
+        assert!(targets.is_empty() && prefix.is_none() && destdir.is_none());
+        assert!(jobs.is_none() && !verbose);
+    }
+
+    #[test]
+    fn install_builds_release_unless_a_profile_is_given() {
+        let (_t, root) = project_dir();
+        let manifest = root.join("project.toml");
+        let load = |args: &[&str]| load_project(&manifest, &cli(args), &Clang).unwrap();
+        assert_eq!(load(&["install"]).profile, "release");
+        assert_eq!(load(&["install", "-p", "debug"]).profile, "debug");
+        assert_eq!(load(&["-p", "debug", "install"]).profile, "debug");
+        // the other commands keep their default
+        assert_eq!(load(&["build"]).profile, "debug");
+        assert_eq!(load(&["test"]).profile, "debug");
+    }
+
+    #[test]
+    fn install_loads_its_dependencies_like_build() {
+        assert!(needs_dependencies(cli(&["install"]).command.as_ref()));
+    }
+
+    #[test]
+    fn install_checks_the_prefix_and_the_targets_before_building() {
+        let (_t, root) = project_dir();
+        let manifest = root.join("project.toml");
+        let load = |args: &[&str]| load_project(&manifest, &cli(args), &Clang).unwrap();
+        let err = |args: &[&str], prefix: Option<&str>, targets: &[&str]| {
+            let p = load(args);
+            let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
+            install_plan(&p, prefix.map(Path::new), None, &targets)
+                .expect_err("rejected")
+                .to_string()
+        };
+        // pinned: the platform decides what an absolute prefix is. The
+        // toolchain is clang, which targets both: the host's default compiler
+        // (MSVC on Windows) cannot target Linux.
+        let toolchain = root.join("toolchain.toml");
+        fs::write(
+            &toolchain,
+            "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\n",
+        )
+        .unwrap();
+        let toolchain = toolchain.to_str().unwrap();
+        let linux = [
+            "install",
+            "--toolchain",
+            toolchain,
+            "--target",
+            "x86_64-linux",
+        ];
+        assert!(err(&linux, Some("opt/x"), &[]).contains("not an absolute path"));
+        assert!(err(&linux, Some("/opt/x"), &["nope"]).contains("`nope`"));
+        let win = [
+            "install",
+            "--toolchain",
+            toolchain,
+            "--target",
+            "x86_64-windows",
+        ];
+        assert!(err(&win, None, &[]).contains("--prefix is required"));
     }
 
     #[test]

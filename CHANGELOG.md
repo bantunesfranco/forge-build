@@ -4,6 +4,11 @@
 
 ### Added
 
+- **`forge install`:** copies programs, libraries and public headers to a prefix, in a `bin/`, `lib/`, `include/` layout, and writes a `pkg-config` file for every installed library, so other projects (forge, CMake, Makefiles) can use it.
+  - `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-p PROFILE] [--opt NAME=VALUE]... [--target ARCH-OS] [--toolchain FILE] [-j N] [-v]` builds what it installs, in the `release` profile unless `-p` says otherwise, and installs nothing if the build fails. The prefix defaults to `/usr/local` and is required for Windows targets.
+  - Layout: `bin/`, `lib/` (on Windows, DLLs in `bin/` and import libraries in `lib/`), `include/` (public headers only) and `lib/pkgconfig/<name>.pc`. Installed programs run from the prefix without setup. `--destdir` stages under a directory while the `.pc` files keep the real prefix.
+  - Each `.pc` has the library's public defines and flags (and `<NAME>_SHARED` for a shared library), `Requires` for the project's other libraries and for `system` dependencies found through `pkg-config`, and `Libs`.
+  - A public `header-only` dependency, and a `sources`, `cmake` or `prebuilt` dependency that a consumer would need to link, are errors in this version. Tests are never installed. No uninstall and no CMake config files.
 - **`forge test`:** tests are declared in the manifest and run with one command. `[test.<name>]` is a test of public APIs, like a `bin`; `[lib.<lib>.test.<name>]` is a test of a library with full access to it (its private includes, defines and flags, and its internal functions, even in a shared library, because it links the library's object files). Both take every `bin` key and `programs` (each matching file is its own program), `labels`, `args` and `timeout`. See section 6.6 of the manifest specification and `examples/testing`.
   - `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [-- ARGS...]` selects by table name, library, label or path. A word, label or `--skip` word that matches nothing, and an empty selection, are errors.
   - Programs run in parallel in the manifest directory. Each result is a `PASS` or `FAIL` line, a failed program's output follows it, and the exit code is 0 or 1. A `timeout` kills the program and every process it started.
