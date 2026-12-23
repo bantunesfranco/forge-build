@@ -487,10 +487,22 @@ fn entries_come_in_completion_order_with_several_jobs() {
     };
     build_logged(&project, &graph, &s.exec, opts, &log).unwrap();
     let text = read(log.dir().unwrap(), "build.log");
-    // Compiles before the archive, the archive before the link.
+    // Only what the graph orders: the archive needs util.c's object, and the
+    // link needs everything. The other compile may finish before or after
+    // the archive.
     let archive = text.find("== Archiving").unwrap();
     let link = text.find("== Linking").unwrap();
-    assert!(text.rfind("== Compiling").unwrap() < archive);
+    let util_object = graph
+        .tasks
+        .iter()
+        .find(|t| t.kind == TaskKind::Compile && t.inputs[0] == Path::new("util.c"))
+        .unwrap()
+        .outputs[0]
+        .display()
+        .to_string();
+    let util_compile = text.find(&format!("== Compiling {util_object} (")).unwrap();
+    assert!(util_compile < archive);
+    assert!(text.rfind("== Compiling").unwrap() < link);
     assert!(archive < link);
     assert_eq!(rows(log.dir().unwrap()).len(), 4);
 }
