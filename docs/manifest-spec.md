@@ -10,8 +10,9 @@ expressions, or scripting.
 | ---------------- | ---------------------------------------------------------------------------------------------------------- |
 | Shared libraries | `lib` accepts `kind = "static" \| "shared"` (default `static`). Outputs, exports, linking and run-time lookup are defined in 6.5 |
 | Removal          | `remove.*` in `workspace` or a profile skips targets that do not have the value (4.4)                      |
-| Validation       | Rows for `kind` and for a static library linked both directly and through a shared library (12)            |
-| Deferred         | Shared dependencies (`cmake` shared targets, prebuilt shared libraries) and library versioning (15)        |
+| Validation       | Rows for `kind`, for a static library linked both directly and through a shared library, and for tests (12) |
+| Tests            | `[test.<name>]` and `[lib.<lib>.test.<name>]` tables declare test programs run by `forge test`. `test` is reserved in `lib` tables (6.6) |
+| Deferred         | Shared dependencies (`cmake` shared targets, prebuilt shared libraries) and library versioning (15) |
 
 ## 1. Goals and non-goals
 
@@ -42,7 +43,8 @@ expressions, or scripting.
 
 The manifest is TOML. Top-level tables, in conventional order:
 `workspace`, `option.*`, `feature.*`, `profile.*`, `dependency.*`,
-`lib.*`, `bin.*`.
+`lib.*`, `bin.*`, `test.*`. Tests of a library are written under it, as
+`lib.<name>.test.*` (6.6).
 
 Unknown tables, unknown keys and unknown condition names are **errors**, never
 silently ignored.
@@ -53,6 +55,7 @@ silently ignored.
 | ------------- | ----------------------------------------------------------------------------- |
 | `workspace`   | Project metadata and defaults inherited by every `lib` and `bin`              |
 | `lib` / `bin` | A buildable target (static or shared library / executable)                    |
+| `test`        | One or more test programs, built only for `forge test` (6.6)                  |
 | `dependency`  | External code, fetched and exposed to targets                                 |
 | `option`      | A typed, user-selectable setting (CLI or cache)                               |
 | `feature`     | A named bundle of defines, flags and libs, applied to targets or dependencies |
@@ -227,7 +230,7 @@ The workspace **may set public keys**. A `defines.public.*` entry here is
 public on every target, so a single line replaces repeating it per target.
 A key without `.public` is private on each target.
 
-## 6. Targets (`lib`, `bin`)
+## 6. Targets (`lib`, `bin`) and tests
 
 ```toml
 [lib.engine]
@@ -369,6 +372,155 @@ build directory without setup:
 | Windows   | Shared libraries are written to `bin/`, next to the executables                   |
 | Linux/BSD | Executables and shared libraries get the run path `$ORIGIN/../lib` and `$ORIGIN`  |
 | macOS     | Run path `@loader_path/../lib` and `@loader_path`; install names use `@rpath`     |
+
+### 6.6 Tests
+
+A test is a program. The tool builds the test programs, runs them and reports
+one result per program; what happens inside a program (plain `assert`s,
+doctest, Catch2, GoogleTest) is up to the author. A program passes if it exits
+with code 0. Any other exit code, a crash or signal, or running past its
+`timeout` is a failure. Each program runs with the manifest directory as its
+working directory.
+
+There are two kinds of test table, and each test has exactly one place to live:
+
+- `[lib.<lib>.test.<name>]` is a **scoped** test of that library. It has full
+  access to the library (below), and this is the only way to get it.
+- `[test.<name>]` is a **top-level** test. Like a `bin`, it sees libraries only
+  through `deps`, that is, their public API.
+
+```toml
+[lib.engine]
+root           = "engine"
+sources        = ["src/**/*.cpp"]
+include.public = ["include"]
+include        = ["src"]                      # private
+defines        = ["ENGINE_INTERNAL_CHECKS"]   # private
+
+# A scoped test: full access to lib.engine. Programs engine/unit/pool, engine/unit/vec.
+[lib.engine.test.unit]
+programs = ["engine/tests/*.cpp"]
+sources  = ["engine/tests/support/*.cpp"]     # compiled once, linked into each
+labels   = ["unit"]
+deps     = ["doctest"]
+
+# A top-level test: public API only. Name: scenes.
+[test.scenes]
+sources         = ["tests/scenes/*.cpp"]      # one program from many files
+deps            = ["engine", "renderer"]
+labels          = ["integration", "slow"]
+args            = ["--data", "tests/data"]
+timeout         = "2m"
+timeout.windows = "4m"
+```
+
+**Keys.** A test table accepts every `bin` key (6.1) and these:
+
+| Key        | Type                 | Visibility | Description                                                                                                   |
+| ---------- | -------------------- | ---------- | ------------------------------------------------------------------------------------------------------------- |
+| `programs` | glob list            | no         | Each matching file becomes its own test program                                                               |
+| `labels`   | name list            | no         | Labels for selecting and filtering (`unit`, `slow`, ...). A label cannot contain `:`                          |
+| `args`     | string list          | no         | Arguments passed to every program of this table, before the ones given on the command line                    |
+| `timeout`  | duration             | no         | Per program: a number and a unit, `ms`, `s`, `m` or `h` (`"500ms"`, `"30s"`, `"2m"`). Default: none. A literal, not a lookup |
+
+Conditions work on these keys as on any other (`timeout.windows`). Visibility
+suffixes mean nothing on a test, since nothing depends on a test, and are
+handled as on a `bin`. Nothing may list a test in `deps`.
+
+**Programs and names.**
+
+- Without `programs`, all `sources` link into one program, named after the
+  table.
+- With `programs`, each matching file is its own program, linked with every file
+  of `sources`. Files in `sources` are compiled once per table, not once per
+  program. A file may not match both globs, and two `programs` files with the
+  same stem in one table are an error.
+- A table needs `sources` or `programs` that match at least one file.
+- A top-level table is named `<name>` (`scenes`) and its programs
+  `<name>/<stem>` (`scenes/loader`). A scoped table is `<lib>/<name>`
+  (`engine/unit`) and its programs `<lib>/<name>/<stem>` (`engine/unit/pool`),
+  so two libraries can each have a `unit` table.
+- A top-level name cannot contain `/` or `:`, and cannot equal the name of a
+  `lib`, `bin` or dependency, because `forge build <name>` would be ambiguous.
+
+**Rules for scoped tables.**
+
+1. `[lib.X.test.N]` is otherwise identical to a top-level table: same keys, same
+   behavior.
+2. There is no inheritance. None of the library's keys (`root`, `sources`,
+   `defines`, ...) become keys of the test table; full access comes only through
+   the mechanism below. Paths in a scoped table are relative to the manifest
+   directory, and the library's `root` does not apply.
+3. `test` is reserved inside `lib` tables, which can only hold test sub-tables:
+   `test = ...`, `test.public` or `test.windows` on a `lib` is an error.
+   Condition suffixes go on the keys inside the test table.
+4. Only `lib` tables take tests. `test` inside a `bin` table is an error that
+   points to top-level `[test.*]`.
+
+**Full access.** All of a scoped table's own files, its `programs` files and its
+shared `sources` alike, are compiled with one set of settings that includes the
+library's: everything the library's own sources are compiled with (its private
+and public `include`, `defines` and `flags`, including `<NAME>_BUILDING`), but
+not its `warnings` or `warnings_as_errors`. On top of that the test gets what a
+normal dependent of the library gets.
+
+The test links the library's **object files**, together with whatever the
+library itself links, and not the finished archive or shared library. A shared
+library exports only its public symbols, so its internal functions would be out
+of reach through it. The objects are the ones the library is built from, so
+nothing is compiled twice. The library's link inputs and the test's own `deps`
+are merged and deduplicated like a `bin`'s, so a dependency reached both ways
+is linked once.
+
+- A scoped test that lists its own library in `deps` is an error.
+- If another dependency of the test links the tested library (for example a
+  shared `renderer` that depends on `engine`, in a test scoped under `engine`),
+  the program would contain `engine` twice. That is a configure error that names
+  the path through which `engine` is reached.
+- A `lib` has no `main`. If a test's sources define a symbol the library also
+  defines, the link fails as for any program.
+
+**Overlap check.** A source file that is compiled into a test and also into a
+`lib` or `bin`, as a source or as a test's `programs` file, is a configure error
+that names the file and both tables. For example, `[lib.engine] sources =
+["src/**/*.cpp"]` picks up `src/pool_test.cpp`, which a test also lists; without
+the check, test code (and possibly a second `main`) would end up in the library.
+The same file in two test tables is allowed, as a shared helper.
+
+**Building.**
+
+- `forge build` with no target builds `lib` and `bin` targets only.
+  `forge build <name>` builds a test table (all its programs) like any target.
+- `forge test` builds exactly the selected programs and their dependency
+  closure, then runs them. If the build fails, nothing runs.
+- Test programs are written to `build/<profile>/test/<program name>`, for
+  example `build/debug/test/engine/unit/pool`.
+- `forge explain` shows test tables with the other targets, including the
+  settings a scoped test takes from its library. `compile_commands.json`
+  includes test sources.
+- Programs run from the build tree without setup, as `bin`s do (6.5).
+
+**Selection.** `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list]`.
+Words select programs, and all matches of all words add up; no words selects
+every program.
+
+1. A word starting with `./`, `../` or `/` is a path: it selects every program
+   built from a file at or under that path (its `programs` file or any of its
+   `sources`).
+2. Any other word matches what the manifest defines, all at once: test table
+   names (`scenes`, `engine/unit`), labels, and library names (a library name
+   selects every test scoped under it).
+3. Only if step 2 matched nothing: program names (`engine/unit/pool`), then the
+   word read as a path relative to the manifest directory.
+4. A word that matches nothing is an error that lists the table names, labels
+   and libraries with tests.
+
+A `:` in a word that is not a path is an error: it is reserved. `-l LABEL`
+keeps only programs with one of the given labels, and an unknown label is an
+error. `--skip WORD` removes what the word would select, by the same rules,
+and a word that matches nothing is an error. An empty result is an error, not a
+pass. `--list` prints the selected programs with their table, library, labels
+and files, and builds and runs nothing.
 
 ## 7. Options and features
 
@@ -702,6 +854,13 @@ after aliasing. This replaces the need to mentally assemble the manifest.
 | Non-header-only target without `sources`                                               | Error                                       |
 | `kind` other than `static` / `shared`, or `kind` on a header-only `lib`                | Error                                       |
 | Impossible `--target` and compiler combination                                         | Error                                       |
+| `test` in a `lib` table other than a sub-table (`test = ...`, `test.public`), or `test` in a `bin` table | Error                                       |
+| Test name with `/` or `:`, or equal to a `lib`, `bin` or dependency name               | Error                                       |
+| Test table with no `sources` and no `programs`, or whose globs match no file           | Error                                       |
+| A file matching both `programs` and `sources`, or two `programs` files with one stem   | Error                                       |
+| A scoped test that lists its own library in `deps`, or reaches it through another dependency | Error                                  |
+| A source file compiled into a test and into a `lib` or `bin`                           | Error. The message names the file and both tables |
+| A test in some target's `deps`                                                         | Error                                       |
 | `alias` key other than `os`, `arch`, `compiler`                                        | Error                                       |
 | `alias` source name outside the 4.2 vocabulary (typo such as `x86-64`) or a group name | Error                                       |
 | `alias` with visibility or condition suffix                                            | Error                                       |
@@ -890,6 +1049,12 @@ they are not reopened by accident.
   `prebuilt` shared libraries need their run-time files copied or found
   (6.5). Until then a shared `cmake` target is an error and a `prebuilt`
   dependency links static libraries.
+- **Full access to a `bin`, or to two libraries from one test.** A `bin`'s code
+  includes its `main`, so "its objects" has no clean meaning; test a program's
+  behavior with a top-level test. A scoped test links one library's objects.
+- **`library:label` selection.** `engine:unit` as a shorthand for
+  `engine -l unit`. The `:` is reserved in selection words so it can be added
+  without changing what any accepted command means.
 - **Library versioning.** Versioned file names (`libfoo.so.1`), soname
   versions and macOS compatibility versions.
 - **`${profile}` aliasing.** Prebuilt layouts that capitalize `Debug` and

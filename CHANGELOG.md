@@ -4,6 +4,12 @@
 
 ### Added
 
+- **`forge test`:** tests are declared in the manifest and run with one command. `[test.<name>]` is a test of public APIs, like a `bin`; `[lib.<lib>.test.<name>]` is a test of a library with full access to it (its private includes, defines and flags, and its internal functions, even in a shared library, because it links the library's object files). Both take every `bin` key and `programs` (each matching file is its own program), `labels`, `args` and `timeout`. See section 6.6 of the manifest specification and `examples/testing`.
+  - `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [-- ARGS...]` selects by table name, library, label or path. A word, label or `--skip` word that matches nothing, and an empty selection, are errors.
+  - Programs run in parallel in the manifest directory. Each result is a `PASS` or `FAIL` line, a failed program's output follows it, and the exit code is 0 or 1. A `timeout` kills the program and every process it started.
+  - `forge build` builds tests only when named (`forge build engine/unit`). Programs go to `build/<profile>/test/<name>`.
+  - A source file in both a test and a `lib` or `bin` is a configure error.
+- `forge init` adds `tests/smoke.cpp` (or `.c`) and a `[test.smoke]` table to a new project, and to an existing one without a `tests/` directory when its generated globs would not match the file.
 - **Early cutoff:** an archive or link that was planned only because an upstream task is being rebuilt is skipped when the rebuilt files come out byte-identical (`--verbose` prints `Skipping <output> (rebuilt inputs are unchanged)`). `forge explain` shows such a reason as `<path> was rebuilt (skipped if it comes out unchanged)`.
 - Deterministic tool output, which early cutoff relies on: `/Brepro` for `cl` and `clang-cl` compiles, MSVC `lib` archives and links; `-mno-incremental-linker-compatible` and `-Wl,/Brepro` for `clang` targeting Windows; `-Wl,--no-insert-timestamp` for MinGW `gcc` links; `ZERO_AR_DATE=1` in the environment of archive and link commands targeting macOS. Debug builds are cut off less often, because debug info can embed source checksums.
 - `dev/test_examples.py` checks early cutoff against the real compilers in CI.
@@ -14,6 +20,7 @@
 
 ### Changed
 
+- `test` is reserved in `lib` tables, where it can only hold test sub-tables. A manifest with a `test` key on a `lib` is now an error.
 - The first build after upgrading rebuilds tasks whose commands gained a flag or an environment variable: MSVC, `clang-cl` and Windows `clang` compiles, archives and links, MinGW `gcc` links, and macOS archives and links.
 - Fewer dependencies: `postcard` no longer enables its default `heapless-cas` feature, which drops `heapless` 0.7 (several unsoundness advisories), the unmaintained `atomic-polyfill` and nine other crates. Unused `clap` features are no longer requested.
 
