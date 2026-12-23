@@ -106,6 +106,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 program: project.archiver.clone(),
                 args,
                 cwd,
+                env: vec![],
             }
         }
         TaskKind::Compile => {
@@ -149,6 +150,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 program: program(task.lang),
                 args,
                 cwd,
+                env: vec![],
             }
         }
         TaskKind::Link => {
@@ -173,6 +175,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 program: program(task.lang),
                 args,
                 cwd,
+                env: vec![],
             }
         }
     }

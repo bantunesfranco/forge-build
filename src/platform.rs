@@ -121,6 +121,7 @@ pub fn detect_compiler(
         program: program.to_string(),
         args: vec!["--version".to_string()],
         cwd: cwd.to_path_buf(),
+        env: vec![],
     };
     let outcome = exec
         .run(&spec)

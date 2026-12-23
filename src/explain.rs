@@ -547,7 +547,7 @@ fn detail(graph: &Graph, plan: &BuildPlan, id: TaskId) -> String {
     }
     writeln!(out, "  outputs:  {}", list(task.outputs.iter())).unwrap();
     let spec = &plan.specs[id];
-    writeln!(out, "  command:  {} {}", spec.program, spec.args.join(" ")).unwrap();
+    writeln!(out, "  command:  {}", spec.display()).unwrap();
     out
 }
 
@@ -591,6 +591,7 @@ mod tests {
             program: prog.into(),
             args: vec!["-c".into()],
             cwd: p("."),
+            env: vec![],
         };
         BuildPlan {
             db: Database::new(),

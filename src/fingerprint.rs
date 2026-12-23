@@ -10,17 +10,30 @@ use crate::{
 };
 
 /// Hashes the program, every argument (length-prefixed, so `["ab","c"]` and
-/// `["a","bc"]` differ) and the compiler identity.
+/// `["a","bc"]` differ), the compiler identity and the environment.
+///
+/// The environment follows the arguments after a `u64::MAX` marker, which no
+/// field can start with (a length that large is impossible), so env entries
+/// can't be confused with arguments. An empty environment adds nothing, so
+/// commands without env keep their existing hashes.
 pub fn command_hash(spec: &CommandSpec, compiler_id: &str) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    let mut field = |bytes: &[u8]| {
+    fn field(h: &mut blake3::Hasher, bytes: &[u8]) {
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(bytes);
-    };
-    field(compiler_id.as_bytes());
-    field(spec.program.as_bytes());
+    }
+    let mut h = blake3::Hasher::new();
+    field(&mut h, compiler_id.as_bytes());
+    field(&mut h, spec.program.as_bytes());
     for arg in &spec.args {
-        field(arg.as_bytes());
+        field(&mut h, arg.as_bytes());
+    }
+    if !spec.env.is_empty() {
+        h.update(&u64::MAX.to_le_bytes());
+        h.update(&(spec.env.len() as u64).to_le_bytes());
+        for (key, value) in &spec.env {
+            field(&mut h, key.as_bytes());
+            field(&mut h, value.as_bytes());
+        }
     }
     *h.finalize().as_bytes()
 }
@@ -40,6 +53,7 @@ pub fn compiler_identity(exec: &dyn Executor, program: &str, cwd: &Path) -> Stri
         program: program.to_string(),
         args: vec![probe.to_string()],
         cwd: cwd.to_path_buf(),
+        env: vec![],
     };
     match exec.run(&spec) {
         Ok(o) if is_cl && !(o.stdout.is_empty() && o.stderr.is_empty()) => {
@@ -61,6 +75,7 @@ mod tests {
             program: "clang++".into(),
             args: args.iter().map(|s| s.to_string()).collect(),
             cwd: PathBuf::from("."),
+            env: vec![],
         }
     }
 
@@ -77,6 +92,65 @@ mod tests {
         let base = command_hash(&spec(&["-O0", "a"]), "id");
         assert_ne!(base, command_hash(&spec(&["-O2", "a"]), "id"));
         assert_ne!(base, command_hash(&spec(&["-O0", "a"]), "other id"));
+    }
+
+    fn with_env(args: &[&str], env: &[(&str, &str)]) -> CommandSpec {
+        CommandSpec {
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..spec(args)
+        }
+    }
+
+    #[test]
+    fn empty_env_keeps_the_original_hash() {
+        // the pre-env scheme: compiler id, program, then each argument
+        let mut h = blake3::Hasher::new();
+        for f in ["id", "clang++", "-O2", "a"] {
+            h.update(&(f.len() as u64).to_le_bytes());
+            h.update(f.as_bytes());
+        }
+        assert_eq!(
+            command_hash(&spec(&["-O2", "a"]), "id"),
+            *h.finalize().as_bytes()
+        );
+    }
+
+    #[test]
+    fn hash_changes_with_env() {
+        let none = command_hash(&spec(&["a"]), "id");
+        let one = command_hash(&with_env(&["a"], &[("ZERO_AR_DATE", "1")]), "id");
+        let other = command_hash(&with_env(&["a"], &[("ZERO_AR_DATE", "0")]), "id");
+        let renamed = command_hash(&with_env(&["a"], &[("OTHER", "1")]), "id");
+        assert_ne!(none, one);
+        assert_ne!(one, other);
+        assert_ne!(one, renamed);
+        assert_eq!(
+            one,
+            command_hash(&with_env(&["a"], &[("ZERO_AR_DATE", "1")]), "id")
+        );
+    }
+
+    #[test]
+    fn env_boundaries_and_order_matter() {
+        assert_ne!(
+            command_hash(&with_env(&["a"], &[("AB", "c")]), "id"),
+            command_hash(&with_env(&["a"], &[("A", "bc")]), "id")
+        );
+        assert_ne!(
+            command_hash(&with_env(&["a"], &[("A", "1"), ("B", "2")]), "id"),
+            command_hash(&with_env(&["a"], &[("B", "2"), ("A", "1")]), "id")
+        );
+    }
+
+    #[test]
+    fn env_cannot_be_mistaken_for_arguments() {
+        // arguments that spell out what an env entry would hash to
+        let with_env = command_hash(&with_env(&["a"], &[("K", "V")]), "id");
+        let as_args = command_hash(&spec(&["a", "K", "V"]), "id");
+        assert_ne!(with_env, as_args);
     }
 
     #[test]
