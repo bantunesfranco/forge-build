@@ -1194,11 +1194,32 @@ cxx = \"my-c++\"
                 .expect_err("rejected")
                 .to_string()
         };
-        // pinned: the platform decides what an absolute prefix is
-        let linux = ["install", "--target", "x86_64-linux"];
+        // pinned: the platform decides what an absolute prefix is. The
+        // toolchain is clang, which targets both: the host's default compiler
+        // (MSVC on Windows) cannot target Linux.
+        let toolchain = root.join("toolchain.toml");
+        fs::write(
+            &toolchain,
+            "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\n",
+        )
+        .unwrap();
+        let toolchain = toolchain.to_str().unwrap();
+        let linux = [
+            "install",
+            "--toolchain",
+            toolchain,
+            "--target",
+            "x86_64-linux",
+        ];
         assert!(err(&linux, Some("opt/x"), &[]).contains("not an absolute path"));
         assert!(err(&linux, Some("/opt/x"), &["nope"]).contains("`nope`"));
-        let win = ["install", "--target", "x86_64-windows"];
+        let win = [
+            "install",
+            "--toolchain",
+            toolchain,
+            "--target",
+            "x86_64-windows",
+        ];
         assert!(err(&win, None, &[]).contains("--prefix is required"));
     }
 
