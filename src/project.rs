@@ -33,7 +33,7 @@ use crate::{
         Toolchains, check_combination, cross_compile_warning, detect_compiler, host_os_arch,
         load_toolchains, parse_target,
     },
-    run_log::RunLog,
+    run_log::{RunHeader, RunLog, command_line_from_args},
 };
 
 /// A validated, configured project: one build target per lib and bin, each
@@ -307,11 +307,35 @@ impl Project {
         };
         if prepare {
             project.note_unused_dependencies();
-            prepare_all(&mut project, Phase::Configure, exec, 1)?;
+            if let Err(e) = prepare_all(&mut project, Phase::Configure, exec, 1) {
+                // The caller has no project to attach the log with, and what
+                // the probes recorded would be lost with this error.
+                project.attach_log();
+                return Err(e);
+            }
             project.check_dependency_languages(exec, c_checked, cxx_failure)?;
         }
         project.rebuild_targets()?;
         Ok(project)
+    }
+
+    /// What `build.log` says about the run before its first entry: the
+    /// command line, the profile and the platform.
+    pub fn run_header(&self) -> RunHeader {
+        let platform = format!(
+            "{}-{}",
+            self.platform.arch.as_str(),
+            self.platform.os.as_str()
+        );
+        RunHeader::new(command_line_from_args(), &self.profile, platform)
+    }
+
+    /// Attaches the run log to this project's build directory, which writes
+    /// what was recorded so far. Does nothing for a log that is off or already
+    /// attached.
+    pub fn attach_log(&self) {
+        let build_dir = self.root.join(self.build_dir());
+        self.log.attach(&build_dir, self.run_header());
     }
 
     /// One info line for each dependency that no lib or bin reaches on this

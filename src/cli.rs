@@ -27,7 +27,7 @@ use crate::{
     pkgconfig::pc_files,
     platform::host_os_arch,
     project::{BuildTargetKind, Project},
-    run_log::{RunHeader, RunLog, command_line_from_args},
+    run_log::RunLog,
     test_runner::{RunOptions, Summary, TEST_LOG, run_tests_logged, runs_for},
     test_select::{self, Selected},
 };
@@ -351,19 +351,22 @@ impl CommandLog {
     /// dependency steps recorded while the project was loaded. The command
     /// line, profile and platform are the header of `build.log`.
     fn start(project: &Project, progress: Stream, verbose: bool) -> CommandLog {
-        let platform = format!(
-            "{}-{}",
-            project.platform.arch.as_str(),
-            project.platform.os.as_str()
-        );
-        let header = RunHeader::new(command_line_from_args(), &project.profile, platform);
-        let build_dir = project.root.join(project.build_dir());
-        project.log.attach(&build_dir, header);
+        project.attach_log();
         CommandLog {
             log: project.log.clone(),
             progress,
             verbose,
         }
+    }
+
+    /// Ends the log of a command whose project could not be loaded.
+    fn failed_load(log: Arc<RunLog>, error: Box<dyn Error>) -> Box<dyn Error> {
+        let command = CommandLog {
+            log,
+            progress: Stream::Stderr,
+            verbose: false,
+        };
+        command.finish::<()>(Err(error)).unwrap_err()
     }
 
     /// Writes the last line of `build.log`, `result` being `ok` or
@@ -431,7 +434,15 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
         ) => RunLog::pending(),
         _ => RunLog::disabled(),
     });
-    let mut project: Project = load_project(&manifest, &args, exec, log)?;
+    let mut project: Project = match load_project(&manifest, &args, exec, log.clone()) {
+        Ok(project) => project,
+        // A failure while the dependencies were prepared has attached the log
+        // (`Project::load`): end it and name where the full output is.
+        Err(error) if log.dir().is_some() => {
+            return Err(CommandLog::failed_load(log, error));
+        }
+        Err(error) => return Err(error),
+    };
     let printed = print_diagnostics(&project.diagnostics, &project.locations, 0);
 
     match args.command {
@@ -1842,6 +1853,61 @@ cxx = \"my-c++\"
         assert!(lines.last().unwrap().ends_with("s, ok)"), "{lines:?}");
         // The install builds release unless told otherwise.
         assert!(lines.contains(&"profile: release".to_string()), "{lines:?}");
+    }
+
+    /// A project that needs a system package no host has.
+    fn project_needing_a_missing_package(root: &Path) {
+        fs::write(
+            root.join("project.toml"),
+            format!(
+                "{MANIFEST}[dependency.nope]\nkind = \"system\"\nfind = \"forge-no-such-package\"\n"
+            )
+            .replace(
+                "sources = [\"a.c\"]\n",
+                "sources = [\"a.c\"]\ndeps = [\"nope\"]\n",
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_dependency_that_fails_while_loading_keeps_its_log_and_names_it() {
+        let (_t, root) = project_dir();
+        project_needing_a_missing_package(&root);
+        let e = run_with(pinned(&root, &["build"]), &Tools { fail: None }).unwrap_err();
+
+        let run = only_run(&root, "debug");
+        let dep_log = run.join("deps").join("nope-probe.log");
+        assert!(dep_log.is_file(), "the probe's output is kept");
+        let lines = lines_of(&run.join("build.log"));
+        assert!(
+            lines.iter().any(|l| l.starts_with("== probe nope (")),
+            "{lines:?}"
+        );
+        // The error may be several lines long (what CMake printed).
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("== done (") && l.contains("s, FAILED: ")),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"profile: debug".to_string()), "{lines:?}");
+
+        let report = error_report(e.as_ref());
+        assert_eq!(report.len(), 2, "{report:?}");
+        assert_eq!(
+            report[1],
+            format!("note: full output in {}", path_arg(&dep_log))
+        );
+    }
+
+    #[test]
+    fn a_dependency_failure_in_a_command_that_does_not_log_leaves_no_log() {
+        let (_t, root) = project_dir();
+        project_needing_a_missing_package(&root);
+        let e = run_with(pinned(&root, &["compdb"]), &Tools { fail: None }).unwrap_err();
+        assert_eq!(error_report(e.as_ref()).len(), 1);
+        assert!(!logs_dir(&root, "debug").exists());
     }
 
     /// A project loaded with a pending log, the way `run_with` does it.

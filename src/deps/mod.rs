@@ -135,8 +135,8 @@ pub(crate) fn record_step(log: &RunLog, step: &Step) -> Option<PathBuf> {
             TimingResult::Ok
         },
     });
-    if failed && let Some(path) = &path {
-        log.note_failed_step(path.clone());
+    if failed {
+        log.note_failed_step(step.name, file);
     }
     path
 }

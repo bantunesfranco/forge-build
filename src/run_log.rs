@@ -56,10 +56,12 @@ impl RunHeader {
     }
 }
 
-/// This process's command line, arguments with spaces in double quotes.
+/// This process's command line, arguments with spaces in double quotes. An
+/// argument that is not valid Unicode is shown with replacement characters.
 pub fn command_line_from_args() -> String {
-    std::env::args()
+    std::env::args_os()
         .map(|a| {
+            let a = a.to_string_lossy().into_owned();
             if a.is_empty() || a.contains(char::is_whitespace) {
                 format!("\"{a}\"")
             } else {
@@ -260,8 +262,10 @@ pub struct RunLog {
     pending: Mutex<Option<Vec<Item>>>,
     /// Set once by `attach`, while `pending` is held.
     inner: OnceLock<Inner>,
-    /// The log of the dependency step that failed, for the closing note.
-    failed_step: Mutex<Option<PathBuf>>,
+    /// The dependency step that failed (its dependency and step names), for
+    /// the closing note. Kept by name: the step may have failed before the
+    /// run directory existed.
+    failed_step: Mutex<Option<(String, String)>>,
 }
 
 impl fmt::Debug for RunLog {
@@ -406,23 +410,24 @@ impl RunLog {
         self.dep_log_path(name, step)
     }
 
-    /// Remembers the log of the dependency step that failed, which the closing
-    /// note names instead of `build.log`.
-    pub fn note_failed_step(&self, log: PathBuf) {
+    /// Remembers that `step` of dependency `name` failed: its log, not
+    /// `build.log`, is what the closing note names.
+    pub fn note_failed_step(&self, name: &str, step: &str) {
         *self
             .failed_step
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(log);
+            .unwrap_or_else(PoisonError::into_inner) = Some((name.to_string(), step.to_string()));
     }
 
-    /// The log of the failed dependency step, if one was noted and logging is
-    /// still on.
+    /// The log of the failed dependency step, if one was noted and its file
+    /// can exist (logging is on and the run directory is made).
     pub fn failed_step_log(&self) -> Option<PathBuf> {
-        self.dir()?;
-        self.failed_step
+        let (name, step) = self
+            .failed_step
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone()?;
+        self.dep_log_path(&name, &step)
     }
 
     fn live(&self) -> Option<&Inner> {

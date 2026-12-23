@@ -201,13 +201,27 @@ fn a_failed_dependency_step_is_remembered_for_the_note() {
     let log = RunLog::start(tmp.path(), header());
     assert_eq!(log.failed_step_log(), None);
     let path = log.dep_output("zlib", "build", "boom").unwrap();
-    log.note_failed_step(path.clone());
+    log.note_failed_step("zlib", "build");
     assert_eq!(log.failed_step_log(), Some(path));
 
     // A log that is off points nowhere.
     let off = RunLog::disabled();
-    off.note_failed_step(PathBuf::from("x.log"));
+    off.note_failed_step("zlib", "build");
     assert_eq!(off.failed_step_log(), None);
+}
+
+#[test]
+fn a_step_that_failed_before_the_log_was_attached_names_its_file_afterwards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = RunLog::pending();
+    log.dep_output("zlib", "probe", "boom");
+    log.note_failed_step("zlib", "probe");
+    assert_eq!(log.failed_step_log(), None, "no run directory yet");
+
+    log.attach(tmp.path(), header());
+    let path = log.failed_step_log().unwrap();
+    assert_eq!(path, log.dir().unwrap().join("deps").join("zlib-probe.log"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "boom");
 }
 
 #[test]
