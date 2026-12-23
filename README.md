@@ -20,6 +20,7 @@ plan without running anything.
 - Header dependencies from the compiler itself, not from guessing.
 - Rebuild decisions from **file contents**, not timestamps.
 - Parallel compilation (`-j N`) that never links before its objects exist.
+- `forge install`: copies programs, libraries, public headers and a `pkg-config` file per library to a prefix.
 - `forge test`: tests are declared in the manifest, a library's tests get full access to it, and you select by name, library, label or path.
 - A persistent, versioned, atomically written build database, one per profile and target platform.
 - `explain`: the merged configuration of a target with the origin of every value, and the planner's decision and reason for every task.
@@ -73,6 +74,7 @@ variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries
 | `forge build [NAME] [-j N] [-v]` | Build all libraries and bins, or the named target and its dependency closure. Test programs are built only when named. `-v` prints each command and why it runs. |
 | `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [-- ARGS...]` | Build the selected test programs and run them in parallel. See Tests below. |
 | `forge run [NAME] [-j N] [-v] [-- ARGS...]` | Build the bin (and its dependency closure, like `forge build NAME`), then run it. Without a name, the manifest's only bin; with several bins you must name one. Arguments after `--` go to the program unchanged. It runs in the directory you started `forge` from, with your environment and standard streams, and `forge` exits with its exit code (128 plus the signal number on Unix when a signal killed it). A `Running <path>` line and the build progress (`Compiling ...`, `Build is up to date`) go to stderr, so stdout holds only the program's output. If the build fails the program is not run. With `--target` for another platform it builds but refuses to run. |
+| `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-j N] [-v]` | Build the libraries and bins (or the named ones) in the `release` profile and copy them, their public headers and a `pkg-config` file per library to a prefix. See Installing below. |
 | `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. A new project also gets `tests/smoke.cpp` (or `.c`), a test with plain asserts, and a `[test.smoke]` table for it; for existing sources it does so only when there is no `tests/` directory and the generated globs would not match the file. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
 | `forge compdb` | Write `compile_commands.json` for editors without building anything (see Editor support). |
 | `forge explain [NAME\|PATH]` | With a lib, bin or dependency name: its merged configuration and where every value came from, then why its archive or link task would rebuild. With a path: why that file is rebuilt. With nothing: one line per task. |
@@ -182,7 +184,7 @@ deps    = ["engine"]
   setup: on Windows the DLLs are next to the executables, and on Linux and macOS
   the executables and shared libraries get a run path relative to their own
   location (`$ORIGIN/../lib` and `$ORIGIN`, or `@loader_path/../lib` and
-  `@loader_path`). Moving the files elsewhere is up to you; there is no install step.
+  `@loader_path`). To put them in a prefix, see Installing below.
 
 ### Tests
 
@@ -255,6 +257,71 @@ every selected program passed and 1 if any failed or anything went wrong before
 running. A program that runs past its `timeout` fails (`FAIL scenes (timed out after
 2m)`), and it is killed with every process it started. Programs run in the manifest
 directory. `--target` must be the host's platform, except with `--list`.
+
+### Installing
+
+`forge install` builds what it installs (in the `release` profile unless `-p` says
+otherwise), then copies it to a prefix. Without names it installs every `lib` and `bin`;
+with names, those targets and the libraries of the manifest they need. A name that is
+a test or a dependency is an error. If the build fails, nothing is installed.
+
+| What | Linux and BSD | macOS | Windows |
+| --- | --- | --- | --- |
+| `bin` | `bin/<name>` | `bin/<name>` | `bin/<name>.exe` |
+| shared `lib` | `lib/lib<name>.so` | `lib/lib<name>.dylib` | `bin/<name>.dll` and `lib/<name>.lib` |
+| static `lib` | `lib/lib<name>.a` | `lib/lib<name>.a` | `lib/<name>.lib` (`lib<name>.a` with MinGW or clang-GNU) |
+| public headers | `include/...` | `include/...` | `include/...` |
+| `pkg-config` file | `lib/pkgconfig/<name>.pc` | same | same |
+
+`<name>` is the target's `output`, or its name. `--prefix DIR` is an absolute path
+(default `/usr/local`; required when the target is Windows). `--destdir DIR` writes
+everything under `<destdir>/<prefix>` for packaging, while the paths written into
+installed files still use the real prefix. `--target` installs a cross build; nothing
+is run. Output is one `Installing <path>` line per file, relative to the prefix, then
+`Installed to <prefix>`. Files that exist are overwritten.
+
+Programs run from the prefix: their run paths are already relative (see Shared
+libraries), and on Windows the DLLs sit next to the executables. Installing a `bin`
+also installs the shared libraries of the manifest that it loads.
+
+Headers come from each installed library's `include.public` directories, below the
+directory (`include.public = ["engine/include"]` puts `engine/include/engine/world.hpp`
+at `include/engine/world.hpp`). Only header files are copied (`.h`, `.hh`, `.hpp`,
+`.hxx`, `.h++`, `.inl`, `.ipp`, `.tpp`, `.tcc`), never the build directory, hidden
+directories or `project.toml`, so `include.public = ["."]` is fine. Private `include`
+directories are not installed, and neither are extension-less headers. Two libraries
+that install different files at the same path are an error.
+
+Each installed library gets a `.pc` file. Its `Cflags` carry the library's own public
+`defines` and `flags` and `<NAME>_SHARED` for a shared library; other installed
+libraries of the project come through `Requires`, and `system` dependencies found
+through `pkg-config` through `Requires` or `Requires.private`. `Version` is the
+workspace version. The paths use the real prefix:
+
+```text
+prefix=/usr/local
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: geometry
+Description: geometry (forge project shared-library)
+Version: 0.1.0
+Cflags: -I${includedir} -DGEOMETRY_SHARED
+Libs: -L${libdir} -lgeometry
+```
+
+A consumer then uses `pkg-config --cflags --libs geometry`.
+
+Not installed: tests, dependencies' own files, documentation and data files, versioned
+library names and sonames, and CMake config files. There is no uninstall; the
+`Installing` lines say what was written. Limits of this first version, each an error
+that names the library and the dependency: a public `header-only` dependency
+(consumers would need its headers), and a `sources`, `cmake` or `prebuilt` dependency
+that an installed static library needs, or that is public in an installed library.
+Those that go into a shared library privately are inside it, which is fine. A static
+library that is also installed on its own and linked into an installed shared one puts
+its code in a consumer twice if the consumer uses both.
 
 ### Dependencies and `project.lock`
 
