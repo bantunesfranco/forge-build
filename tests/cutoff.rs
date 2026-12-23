@@ -8,7 +8,7 @@
 mod common;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -17,7 +17,7 @@ use std::{
 
 use common::{Fixture, VersionStub};
 use forge_build::{
-    build::{BuildOptions, build},
+    build::{BuildError, BuildOptions, build},
     executor::{CommandSpec, Executor, Outcome},
     graph::Graph,
 };
@@ -37,6 +37,8 @@ struct Fake {
     log: Mutex<Vec<String>>,
     /// What a compile of a source writes; `object of <source>` by default.
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Sources whose compile fails (it is still logged).
+    failing: Mutex<BTreeSet<String>>,
 }
 
 impl Fake {
@@ -44,6 +46,22 @@ impl Fake {
         Fake {
             log: Mutex::new(vec![]),
             objects: Mutex::new(BTreeMap::new()),
+            failing: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// Goes back to the default bytes for `source`.
+    fn compile_to_default(&self, source: &str) {
+        self.objects.lock().unwrap().remove(source);
+    }
+
+    /// Makes compiles of `source` fail, or succeed again.
+    fn set_failing(&self, source: &str, failing: bool) {
+        let mut set = self.failing.lock().unwrap();
+        if failing {
+            set.insert(source.to_string());
+        } else {
+            set.remove(source);
         }
     }
 
@@ -98,6 +116,14 @@ impl Executor for Fake {
             )
         } else if args.iter().any(|a| a == "-c") {
             let source = arg_after(args, "-c");
+            if self.failing.lock().unwrap().contains(source) {
+                self.log.lock().unwrap().push(format!("compile {source}"));
+                return Ok(Outcome {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("{source}: error: fake syntax error\n"),
+                });
+            }
             let out = arg_after(args, "-o");
             let depfile = arg_after(args, "-MF");
             fs::write(spec.cwd.join(depfile), format!("{out}: {source}\n")).unwrap();
@@ -146,6 +172,10 @@ impl Project {
     }
 
     fn build(&self, verbose: bool) {
+        self.try_build(verbose).unwrap();
+    }
+
+    fn try_build(&self, verbose: bool) -> Result<(), BuildError> {
         let project = self
             .f
             .load_with(&self.f.invocation(), &VersionStub)
@@ -156,7 +186,7 @@ impl Project {
             verbose,
             ..BuildOptions::default()
         };
-        build(&project, &graph, &self.exec, opts).unwrap();
+        build(&project, &graph, &self.exec, opts)
     }
 
     /// Builds and returns the commands that ran.
@@ -208,7 +238,7 @@ fn changed_bytes_run_the_archive_and_the_link() {
 }
 
 #[test]
-fn edit_then_revert_skips_both_times() {
+fn a_comment_edit_and_its_revert_each_skip_the_archive_and_the_link() {
     let p = Project::new();
     assert_eq!(p.run().len(), 4);
     let archive_before = fs::read(p.archive()).unwrap();
@@ -220,6 +250,44 @@ fn edit_then_revert_skips_both_times() {
     p.f.write("util.c", UTIL_V1);
     assert_eq!(p.run(), [compile_util()]);
     assert_eq!(fs::read(p.archive()).unwrap(), archive_before);
+
+    assert!(p.run().is_empty());
+}
+
+/// The case early cutoff exists for. A build changes `util.o` but fails on
+/// `main.c` before the archive runs, so the archive and the link keep their
+/// old records and files. Reverting `util.c` brings the old object back, and
+/// the archive's record matches it again: nothing downstream has to run.
+#[test]
+fn reverting_after_a_failed_build_skips_the_archive_and_the_link() {
+    let p = Project::new();
+    assert_eq!(p.run().len(), 4);
+    let archive = p.archive();
+    let link = p.f.root.join("build/debug/bin/app");
+    let (archive_before, link_before) = (fs::read(&archive).unwrap(), fs::read(&link).unwrap());
+
+    // util.o changes and main.c breaks in the same build (one job, and util
+    // compiles first, so the archive never gets to run)
+    p.exec.compile_to("util.c", "a different object");
+    p.f.write("util.c", "int util(void) { return 2; }\n");
+    p.exec.set_failing("main.c", true);
+    p.f.write("main.c", "this does not compile\n");
+    assert!(p.try_build(false).is_err());
+    assert_eq!(
+        p.exec.take(),
+        ["compile main.c", "compile util.c"],
+        "util.c compiled, then main.c failed; no archive or link"
+    );
+    assert_eq!(fs::read(&archive).unwrap(), archive_before);
+
+    // revert util.c and fix main.c; both objects come out as they were first
+    p.exec.compile_to_default("util.c");
+    p.f.write("util.c", UTIL_V1);
+    p.exec.set_failing("main.c", false);
+    p.f.write("main.c", "int main(void) { return 0; } // fixed\n");
+    assert_eq!(p.run(), ["compile main.c", "compile util.c"]);
+    assert_eq!(fs::read(&archive).unwrap(), archive_before);
+    assert_eq!(fs::read(&link).unwrap(), link_before);
 
     assert!(p.run().is_empty());
 }
