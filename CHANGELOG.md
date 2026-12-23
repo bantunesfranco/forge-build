@@ -9,6 +9,7 @@
   - Programs run in parallel in the manifest directory. Each result is a `PASS` or `FAIL` line, a failed program's output follows it, and the exit code is 0 or 1. A `timeout` kills the program and every process it started.
   - `forge build` builds tests only when named (`forge build engine/unit`). Programs go to `build/<profile>/test/<name>`.
   - A source file in both a test and a `lib` or `bin` is a configure error.
+  - Spec draft 0.5.
 - `forge init` adds `tests/smoke.cpp` (or `.c`) and a `[test.smoke]` table to a new project, and to an existing one without a `tests/` directory when its generated globs would not match the file.
 - **Early cutoff:** an archive or link that was planned only because an upstream task is being rebuilt is skipped when the rebuilt files come out byte-identical (`--verbose` prints `Skipping <output> (rebuilt inputs are unchanged)`). `forge explain` shows such a reason as `<path> was rebuilt (skipped if it comes out unchanged)`.
 - Deterministic tool output, which early cutoff relies on: `/Brepro` for `cl` and `clang-cl` compiles, MSVC `lib` archives and links; `-mno-incremental-linker-compatible` and `-Wl,/Brepro` for `clang` targeting Windows; `-Wl,--no-insert-timestamp` for MinGW `gcc` links; `ZERO_AR_DATE=1` in the environment of archive and link commands targeting macOS. Debug builds are cut off less often, because debug info can embed source checksums.

@@ -13,7 +13,7 @@ plan without running anything.
 
 ## Features
 
-- A declarative `project.toml` manifest ([spec 0.4](docs/manifest-spec.md)): no conditionals or scripting, one key grammar for platforms, compilers and architectures.
+- A declarative `project.toml` manifest ([spec 0.5](docs/manifest-spec.md)): no conditionals or scripting, one key grammar for platforms, compilers and architectures.
 - Typed options (`--opt name=value`) and features that bundle defines, flags and libraries.
 - C and C++ in one project, static and shared libraries and executables, and dependencies from a local path, git, CMake or the system.
 - `project.lock` pins git dependencies to a commit.

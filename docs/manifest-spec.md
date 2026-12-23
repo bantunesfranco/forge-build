@@ -1,17 +1,23 @@
-# Manifest Spec (draft 0.4)
+# Manifest Spec (draft 0.5)
 
 A declarative build manifest for native C/C++ projects. It targets multiple
 operating systems, compilers and architectures without conditionals,
 expressions, or scripting.
 
-## Changes from 0.3
+## Changes from 0.4
+
+| Area       | Change                                                                                                     |
+| ---------- | ---------------------------------------------------------------------------------------------------------- |
+| Tests      | `[test.<name>]` and `[lib.<lib>.test.<name>]` tables declare test programs run by `forge test`. `test` is reserved in `lib` tables (6.6) |
+| Validation | Rows for test tables (12)                                                                                  |
+
+## Changes from 0.3 to 0.4
 
 | Area             | Change                                                                                                     |
 | ---------------- | ---------------------------------------------------------------------------------------------------------- |
 | Shared libraries | `lib` accepts `kind = "static" \| "shared"` (default `static`). Outputs, exports, linking and run-time lookup are defined in 6.5 |
 | Removal          | `remove.*` in `workspace` or a profile skips targets that do not have the value (4.4)                      |
-| Validation       | Rows for `kind`, for a static library linked both directly and through a shared library, and for tests (12) |
-| Tests            | `[test.<name>]` and `[lib.<lib>.test.<name>]` tables declare test programs run by `forge test`. `test` is reserved in `lib` tables (6.6) |
+| Validation       | Rows for `kind` and for a static library linked both directly and through a shared library (12)            |
 | Deferred         | Shared dependencies (`cmake` shared targets, prebuilt shared libraries) and library versioning (15) |
 
 ## 1. Goals and non-goals
