@@ -156,7 +156,8 @@ fn add_list(
         .or_default();
     for item in items {
         let sourced = sourced(table, entry, item, ctx)?;
-        if !list.iter().any(|s| s.value == sourced.value) {
+        // A repeated argument is meant (`--data x --other x`); every other list is a set.
+        if entry.key.name == "args" || !list.iter().any(|s| s.value == sourced.value) {
             list.push(sourced);
         }
     }
