@@ -562,9 +562,22 @@ fn iso_timestamp(secs: u64) -> String {
 }
 
 /// Creates `logs/<stamp>`, or `logs/<stamp>-2`, `-3`, ... if that exists.
+/// The suffix goes after the highest one used for this stamp, so a name that
+/// pruning freed is not reused and the newest run keeps the greatest name.
 /// `create_dir` fails if the directory exists, so two runs never share one.
 fn create_run_dir(logs: &Path, stamp: &str) -> io::Result<PathBuf> {
-    for n in 1..=MAX_SUFFIX {
+    let used = fs::read_dir(logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (s, n) = run_dir_key(&name)?;
+            (s == stamp).then_some(n)
+        })
+        .max()
+        .unwrap_or(0);
+    for n in used.max(1) as u32..=MAX_SUFFIX {
         let name = if n == 1 {
             stamp.to_string()
         } else {
@@ -723,6 +736,36 @@ mod tests {
         assert_eq!(b.file_name().unwrap(), "20261223T190512Z-2");
         assert_eq!(c.file_name().unwrap(), "20261223T190512Z-3");
         assert!(a.is_dir() && b.is_dir() && c.is_dir());
+    }
+
+    #[test]
+    fn a_name_that_pruning_freed_is_not_reused_in_the_same_second() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = "20261223T190512Z";
+        let mut last = create_run_dir(tmp.path(), stamp).unwrap();
+        for _ in 0..7 {
+            prune(tmp.path(), 3, &last);
+            let next = create_run_dir(tmp.path(), stamp).unwrap();
+            assert!(
+                next.file_name() > last.file_name(),
+                "{next:?} after {last:?}"
+            );
+            last = next;
+        }
+        prune(tmp.path(), 3, &last);
+        let mut left: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort_by_key(|n| run_dir_key(n).map(|(_, n)| n));
+        assert_eq!(
+            left,
+            [
+                "20261223T190512Z-6",
+                "20261223T190512Z-7",
+                "20261223T190512Z-8"
+            ]
+        );
     }
 
     #[test]
