@@ -96,6 +96,28 @@ fn app_exe() -> String {
     format!("build/debug/bin/{}", exe("app"))
 }
 
+/// The bytes of `source`'s object in `target`, or `None` if it does not exist.
+///
+/// Whether an edit changes an object depends on the toolchain's debug info
+/// (clang's DWARF 5 line tables and MSVC's `/Zi` both embed source checksums),
+/// so the tests below derive "does the link run" from the bytes, not from
+/// what one compiler happens to emit.
+fn object(f: &Fixture, target: &str, source: &str) -> Option<Vec<u8>> {
+    let project = f.load().unwrap();
+    let path = project.target_object_path(target, std::path::Path::new(source));
+    fs::read(f.root.join(path)).ok()
+}
+
+/// The commands a build should run: the compiles, plus the link when some
+/// object came out different.
+fn expected_runs(compiles: &[&str], object_changed: bool) -> Vec<String> {
+    let mut v: Vec<String> = compiles.iter().map(|s| s.to_string()).collect();
+    if object_changed {
+        v.push("link".into());
+    }
+    sorted(v)
+}
+
 #[test]
 fn incremental_behaviour() {
     let Some(f) = proj(APP) else { return };
@@ -112,10 +134,24 @@ fn incremental_behaviour() {
     run(&f, &exec, 2).unwrap();
     assert!(exec.runs().is_empty(), "no-op build ran {:?}", exec.runs());
 
-    // header used by main.cpp only: one compile + relink
+    // header used by main.cpp only: one compile, and the link only if the
+    // object came out different (a comment may or may not reach the debug info)
+    let before = object(&f, "app", "src/main.cpp");
     f.write("include/a.hpp", "inline int a() { return 1; } // edited\n");
     exec.clear();
     run(&f, &exec, 2).unwrap();
+    let after = object(&f, "app", "src/main.cpp");
+    assert_eq!(
+        sorted(exec.runs()),
+        expected_runs(&["src/main.cpp"], before != after)
+    );
+
+    // a header edit that changes the object does relink
+    let before = after;
+    f.write("include/a.hpp", "inline int a() { return 3; }\n");
+    exec.clear();
+    run(&f, &exec, 2).unwrap();
+    assert_ne!(object(&f, "app", "src/main.cpp"), before);
     assert_eq!(
         sorted(exec.runs()),
         vec!["link".to_string(), "src/main.cpp".to_string()]
@@ -126,15 +162,18 @@ fn incremental_behaviour() {
     run(&f, &exec, 2).unwrap();
     assert!(exec.runs().is_empty(), "{:?}", exec.runs());
 
-    // deleted object is recreated, and the link reruns
+    // a deleted object is recreated, and the link runs only if it differs
     let project = f.load().unwrap();
     let obj = project.target_object_path("app", std::path::Path::new("src/other.cpp"));
+    let before = object(&f, "app", "src/other.cpp");
     fs::remove_file(f.root.join(obj)).unwrap();
     exec.clear();
     run(&f, &exec, 2).unwrap();
+    let after = object(&f, "app", "src/other.cpp");
+    assert!(after.is_some());
     assert_eq!(
         sorted(exec.runs()),
-        vec!["link".to_string(), "src/other.cpp".to_string()]
+        expected_runs(&["src/other.cpp"], before != after)
     );
 }
 
@@ -189,6 +228,13 @@ fn changed_flags_rebuild_everything() {
     let exec = Logging::new();
     run(&f, &exec, 2).unwrap();
 
+    let objects = |f: &Fixture| {
+        [
+            object(f, "app", "src/main.cpp"),
+            object(f, "app", "src/other.cpp"),
+        ]
+    };
+    let before = objects(&f);
     f.write(
         "project.toml",
         &APP.replace(
@@ -196,9 +242,14 @@ fn changed_flags_rebuild_everything() {
             "include = [\"include\"]\ndefines = [\"CHANGED\"]",
         ),
     );
+    // Both compiles rerun. The link's own command did not change, so it runs
+    // only if an object came out different.
     exec.clear();
     run(&f, &exec, 2).unwrap();
-    assert_eq!(exec.runs().len(), 3, "{:?}", exec.runs());
+    assert_eq!(
+        sorted(exec.runs()),
+        expected_runs(&["src/main.cpp", "src/other.cpp"], before != objects(&f))
+    );
 }
 
 #[test]
@@ -257,6 +308,7 @@ fn changing_one_targets_defines_rebuilds_only_that_target() {
     run(&f, &exec, 2).unwrap();
     assert_eq!(exec.runs().len(), 4, "{:?}", exec.runs());
 
+    let before = object(&f, "a", "a/main.cpp");
     f.write(
         "project.toml",
         &TWO_BINS.replace(
@@ -266,9 +318,10 @@ fn changing_one_targets_defines_rebuilds_only_that_target() {
     );
     exec.clear();
     run(&f, &exec, 2).unwrap();
+    // only a's compile reruns; its link only if the object came out different
     assert_eq!(
         sorted(exec.runs()),
-        vec!["a/main.cpp".to_string(), "link".to_string()]
+        expected_runs(&["a/main.cpp"], before != object(&f, "a", "a/main.cpp"))
     );
 }
 
@@ -308,9 +361,23 @@ fn option_change_rebuilds() {
         plan.dirty
     );
 
+    let objects = || {
+        [
+            object(&f, "app", "src/main.cpp"),
+            object(&f, "app", "src/other.cpp"),
+        ]
+    };
+    let before = objects();
     exec.clear();
     run_with(&f, &inv, &exec, 2).unwrap();
-    assert_eq!(exec.runs().len(), 3, "{:?}", exec.runs());
+    // two compiles; the link's command is unchanged, so it runs only if an
+    // object came out different
+    assert_eq!(
+        sorted(exec.runs()),
+        expected_runs(&["src/main.cpp", "src/other.cpp"], before != objects()),
+        "{:?}",
+        exec.runs()
+    );
     assert!(
         exec.0
             .lock()

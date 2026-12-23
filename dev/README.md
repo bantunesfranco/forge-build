@@ -34,6 +34,8 @@ The suite invokes Forge as a real subprocess and tests the projects under `examp
 - **`dependencies`** — builds and runs an application against the sibling `c-library` source dependency.
 - **`features`** — builds and runs a project that uses an option, a variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries. It runs the default build, `--opt level=high` (checking that the output changes and that `build/options.toml` is written), `--profile release` (which reuses the cached option) and `explain features`.
 
+- **`early-cutoff`** — builds a small library and program in a profile without debug info or LTO, rewrites a comment in a library source and builds again with `-v`. It expects one compile, no archive or link, and `Skipping` lines. This checks that the compiler in use produces identical objects for an edit that changes no code, and that the cutoff then skips the archive and the link. It does not compare archiver or linker output, since neither runs in the second build.
+
 Each example is copied into a temporary directory before testing, so generated files and build artifacts do not modify the original examples.
 
 By default, the script looks for the Forge binary at `target/release/forge`. Override this with `FORGE_BIN` if needed:

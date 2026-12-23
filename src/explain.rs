@@ -547,7 +547,7 @@ fn detail(graph: &Graph, plan: &BuildPlan, id: TaskId) -> String {
     }
     writeln!(out, "  outputs:  {}", list(task.outputs.iter())).unwrap();
     let spec = &plan.specs[id];
-    writeln!(out, "  command:  {} {}", spec.program, spec.args.join(" ")).unwrap();
+    writeln!(out, "  command:  {}", spec.display()).unwrap();
     out
 }
 
@@ -591,6 +591,7 @@ mod tests {
             program: prog.into(),
             args: vec!["-c".into()],
             cwd: p("."),
+            env: vec![],
         };
         BuildPlan {
             db: Database::new(),
@@ -663,7 +664,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("build/debug/app: rebuild: build/debug/obj/a.o was rebuilt"),
+            text.contains(
+                "build/debug/app: rebuild: build/debug/obj/a.o was rebuilt (skipped if it comes out unchanged)"
+            ),
             "{text}"
         );
         assert!(text.contains("2 of 2 tasks need to run."), "{text}");

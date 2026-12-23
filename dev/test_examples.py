@@ -478,6 +478,126 @@ def test_shared_library(temp_root: Path) -> None:
     print("[PASS] shared-library")
 
 
+def write_cutoff_project(root: Path) -> Path:
+    """Write a small library and program for the early-cutoff test.
+
+    A dedicated project rather than an example: it needs a profile without
+    debug info or LTO, and a comment to rewrite.
+    """
+    project = root / "cutoff"
+    (project / "src").mkdir(parents=True)
+    (project / "include").mkdir()
+
+    (project / "project.toml").write_text(
+        '[workspace]\n'
+        'name    = "cutoff"\n'
+        'version = "0.1.0"\n'
+        'c       = "17"\n'
+        '\n'
+        '[profile.cutoff]\n'
+        'opt        = "speed"\n'
+        'debug_info = false\n'
+        'lto        = false\n'
+        '\n'
+        '[lib.shapes]\n'
+        'sources        = ["src/shapes.c", "src/more.c"]\n'
+        'include.public = ["include"]\n'
+        '\n'
+        '[bin.cutoff]\n'
+        'sources = ["src/main.c"]\n'
+        'deps    = ["shapes"]\n'
+    )
+    (project / "include" / "shapes.h").write_text(
+        "int area(int width, int height);\n"
+        "int perimeter(int width, int height);\n"
+    )
+    (project / "src" / "shapes.c").write_text(
+        "// edited comment: first version\n"
+        '#include "shapes.h"\n'
+        "\n"
+        "int area(int width, int height)\n"
+        "{\n"
+        "    return width * height;\n"
+        "}\n"
+    )
+    (project / "src" / "more.c").write_text(
+        '#include "shapes.h"\n'
+        "\n"
+        "int perimeter(int width, int height)\n"
+        "{\n"
+        "    return 2 * (width + height);\n"
+        "}\n"
+    )
+    (project / "src" / "main.c").write_text(
+        "#include <stdio.h>\n"
+        '#include "shapes.h"\n'
+        "\n"
+        "int main(void)\n"
+        "{\n"
+        '    printf("area = %d, perimeter = %d\\n", area(3, 4), perimeter(3, 4));\n'
+        "    return 0;\n"
+        "}\n"
+    )
+    return project
+
+
+def progress_lines(output: str, verb: str) -> list[str]:
+    """Return the `<verb> ...` progress lines of a build's output."""
+    return [line for line in output.splitlines() if line.startswith(f"{verb} ")]
+
+
+def test_early_cutoff(temp_root: Path) -> None:
+    """Rebuilt inputs that come out identical skip the archive and the link.
+
+    This checks that the compiler produces the same object for an edit that
+    changes no code (Forge asks for deterministic output), and that the
+    cutoff then skips the archive and the link; neither of those runs in the
+    second build, so their own determinism is not compared here. Debug info
+    embeds source checksums on clang and MSVC, so the profile has none.
+    """
+    print("[TEST] early-cutoff")
+
+    project = write_cutoff_project(temp_root)
+    profile = "cutoff"
+    expected = ["area = 12, perimeter = 14"]
+
+    build(project, profile=profile)
+    run_program(project, "cutoff", profile, expected)
+
+    # Same line count, so nothing that depends on line numbers changes either.
+    source = project / "src" / "shapes.c"
+    source.write_text(
+        source.read_text().replace("first version", "second version")
+    )
+
+    rebuilt = build(project, profile=profile).stdout
+    compiled = progress_lines(rebuilt, "Compiling")
+    if len(compiled) != 1 or "shapes.c" not in compiled[0]:
+        raise IntegrationTestFailure(
+            f"expected exactly one compile, of shapes.c, but got {compiled}:\n{rebuilt}"
+        )
+    for verb in ("Archiving", "Linking"):
+        extra = progress_lines(rebuilt, verb)
+        if extra:
+            raise IntegrationTestFailure(
+                f"a comment edit still ran {verb.lower()}: {extra}\n{rebuilt}"
+            )
+    skipped = progress_lines(rebuilt, "Skipping")
+    if len(skipped) != 2 or not all("unchanged" in line for line in skipped):
+        raise IntegrationTestFailure(
+            f"expected the archive and the link to be skipped, but got {skipped}:\n{rebuilt}"
+        )
+    run_program(project, "cutoff", profile, expected)
+
+    unchanged = build(project, profile=profile).stdout
+    if "Build is up to date" not in unchanged:
+        raise IntegrationTestFailure(
+            f"a build after the cutoff was not up to date:\n{unchanged}"
+        )
+
+    print("[PASS] early-cutoff")
+
+
 def main() -> int:
     if not FORGE.is_file():
         print(
@@ -522,6 +642,7 @@ def main() -> int:
             test_dependencies(temp_root)
             test_features(temp_root)
             test_shared_library(temp_root)
+            test_early_cutoff(temp_root)
 
     except (IntegrationTestFailure, OSError) as error:
         print(f"\n[FAIL] {error}", file=sys.stderr)

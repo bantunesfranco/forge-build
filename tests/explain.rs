@@ -115,8 +115,9 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
     f.write("include/a.hpp", "inline int a() { return 0; } // edited\n");
     let plan = prepare(&graph, &project, &exec);
     let text = slashes(explain(&graph, &plan, None, &root, &root).unwrap());
-    let object = project.target_object_path("app", Path::new("src/main.cpp"));
-    let object = slashes(object.display().to_string());
+    let object_path = project.target_object_path("app", Path::new("src/main.cpp"));
+    let object_before = std::fs::read(root.join(&object_path)).unwrap();
+    let object = slashes(object_path.display().to_string());
     assert!(
         text.contains(&format!("{object}: rebuild: include/a.hpp changed")),
         "{text}"
@@ -127,7 +128,7 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
     );
     assert!(
         text.contains(&format!(
-            "build/debug/bin/{}: rebuild: {object} was rebuilt",
+            "build/debug/bin/{}: rebuild: {object} was rebuilt (skipped if it comes out unchanged)",
             exe("app")
         )),
         "{text}"
@@ -143,7 +144,15 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
 
     exec.clear();
     build(&project, &graph, &exec, jobs(2)).unwrap();
-    assert_eq!(exec.real_runs(), 2, "exactly one compile and the link");
+    // One compile. The planned link runs only if the object came out
+    // different; whether a comment reaches the object depends on the
+    // toolchain's debug info (source checksums), so ask the bytes.
+    let changed = std::fs::read(root.join(&object_path)).unwrap() != object_before;
+    assert_eq!(
+        exec.real_runs(),
+        if changed { 2 } else { 1 },
+        "one compile, and the link iff the object changed"
+    );
 }
 
 // ---- explain <unit>: the merged configuration with value origins ----

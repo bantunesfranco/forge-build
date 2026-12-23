@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    config::vocab::Compiler,
+    config::vocab::{Compiler, Os},
     database::{self, Database, FileState, Snapshot, TaskRecord},
     executor::{CommandSpec, Executor, Outcome, path_arg},
     fingerprint, flags,
@@ -79,6 +79,20 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
     let msvc = project.uses_msvc();
     let compiler = project.platform.compiler;
     let lto = project.configured.profile_scalars.lto;
+    // The target decides, not the host, so cross builds get the right flags.
+    // forge treats `clang` on Windows as the MSVC-ABI driver (see
+    // `flags::archiver` and the link flags); `gcc` on Windows is MinGW.
+    let os = project.platform.os;
+    let clang_windows = compiler == Compiler::Clang && os == Os::Windows;
+    let mingw = compiler == Compiler::Gcc && os == Os::Windows;
+    // Archives and links embed dates on macOS unless told otherwise.
+    let zero_ar_date = || {
+        if os == Os::Macos {
+            vec![("ZERO_AR_DATE".to_string(), "1".to_string())]
+        } else {
+            vec![]
+        }
+    };
     let target = &project.targets[task.target];
     let program = |lang: Lang| match lang {
         Lang::C => project.toolchains.c.clone(),
@@ -96,6 +110,10 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 if lto && compiler == Compiler::Msvc {
                     args.push("/LTCG".to_string());
                 }
+                // llvm-lib rejects /Brepro and is deterministic without it.
+                if !is_llvm_lib(&project.archiver) {
+                    args.push("/Brepro".to_string());
+                }
                 args.push(format!("/OUT:{out}"));
             } else {
                 args.push("crs".to_string());
@@ -106,6 +124,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 program: project.archiver.clone(),
                 args,
                 cwd,
+                env: zero_ar_date(),
             }
         }
         TaskKind::Compile => {
@@ -117,6 +136,8 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
             let source = path_arg(&task.inputs[0]);
             if msvc {
                 args.extend(["/nologo".to_string(), "/FS".to_string(), "/c".to_string()]);
+                // No timestamp in the object (clang-cl spells it the same).
+                args.push("/Brepro".to_string());
                 if compiler == Compiler::ClangCl {
                     // clang-cl ignores /sourceDependencies; the GNU options
                     // are passed through to the clang driver.
@@ -135,6 +156,9 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 ));
                 args.extend([format!("/Fo{out}"), source]);
             } else {
+                if clang_windows {
+                    args.push("-mno-incremental-linker-compatible".to_string());
+                }
                 args.extend([
                     "-MMD".to_string(),
                     "-MF".to_string(),
@@ -149,6 +173,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 program: program(task.lang),
                 args,
                 cwd,
+                env: vec![],
             }
         }
         TaskKind::Link => {
@@ -162,10 +187,16 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 }
                 args.push("/nologo".to_string());
                 args.push("/link".to_string());
+                args.push("/Brepro".to_string());
                 args.extend(target.link.iter().cloned());
                 args.push(format!("/OUT:{out}"));
             } else {
                 args.extend(target.link.iter().cloned());
+                if clang_windows {
+                    args.push("-Wl,/Brepro".to_string());
+                } else if mingw {
+                    args.push("-Wl,--no-insert-timestamp".to_string());
+                }
                 args.push("-o".to_string());
                 args.push(out);
             }
@@ -173,9 +204,19 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 program: program(task.lang),
                 args,
                 cwd,
+                env: zero_ar_date(),
             }
         }
     }
+}
+
+/// Whether the archiver is LLVM's `lib.exe` clone, named by its file stem
+/// (`llvm-lib`, `llvm-lib.exe`, `llvm-lib-18`).
+fn is_llvm_lib(archiver: &str) -> bool {
+    Path::new(archiver)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("llvm-lib"))
 }
 
 /// `cl` and `lib` are only on the PATH of a Developer Command Prompt, and forge
@@ -259,6 +300,32 @@ fn make_record(
     })
 }
 
+/// Whether `task`, planned only because something upstream was rebuilt, still
+/// matches its saved record now that the upstream has finished.
+///
+/// Everything is hashed fresh from disk: the task's outputs, its inputs, and
+/// the recorded inputs (which include discovered headers). That is the
+/// snapshot `planner::record_reason` needs to be trustworthy. Without a record
+/// the answer is `false`, so the task runs.
+fn rebuilt_inputs_unchanged(
+    root: &Path,
+    task: &Task,
+    db: &Database,
+    command_hash: &[u8; 32],
+) -> bool {
+    let Some(rec) = db.tasks.get(&task.outputs[0]) else {
+        return false;
+    };
+    let paths: BTreeSet<&PathBuf> = task
+        .outputs
+        .iter()
+        .chain(task.all_inputs())
+        .chain(rec.inputs.keys())
+        .collect();
+    let snap = database::states(root, paths);
+    planner::record_reason(task, rec, &snap, command_hash).is_none()
+}
+
 pub fn build(
     project: &Project,
     graph: &Graph,
@@ -304,8 +371,24 @@ pub fn build(
             while failed == 0 && running < jobs {
                 let Some(id) = ready.pop_front() else { break };
 
+                let task = &graph.tasks[id];
+                let out = &task.outputs[0];
+
+                // Early cutoff: planned only because an upstream task is being
+                // rebuilt. If that task has finished and its output came out
+                // the same, nothing about this one changed. This is decided
+                // before the archive is deleted or anything is printed.
+                let cut_off = matches!(dirty.get(&id), Some(DirtyReason::InputRebuilt(_)))
+                    && rebuilt_inputs_unchanged(root, task, &db, &hashes[id]);
+                if cut_off && opts.verbose {
+                    opts.progress.line(format_args!(
+                        "Skipping {} (rebuilt inputs are unchanged)",
+                        out.display()
+                    ));
+                }
+
                 // up to date: nothing to run, but its dependents may proceed
-                if !dirty.contains_key(&id) {
+                if cut_off || !dirty.contains_key(&id) {
                     for &next in graph.dependents(id) {
                         pending[next] -= 1;
                         if pending[next] == 0 {
@@ -314,9 +397,6 @@ pub fn build(
                     }
                     continue;
                 }
-
-                let task = &graph.tasks[id];
-                let out = &task.outputs[0];
 
                 // every output needs its directory (the depfile lives apart from the object)
                 let mut dir_failed = false;
@@ -358,11 +438,8 @@ pub fn build(
                 }
                 if opts.verbose {
                     opts.progress.line(format_args!("  reason: {}", dirty[&id]));
-                    opts.progress.line(format_args!(
-                        "  {} {}",
-                        specs[id].program,
-                        specs[id].args.join(" ")
-                    ));
+                    opts.progress
+                        .line(format_args!("  {}", specs[id].display()));
                 }
 
                 // snapshot the inputs *before* the command can see them change

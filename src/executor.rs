@@ -23,6 +23,21 @@ pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// Variables set on the child process on top of the inherited
+    /// environment, in order. Part of the command hash: a changed value
+    /// rebuilds the task.
+    pub env: Vec<(String, String)>,
+}
+
+impl CommandSpec {
+    /// The command as printed for humans: `KEY=value` pairs, then the program
+    /// and its arguments. Without env this is just `program args...`.
+    pub fn display(&self) -> String {
+        let mut parts: Vec<String> = self.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        parts.push(self.program.clone());
+        parts.extend(self.args.iter().cloned());
+        parts.join(" ")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,11 +64,64 @@ impl Executor for ProcessExecutor {
         let out = Command::new(&spec.program) // argument array, never a shell string
             .args(&spec.args)
             .current_dir(&spec.cwd)
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .output()?;
         Ok(Outcome {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(env: &[(&str, &str)]) -> CommandSpec {
+        let (program, args) = if cfg!(windows) {
+            ("cmd", vec!["/C", "echo %FORGE_TEST_ENV%"])
+        } else {
+            ("sh", vec!["-c", "printf %s \"$FORGE_TEST_ENV\""])
+        };
+        CommandSpec {
+            program: program.into(),
+            args: args.into_iter().map(String::from).collect(),
+            cwd: PathBuf::from("."),
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn process_executor_passes_env_to_the_child() {
+        let out = ProcessExecutor
+            .run(&spec(&[("FORGE_TEST_ENV", "hello")]))
+            .unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout.trim(), "hello");
+    }
+
+    #[test]
+    fn later_env_entries_override_earlier_ones() {
+        let out = ProcessExecutor
+            .run(&spec(&[
+                ("FORGE_TEST_ENV", "one"),
+                ("FORGE_TEST_ENV", "two"),
+            ]))
+            .unwrap();
+        assert_eq!(out.stdout.trim(), "two");
+    }
+
+    #[test]
+    fn display_prefixes_env_and_is_unchanged_without_it() {
+        let mut s = spec(&[]);
+        s.program = "ar".into();
+        s.args = vec!["crs".into(), "libx.a".into()];
+        assert_eq!(s.display(), "ar crs libx.a");
+        s.env = vec![("ZERO_AR_DATE".into(), "1".into())];
+        assert_eq!(s.display(), "ZERO_AR_DATE=1 ar crs libx.a");
     }
 }
