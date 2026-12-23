@@ -9,6 +9,7 @@ pub mod system;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use crate::{
@@ -20,6 +21,7 @@ use crate::{
     configure::model::{Configured, IncludeDir, Settings, UnitKind, reachable, test_roots},
     executor::Executor,
     project::Project,
+    run_log::{RunLog, TimingKind, TimingResult, TimingRow},
 };
 
 use cmake::build_cmake;
@@ -54,6 +56,92 @@ pub enum Phase {
     /// Nothing is run or written.
     Reuse,
     Build,
+}
+
+/// How a dependency step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepEnd {
+    Ok,
+    /// With the exit code of the program, if it ran and exited.
+    Failed(Option<i32>),
+}
+
+/// A finished dependency step, for the run log.
+pub(crate) struct Step<'a> {
+    /// `Probe`, `CmakeConfigure` or `CmakeBuild`.
+    pub kind: TimingKind,
+    /// The dependency's name.
+    pub name: &'a str,
+    /// [`RunLog::elapsed_ms`] when the step began.
+    pub start_ms: u64,
+    pub duration: Duration,
+    pub end: StepEnd,
+    /// Every command the step ran, with what it printed.
+    pub output: &'a str,
+}
+
+impl Step<'_> {
+    /// What `build.log` calls the step, and the suffix of its log file.
+    fn names(&self) -> (&'static str, &'static str) {
+        match self.kind {
+            TimingKind::CmakeConfigure => ("cmake configure", "configure"),
+            TimingKind::CmakeBuild => ("cmake build", "build"),
+            _ => ("probe", "probe"),
+        }
+    }
+
+    /// The `build.log` line:
+    /// `== probe zlib (2.31s, ok) -> deps/zlib-probe.log`.
+    fn line(&self, log: &RunLog) -> String {
+        let (label, file) = self.names();
+        let result = match self.end {
+            StepEnd::Ok => "ok".to_string(),
+            StepEnd::Failed(Some(code)) => format!("FAILED (exit {code})"),
+            StepEnd::Failed(None) => "FAILED".to_string(),
+        };
+        format!(
+            "== {label} {} ({:.2}s, {result}) -> {}",
+            self.name,
+            self.duration.as_secs_f64(),
+            log.dep_log_name(self.name, file)
+        )
+    }
+}
+
+/// Writes the step's log file, its `build.log` line and its `timings.tsv`
+/// row. Returns where the log file went, `None` if there is none (logging is
+/// off, or the run directory does not exist yet). The log of a failed step is
+/// the one the closing note points at.
+pub(crate) fn record_step(log: &RunLog, step: &Step) -> Option<PathBuf> {
+    let (_, file) = step.names();
+    let path = log.dep_output(step.name, file, step.output);
+    log.entry(&step.line(log));
+    let failed = matches!(step.end, StepEnd::Failed(_));
+    log.timing(TimingRow {
+        start_ms: step.start_ms,
+        duration_ms: u64::try_from(step.duration.as_millis()).unwrap_or(u64::MAX),
+        kind: step.kind,
+        name: step.name.to_string(),
+        result: if failed {
+            TimingResult::Failed
+        } else {
+            TimingResult::Ok
+        },
+    });
+    if failed && let Some(path) = &path {
+        log.note_failed_step(path.clone());
+    }
+    path
+}
+
+/// A command as the dependency logs show it: `$`, the variables set for it,
+/// the program and its arguments.
+pub(crate) fn command_line(program: &str, args: &[String], env: &[(String, String)]) -> String {
+    let mut words: Vec<String> = vec!["$".to_string()];
+    words.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+    words.push(program.to_string());
+    words.extend(args.iter().cloned());
+    words.join(" ")
 }
 
 /// The dependency units that some lib, bin or test reaches on this platform,
@@ -179,6 +267,7 @@ fn prepare_cmake(
         &project.toolchains,
         (phase == Phase::Build).then_some(jobs),
         &mut project.diagnostics,
+        &project.log,
     )
     .map_err(|message| ConfigError::invalid(field, message))?;
     let Some(prepared) = prepared else {
@@ -318,4 +407,121 @@ pub fn update(
         }
     }
     save_if_changed(&path, &before, &lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_log::RunHeader;
+
+    fn step<'a>(kind: TimingKind, name: &'a str, end: StepEnd, output: &'a str) -> Step<'a> {
+        Step {
+            kind,
+            name,
+            start_ms: 40,
+            duration: Duration::from_millis(2310),
+            end,
+            output,
+        }
+    }
+
+    fn started() -> (tempfile::TempDir, RunLog) {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = RunLog::start(tmp.path(), RunHeader::new("forge build", "debug", "x"));
+        (tmp, log)
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn commands_are_shown_with_their_variables() {
+        let args = ["--cflags".to_string(), "zlib".to_string()];
+        assert_eq!(
+            command_line("pkg-config", &args, &[]),
+            "$ pkg-config --cflags zlib"
+        );
+        let env = [("PKG_CONFIG_LIBDIR".to_string(), "/s/lib".to_string())];
+        assert_eq!(
+            command_line("pkg-config", &[], &env),
+            "$ PKG_CONFIG_LIBDIR=/s/lib pkg-config"
+        );
+    }
+
+    #[test]
+    fn a_finished_step_has_a_file_a_line_and_a_row() {
+        let (_tmp, log) = started();
+        let ok = step(
+            TimingKind::Probe,
+            "zlib",
+            StepEnd::Ok,
+            "$ pkg-config zlib\n",
+        );
+        let path = record_step(&log, &ok).unwrap();
+        assert_eq!(path, log.dir().unwrap().join("deps").join("zlib-probe.log"));
+        assert_eq!(read(&path), "$ pkg-config zlib\n");
+
+        let build = read(&log.build_log_path().unwrap());
+        assert!(
+            build.contains("\n== probe zlib (2.31s, ok) -> deps/zlib-probe.log\n"),
+            "{build}"
+        );
+        let rows = read(&log.dir().unwrap().join("timings.tsv"));
+        assert!(rows.contains("\n40\t2310\tprobe\tzlib\tok\n"), "{rows}");
+        assert_eq!(log.failed_step_log(), None, "a success is not a failure");
+    }
+
+    #[test]
+    fn a_failed_step_names_its_exit_code_and_becomes_the_note() {
+        let (_tmp, log) = started();
+        let configure = step(
+            TimingKind::CmakeConfigure,
+            "glfw",
+            StepEnd::Failed(Some(1)),
+            "$ cmake -S src\nboom\n",
+        );
+        let path = record_step(&log, &configure).unwrap();
+        let build = read(&log.build_log_path().unwrap());
+        assert!(
+            build.contains(
+                "== cmake configure glfw (2.31s, FAILED (exit 1)) -> deps/glfw-configure.log\n"
+            ),
+            "{build}"
+        );
+        let rows = read(&log.dir().unwrap().join("timings.tsv"));
+        assert!(rows.contains("\tcmake-configure\tglfw\tfailed\n"), "{rows}");
+        assert_eq!(log.failed_step_log(), Some(path));
+
+        // Without an exit code (cmake did not start, or a signal ended it).
+        let build_step = step(TimingKind::CmakeBuild, "glfw", StepEnd::Failed(None), "x");
+        record_step(&log, &build_step);
+        let build = read(&log.build_log_path().unwrap());
+        assert!(
+            build.contains("== cmake build glfw (2.31s, FAILED) -> deps/glfw-build.log\n"),
+            "{build}"
+        );
+    }
+
+    #[test]
+    fn a_step_before_the_run_directory_exists_is_kept_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = RunLog::pending();
+        let probe = step(TimingKind::Probe, "zlib", StepEnd::Ok, "found\n");
+        assert_eq!(record_step(&log, &probe), None);
+        log.attach(tmp.path(), RunHeader::new("forge build", "debug", "x"));
+
+        let dir = log.dir().unwrap();
+        assert_eq!(read(&dir.join("deps").join("zlib-probe.log")), "found\n");
+        assert!(read(&dir.join("build.log")).contains("== probe zlib (2.31s, ok)"));
+        assert!(read(&dir.join("timings.tsv")).contains("\tprobe\tzlib\tok"));
+    }
+
+    #[test]
+    fn a_disabled_log_records_no_step() {
+        let log = RunLog::disabled();
+        let probe = step(TimingKind::Probe, "zlib", StepEnd::Failed(None), "x");
+        assert_eq!(record_step(&log, &probe), None);
+        assert_eq!(log.failed_step_log(), None);
+    }
 }

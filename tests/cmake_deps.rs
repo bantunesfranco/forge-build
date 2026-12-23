@@ -2,7 +2,7 @@
 //! CMake or a C compiler cannot be run.
 mod common;
 
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 
 use common::{Fixture, compile_args_of, exe, jobs};
 use forge_build::{
@@ -12,6 +12,7 @@ use forge_build::{
     executor::ProcessExecutor,
     graph::Graph,
     project::Project,
+    run_log::{RunHeader, RunLog},
 };
 
 /// Whether `program` runs: `cl` has no `--version` and answers `/?`.
@@ -479,4 +480,172 @@ fn a_cmake_dependency_inside_a_shared_library_is_position_independent() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(7));
+}
+
+// ------------------------------------------------------------------- logs
+
+/// A loaded project whose run log is in a temporary directory.
+fn logged_project(f: &Fixture, logs: &Path) -> (Project, Arc<RunLog>) {
+    let log = Arc::new(RunLog::start(
+        logs,
+        RunHeader::new("forge build", "debug", "host"),
+    ));
+    let inv = Invocation {
+        log: Some(log.clone()),
+        ..f.invocation()
+    };
+    let p = f.load_with(&inv, &ProcessExecutor).unwrap();
+    (p, log)
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+/// Skips the test (returns `None`) without CMake or a compiler.
+fn logged_fixture() -> Option<Fixture> {
+    if !usable("cmake") {
+        eprintln!("skipped: cmake is not installed");
+        return None;
+    }
+    let (Some(cc), Some(cxx)) = (real_cc(), real_cxx()) else {
+        eprintln!("skipped: no C and C++ compiler can be run");
+        return None;
+    };
+    Some(project_dir(&cc, &cxx))
+}
+
+#[test]
+fn the_cmake_steps_are_logged_and_a_configure_that_is_skipped_is_not() {
+    let Some(f) = logged_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    let (mut p, log) = logged_project(&f, logs.path());
+    prepare_all(&mut p, Phase::Build, &ProcessExecutor, 2).unwrap_or_else(|e| panic!("{e}"));
+
+    let dir = log.dir().unwrap();
+    let configure = read(&dir.join("deps").join("m-configure.log"));
+    assert!(configure.starts_with("$ cmake "), "{configure}");
+    let build = read(&dir.join("deps").join("m-build.log"));
+    assert!(build.starts_with("$ cmake --build "), "{build}");
+
+    let text = read(&dir.join("build.log"));
+    assert!(
+        text.lines().any(|l| l.starts_with("== cmake configure m (")
+            && l.ends_with("s, ok) -> deps/m-configure.log")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("== cmake build m (")
+                && l.ends_with("s, ok) -> deps/m-build.log")),
+        "{text}"
+    );
+    let rows = read(&dir.join("timings.tsv"));
+    assert!(rows.contains("\tcmake-configure\tm\tok\n"), "{rows}");
+    assert!(rows.contains("\tcmake-build\tm\tok\n"), "{rows}");
+
+    // Nothing changed: the configure is skipped, and so is its line and row;
+    // the build runs again.
+    let (mut p, log) = logged_project(&f, logs.path());
+    prepare_all(&mut p, Phase::Build, &ProcessExecutor, 2).unwrap_or_else(|e| panic!("{e}"));
+    let dir = log.dir().unwrap();
+    let text = read(&dir.join("build.log"));
+    assert!(!text.contains("== cmake configure"), "{text}");
+    assert!(text.contains("== cmake build m ("), "{text}");
+    assert!(!dir.join("deps").join("m-configure.log").exists());
+    assert!(dir.join("deps").join("m-build.log").is_file());
+    let rows = read(&dir.join("timings.tsv"));
+    assert!(!rows.contains("cmake-configure"), "{rows}");
+    assert!(rows.contains("\tcmake-build\tm\tok\n"), "{rows}");
+}
+
+#[test]
+fn a_failed_configure_names_the_full_log_and_is_the_failed_step() {
+    let Some(f) = logged_fixture() else { return };
+    f.write(
+        "vendor/m/CMakeLists.txt",
+        concat!(
+            "cmake_minimum_required(VERSION 3.10)\n",
+            "project(m C)\n",
+            "message(FATAL_ERROR \"boom from the dependency\")\n",
+        ),
+    );
+    let logs = tempfile::tempdir().unwrap();
+    let (mut p, log) = logged_project(&f, logs.path());
+    let e = prepare_all(&mut p, Phase::Build, &ProcessExecutor, 2)
+        .unwrap_err()
+        .to_string();
+
+    let path = log.dir().unwrap().join("deps").join("m-configure.log");
+    assert!(e.contains("boom from the dependency"), "{e}");
+    assert!(
+        e.trim_end()
+            .ends_with(&format!("(full output: {})", path.display())),
+        "{e}"
+    );
+    let full = read(&path);
+    assert!(full.contains("boom from the dependency"), "{full}");
+    assert!(full.contains("exit status: "), "{full}");
+    assert_eq!(log.failed_step_log(), Some(path));
+    let text = read(&log.build_log_path().unwrap());
+    assert!(
+        text.contains("FAILED (exit ") && text.contains(") -> deps/m-configure.log"),
+        "{text}"
+    );
+    assert!(read(&log.dir().unwrap().join("timings.tsv")).contains("\tcmake-configure\tm\tfailed"));
+}
+
+#[test]
+fn a_failed_cmake_build_points_at_its_log() {
+    let Some(f) = logged_fixture() else { return };
+    f.write("vendor/m/m.c", "this is not C\n");
+    let logs = tempfile::tempdir().unwrap();
+    let (mut p, log) = logged_project(&f, logs.path());
+    let e = prepare_all(&mut p, Phase::Build, &ProcessExecutor, 2)
+        .unwrap_err()
+        .to_string();
+    let path = log.dir().unwrap().join("deps").join("m-build.log");
+    assert!(e.contains("(full output: "), "{e}");
+    assert!(e.contains(&path.display().to_string()), "{e}");
+    // Whichever stream the generator used, the compiler's words are in the log.
+    assert!(read(&path).contains("m.c"), "{}", read(&path));
+    assert_eq!(log.failed_step_log(), Some(path));
+}
+
+#[test]
+fn without_a_log_a_failure_has_no_pointer_to_one() {
+    let Some(f) = logged_fixture() else { return };
+    f.write("vendor/m/m.c", "this is not C\n");
+    let mut p = f.load_with(&f.invocation(), &ProcessExecutor).unwrap();
+    let e = prepare_all(&mut p, Phase::Build, &ProcessExecutor, 2)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("failed"), "{e}");
+    assert!(!e.contains("full output"), "{e}");
+}
+
+#[test]
+fn the_last_line_of_a_failed_build_is_the_dependency_log() {
+    let Some(f) = logged_fixture() else { return };
+    f.write(
+        "vendor/m/CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.10)\nproject(m C)\nmessage(FATAL_ERROR \"boom\")\n",
+    );
+    let out = f.forge(&["build"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+
+    let logs = f.root.join("build").join("debug").join("logs");
+    let runs: Vec<_> = fs::read_dir(&logs).unwrap().collect();
+    assert_eq!(runs.len(), 1);
+    let run = runs.into_iter().next().unwrap().unwrap().path();
+    let dep_log = run.join("deps").join("m-configure.log");
+    assert!(dep_log.is_file());
+    assert_eq!(
+        stderr.lines().last().unwrap(),
+        format!("note: full output in {}", dep_log.display())
+    );
+    assert!(stderr.contains("(full output: "), "{stderr}");
 }

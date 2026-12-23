@@ -6,6 +6,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
+    sync::Arc,
 };
 
 use crate::{
@@ -212,6 +213,7 @@ fn load_project(
     manifest: &Path,
     args: &Cli,
     exec: &dyn Executor,
+    log: Arc<RunLog>,
 ) -> Result<Project, Box<dyn std::error::Error>> {
     let prepare = needs_dependencies(args.command.as_ref());
     let options = args
@@ -228,6 +230,7 @@ fn load_project(
         options,
         target: args.platform_target.clone(),
         toolchain: args.toolchain.clone(),
+        log: Some(log),
     };
     let project = if prepare {
         Project::load(manifest, &inv, exec)?
@@ -248,13 +251,14 @@ fn load_project(
     Ok(project)
 }
 
-/// An error from a command that has a run log, with the path of its
-/// `build.log`. It shows as the error it holds; [`error_report`] adds the
-/// pointer to the log.
+/// An error from a command that has a run log, with the path of the log that
+/// has the full output: `build.log`, or the log of the dependency step that
+/// failed. It shows as the error it holds; [`error_report`] adds the pointer
+/// to the log.
 #[derive(Debug)]
 pub struct LoggedError {
     error: Box<dyn Error>,
-    build_log: PathBuf,
+    log: PathBuf,
 }
 
 impl fmt::Display for LoggedError {
@@ -280,22 +284,23 @@ fn log_note(path: &Path) -> String {
 pub fn error_report(error: &(dyn Error + 'static)) -> Vec<String> {
     let mut lines = vec![format!("error: {error}")];
     if let Some(logged) = error.downcast_ref::<LoggedError>() {
-        lines.push(log_note(&logged.build_log));
+        lines.push(log_note(&logged.log));
     }
     lines
 }
 
 /// The run log of a command that builds, and the end of its `build.log`.
 struct CommandLog {
-    log: RunLog,
+    log: Arc<RunLog>,
     /// Where the command's progress goes; `Logs:` follows it.
     progress: Stream,
     verbose: bool,
 }
 
 impl CommandLog {
-    /// Starts the log in the project's build directory. The command line,
-    /// profile and platform are the header of `build.log`.
+    /// Attaches the project's log to its build directory, which writes what the
+    /// dependency steps recorded while the project was loaded. The command
+    /// line, profile and platform are the header of `build.log`.
     fn start(project: &Project, progress: Stream, verbose: bool) -> CommandLog {
         let platform = format!(
             "{}-{}",
@@ -304,8 +309,9 @@ impl CommandLog {
         );
         let header = RunHeader::new(command_line_from_args(), &project.profile, platform);
         let build_dir = project.root.join(project.build_dir());
+        project.log.attach(&build_dir, header);
         CommandLog {
-            log: RunLog::start(&build_dir, header),
+            log: project.log.clone(),
             progress,
             verbose,
         }
@@ -319,8 +325,9 @@ impl CommandLog {
     }
 
     /// Ends the log with the result of the command. After a success,
-    /// `--verbose` says where the logs are; an error carries the path of
-    /// `build.log` out to [`error_report`].
+    /// `--verbose` says where the logs are; an error carries the path of the
+    /// log with the full output out to [`error_report`]: that of the dependency
+    /// step that failed, else `build.log`.
     fn finish<T>(&self, result: Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
         match result {
             Ok(value) => {
@@ -334,8 +341,9 @@ impl CommandLog {
             }
             Err(error) => {
                 self.done(&format!("FAILED: {error}"));
-                Err(match self.log.build_log_path() {
-                    Some(build_log) => Box::new(LoggedError { error, build_log }),
+                let log = self.log.failed_step_log().or(self.log.build_log_path());
+                Err(match log {
+                    Some(log) => Box::new(LoggedError { error, log }),
                     None => error,
                 })
             }
@@ -362,7 +370,19 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
         update(&manifest, dep.as_deref())?;
         return Ok(0);
     }
-    let mut project: Project = load_project(&manifest, &args, exec)?;
+    // A command that builds starts its log now, so that the system packages
+    // found while loading are in it; the directory comes once the project
+    // says where the build directory is (`CommandLog::start`).
+    let log = Arc::new(match args.command {
+        Some(
+            Commands::Build { .. }
+            | Commands::Run { .. }
+            | Commands::Test { .. }
+            | Commands::Install { .. },
+        ) => RunLog::pending(),
+        _ => RunLog::disabled(),
+    });
+    let mut project: Project = load_project(&manifest, &args, exec, log)?;
     let printed = print_diagnostics(&project.diagnostics, &project.locations, 0);
 
     match args.command {
@@ -920,6 +940,10 @@ mod tests {
         "[bin.app]\nsources = [\"a.c\"]\n",
     );
 
+    fn no_log() -> Arc<RunLog> {
+        Arc::new(RunLog::disabled())
+    }
+
     fn cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("forge").chain(args.iter().copied())).unwrap()
     }
@@ -938,19 +962,19 @@ mod tests {
         let manifest = root.join("project.toml");
         let level = |p: &Project| p.configured.options["level"].clone();
 
-        let p = load_project(&manifest, &cli(&["--opt", "level=high"]), &Clang).unwrap();
+        let p = load_project(&manifest, &cli(&["--opt", "level=high"]), &Clang, no_log()).unwrap();
         assert_eq!(level(&p).value.to_string(), "high");
         assert_eq!(level(&p).source, OptionSource::Cli);
         let cache = fs::read_to_string(cache_path(&root, None)).unwrap();
         assert!(cache.contains("level = \"high\""), "{cache}");
 
         // no `--opt` this time: the cached value is used
-        let p = load_project(&manifest, &cli(&[]), &Clang).unwrap();
+        let p = load_project(&manifest, &cli(&[]), &Clang, no_log()).unwrap();
         assert_eq!(level(&p).value.to_string(), "high");
         assert_eq!(level(&p).source, OptionSource::Cache);
 
         // a new value replaces the cached one
-        let p = load_project(&manifest, &cli(&["--opt", "level=low"]), &Clang).unwrap();
+        let p = load_project(&manifest, &cli(&["--opt", "level=low"]), &Clang, no_log()).unwrap();
         assert_eq!(level(&p).value.to_string(), "low");
         let cache = fs::read_to_string(cache_path(&root, None)).unwrap();
         assert!(
@@ -966,6 +990,7 @@ mod tests {
             &root.join("project.toml"),
             &cli(&["--opt", "level=medium"]),
             &Clang,
+            no_log(),
         )
         .err()
         .expect("medium is not a value")
@@ -1006,7 +1031,7 @@ mod tests {
         let exec = Recording(Default::default());
         let args = cli(&["compdb"]);
         assert!(matches!(args.command, Some(Commands::Compdb)));
-        let mut p = load_project(&root.join("project.toml"), &args, &exec).unwrap();
+        let mut p = load_project(&root.join("project.toml"), &args, &exec, no_log()).unwrap();
         write_compdb(&mut p, &Clang, 0).unwrap();
 
         for file in [
@@ -1045,7 +1070,13 @@ deps = [\"m\"]
         );
         fs::write(root.join("project.toml"), manifest).unwrap();
         fs::create_dir_all(root.join("vendor/m")).unwrap();
-        let mut p = load_project(&root.join("project.toml"), &cli(&["compdb"]), &Clang).unwrap();
+        let mut p = load_project(
+            &root.join("project.toml"),
+            &cli(&["compdb"]),
+            &Clang,
+            no_log(),
+        )
+        .unwrap();
         write_compdb(&mut p, &Clang, 0).unwrap();
         let infos: Vec<String> = diagnostic_lines(&p.diagnostics, &p.locations, 0)
             .into_iter()
@@ -1061,7 +1092,7 @@ deps = [\"m\"]
         let (_t, root) = project_dir();
         fs::write(root.join("project.toml"), manifest).unwrap();
         fs::create_dir_all(root.join("vendor/m")).unwrap();
-        let p = load_project(&root.join("project.toml"), &cli(&["run"]), &Clang).unwrap();
+        let p = load_project(&root.join("project.toml"), &cli(&["run"]), &Clang, no_log()).unwrap();
         select_bin(&p, name).map(str::to_string)
     }
 
@@ -1159,7 +1190,7 @@ cxx = \"my-c++\"
             tc.to_str().unwrap(),
             "run",
         ]);
-        let p = load_project(&root.join("project.toml"), &a, &Clang).unwrap();
+        let p = load_project(&root.join("project.toml"), &a, &Clang, no_log()).unwrap();
         let e = run_bin(&p, "app", &[]).unwrap_err().to_string();
         assert_eq!(
             e,
@@ -1250,7 +1281,7 @@ cxx = \"my-c++\"
             tc.to_str().unwrap(),
             "test",
         ]);
-        let p = load_project(&root.join("project.toml"), &a, &Clang).unwrap();
+        let p = load_project(&root.join("project.toml"), &a, &Clang, no_log()).unwrap();
         let e = check_runnable(&p, &[]).unwrap_err();
         assert_eq!(
             e,
@@ -1262,9 +1293,15 @@ cxx = \"my-c++\"
         // the host's own platform is fine, spelled out or not
         let host = format!("{}-{}", arch.as_str(), os.as_str());
         let a = cli(&["--target", &host, "test"]);
-        let p = load_project(&root.join("project.toml"), &a, &Clang).unwrap();
+        let p = load_project(&root.join("project.toml"), &a, &Clang, no_log()).unwrap();
         check_runnable(&p, &[]).unwrap();
-        let p = load_project(&root.join("project.toml"), &cli(&["test"]), &Clang).unwrap();
+        let p = load_project(
+            &root.join("project.toml"),
+            &cli(&["test"]),
+            &Clang,
+            no_log(),
+        )
+        .unwrap();
         check_runnable(&p, &[]).unwrap();
     }
 
@@ -1322,7 +1359,7 @@ cxx = \"my-c++\"
     fn install_builds_release_unless_a_profile_is_given() {
         let (_t, root) = project_dir();
         let manifest = root.join("project.toml");
-        let load = |args: &[&str]| load_project(&manifest, &cli(args), &Clang).unwrap();
+        let load = |args: &[&str]| load_project(&manifest, &cli(args), &Clang, no_log()).unwrap();
         assert_eq!(load(&["install"]).profile, "release");
         assert_eq!(load(&["install", "-p", "debug"]).profile, "debug");
         assert_eq!(load(&["-p", "debug", "install"]).profile, "debug");
@@ -1340,7 +1377,7 @@ cxx = \"my-c++\"
     fn install_checks_the_prefix_and_the_targets_before_building() {
         let (_t, root) = project_dir();
         let manifest = root.join("project.toml");
-        let load = |args: &[&str]| load_project(&manifest, &cli(args), &Clang).unwrap();
+        let load = |args: &[&str]| load_project(&manifest, &cli(args), &Clang, no_log()).unwrap();
         let err = |args: &[&str], prefix: Option<&str>, targets: &[&str]| {
             let p = load(args);
             let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
@@ -1409,12 +1446,12 @@ cxx = \"my-c++\"
         fs::write(root.join("project.toml"), manifest).unwrap();
         fs::create_dir_all(root.join("vendor/p")).unwrap();
         let path = root.join("project.toml");
-        let e = load_project(&path, &cli(&["build"]), &Clang)
+        let e = load_project(&path, &cli(&["build"]), &Clang, no_log())
             .err()
             .expect("the library file is missing")
             .to_string();
         assert!(e.contains("dependency.p"), "{e}");
-        load_project(&path, &cli(&["clean"]), &Clang).unwrap();
+        load_project(&path, &cli(&["clean"]), &Clang, no_log()).unwrap();
     }
 
     #[test]
@@ -1424,6 +1461,7 @@ cxx = \"my-c++\"
             &root.join("project.toml"),
             &cli(&["--opt", "level"]),
             &Clang,
+            no_log(),
         )
         .err()
         .expect("no value")
@@ -1462,6 +1500,7 @@ cxx = \"my-c++\"
             &root.join("project.toml"),
             &cli(&["--target", "arm64"]),
             &Clang,
+            no_log(),
         )
         .err()
         .expect("one axis is not a target")
@@ -1483,7 +1522,7 @@ cxx = \"my-c++\"
             "--toolchain",
             root.join("tc.toml").to_str().unwrap(),
         ]);
-        let p = load_project(&root.join("project.toml"), &a, &Clang).unwrap();
+        let p = load_project(&root.join("project.toml"), &a, &Clang, no_log()).unwrap();
         assert_eq!(p.toolchains.c, "my-cc");
         assert_eq!(p.build_dir(), PathBuf::from("build/arm64-macos/debug"));
         assert_eq!(p.build_root(), PathBuf::from("build"));
@@ -1720,5 +1759,96 @@ cxx = \"my-c++\"
         assert!(lines.last().unwrap().ends_with("s, ok)"), "{lines:?}");
         // The install builds release unless told otherwise.
         assert!(lines.contains(&"profile: release".to_string()), "{lines:?}");
+    }
+
+    /// A project loaded with a pending log, the way `run_with` does it.
+    fn loaded_with(root: &Path, log: &Arc<RunLog>) -> Project {
+        let args = pinned(root, &["build"]);
+        load_project(&root.join("project.toml"), &args, &Clang, log.clone()).unwrap()
+    }
+
+    fn probe(name: &str, end: crate::deps::StepEnd) -> crate::deps::Step<'_> {
+        crate::deps::Step {
+            kind: crate::run_log::TimingKind::Probe,
+            name,
+            start_ms: 0,
+            duration: std::time::Duration::from_millis(5),
+            end,
+            output: "$ pkg-config --exists zlib\n",
+        }
+    }
+
+    #[test]
+    fn what_loading_recorded_comes_after_the_header_when_the_log_starts() {
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let project = loaded_with(&root, &log);
+        crate::deps::record_step(&log, &probe("zlib", crate::deps::StepEnd::Ok));
+        assert!(log.dir().is_none(), "no run directory while loading");
+        assert!(!logs_dir(&root, "debug").exists());
+
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+        command.done("ok");
+        let run = only_run(&root, "debug");
+        let lines = lines_of(&run.join("build.log"));
+        let target = lines
+            .iter()
+            .position(|l| l.starts_with("target: "))
+            .unwrap();
+        let step = lines
+            .iter()
+            .position(|l| l.starts_with("== probe zlib ("))
+            .unwrap();
+        let done = lines
+            .iter()
+            .position(|l| l.starts_with("== done ("))
+            .unwrap();
+        assert!(target < step && step < done, "{lines:?}");
+        assert!(run.join("deps").join("zlib-probe.log").is_file());
+    }
+
+    #[test]
+    fn a_log_that_is_never_started_writes_nothing() {
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let _project = loaded_with(&root, &log);
+        crate::deps::record_step(&log, &probe("zlib", crate::deps::StepEnd::Ok));
+        drop(log);
+        assert!(!root.join("build").join("x86_64-linux").exists());
+    }
+
+    #[test]
+    fn a_failed_dependency_step_replaces_build_log_in_the_note() {
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let project = loaded_with(&root, &log);
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+
+        let step = crate::deps::Step {
+            kind: crate::run_log::TimingKind::CmakeBuild,
+            end: crate::deps::StepEnd::Failed(Some(2)),
+            ..probe("glfw", crate::deps::StepEnd::Ok)
+        };
+        let dep_log = crate::deps::record_step(&log, &step).unwrap();
+        let e = command
+            .finish::<()>(Err("dependency.glfw: `cmake --build ...` failed".into()))
+            .unwrap_err();
+        assert_eq!(
+            error_report(e.as_ref()),
+            [
+                "error: dependency.glfw: `cmake --build ...` failed".to_string(),
+                format!("note: full output in {}", dep_log.display())
+            ]
+        );
+        assert_eq!(dep_log.file_name().unwrap(), "glfw-build.log");
+        // `build.log` still tells the whole story.
+        let lines = lines_of(&only_run(&root, "debug").join("build.log"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("FAILED (exit 2)) -> deps/glfw-build.log")),
+            "{lines:?}"
+        );
+        assert!(lines.last().unwrap().contains("FAILED: dependency.glfw"));
     }
 }

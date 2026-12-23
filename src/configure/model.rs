@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::config::{
     Diagnostics,
@@ -17,6 +18,7 @@ use crate::config::{
 use crate::configure::{
     lookup::Alias, merge::Merged, options::ResolvedOption, system_libs::SystemLib,
 };
+use crate::run_log::RunLog;
 
 /// What the command line asked for.
 #[derive(Debug, Clone, Default)]
@@ -28,6 +30,9 @@ pub struct Invocation {
     pub target: Option<String>,
     /// `--toolchain <file>`.
     pub toolchain: Option<PathBuf>,
+    /// The run log of this command, which the dependency steps write to
+    /// (none: they log nothing).
+    pub log: Option<Arc<RunLog>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

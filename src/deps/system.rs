@@ -2,8 +2,10 @@
 //! `pkg-config` or, failing that, `cmake --find-package` (spec 10.1, 10.3).
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Instant,
 };
 
 use crate::{
@@ -13,10 +15,11 @@ use crate::{
         vocab::{Arch, Compiler, Os},
     },
     configure::{model::IncludeDir, system_libs::SystemLib},
-    deps::Prepared,
+    deps::{Prepared, Step, StepEnd, command_line, record_step},
     executor::path_arg,
     platform::gnu_triple,
     project::Project,
+    run_log::TimingKind,
 };
 
 /// What a finder reports, split by kind.
@@ -38,6 +41,11 @@ pub type Env = [(String, String)];
 /// Runs `program args` with `env` added and returns its stdout. Injectable so
 /// the finders can be tested without the tools.
 pub type Runner<'a> = &'a dyn Fn(&str, &[String], &Env) -> Result<String, String>;
+
+/// Like [`Runner`], and what the command printed (stdout, stderr and how it
+/// ended) is also appended to the text it is given, for the probe's log.
+pub type LoggedRunner<'a> =
+    &'a dyn Fn(&str, &[String], &Env, &mut String) -> Result<String, String>;
 
 /// Link options other than `-l`/`-L` that go to the linker as they are. A bare
 /// `-static` is not one: it would make the whole bin static.
@@ -326,7 +334,14 @@ pub fn find_package_for(
 /// The real runner: the program runs with stdin closed, in the temporary
 /// directory (`cmake --find-package` writes a `CMakeFiles` directory into its
 /// working directory), with the variables of `env` added to the environment.
-fn run_process(program: &str, args: &[String], env: &Env) -> Result<String, String> {
+/// What it printed, and how it ended if that was a failure, is appended to
+/// `log`.
+fn run_process(
+    program: &str,
+    args: &[String],
+    env: &Env,
+    log: &mut String,
+) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -334,15 +349,27 @@ fn run_process(program: &str, args: &[String], env: &Env) -> Result<String, Stri
         .stdin(Stdio::null())
         .output()
         .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+            let message = if e.kind() == std::io::ErrorKind::NotFound {
                 format!("{program} is not installed or not on PATH")
             } else {
                 format!("cannot run {program}: {e}")
-            }
+            };
+            log.push_str(&format!("{message}\n"));
+            message
         })?;
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for part in [&stdout, &stderr] {
+        log.push_str(part);
+        if !part.is_empty() && !part.ends_with('\n') {
+            log.push('\n');
+        }
+    }
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        match out.status.code() {
+            Some(code) => log.push_str(&format!("exit status: {code}\n")),
+            None => log.push_str("terminated by a signal\n"),
+        }
         let detail = format!("{}{}", stdout.trim(), stderr.trim());
         return Err(format!("`{program} {}` failed: {detail}", args.join(" ")));
     }
@@ -425,7 +452,20 @@ pub fn to_prepared(
 /// Finds a `system` dependency and adds what was found to its public
 /// settings, where `effective()` carries it to the compile of every consumer
 /// and to the final link of every `bin` that depends on it.
+///
+/// The commands it runs and what they printed go to the run log as the
+/// dependency's probe log (`deps/<name>-probe.log`), with a line in
+/// `build.log` and a `timings.tsv` row.
 pub fn prepare_system(project: &mut Project, unit: usize) -> Result<Prepared, ConfigError> {
+    prepare_system_with(project, unit, &run_process)
+}
+
+/// [`prepare_system`] with the programs run by `run`.
+pub fn prepare_system_with(
+    project: &mut Project,
+    unit: usize,
+    run: LoggedRunner,
+) -> Result<Prepared, ConfigError> {
     let u = &project.configured.units[unit];
     let field = format!("dependency.{}", u.name);
     let name = u.name.clone();
@@ -443,14 +483,39 @@ pub fn prepare_system(project: &mut Project, unit: usize) -> Result<Prepared, Co
         pkg_config: project.toolchains.pkg_config.as_deref(),
         sysroot: project.toolchains.sysroot.as_deref(),
     });
+    // Each command is written as it is run, with what it printed after it.
+    let transcript = RefCell::new(String::new());
+    let logged = |program: &str, args: &[String], env: &Env| {
+        let mut text = transcript.borrow_mut();
+        text.push_str(&command_line(program, args, env));
+        text.push('\n');
+        run(program, args, env, &mut text)
+    };
+    let start_ms = project.log.elapsed_ms();
+    let began = Instant::now();
     let found = find_package_for(
         &find,
         cross.as_ref(),
-        &run_process,
+        &logged,
         &|path| path.is_file(),
         &|key| std::env::var(key).ok().filter(|v| !v.is_empty()),
-    )
-    .map_err(|message| ConfigError::at_key(&field, "find", message))?;
+    );
+    record_step(
+        &project.log,
+        &Step {
+            kind: TimingKind::Probe,
+            name: &name,
+            start_ms,
+            duration: began.elapsed(),
+            end: if found.is_ok() {
+                StepEnd::Ok
+            } else {
+                StepEnd::Failed(None)
+            },
+            output: &transcript.borrow(),
+        },
+    );
+    let found = found.map_err(|message| ConfigError::at_key(&field, "find", message))?;
     let msvc = matches!(
         project.platform.compiler,
         Compiler::Msvc | Compiler::ClangCl
@@ -487,6 +552,17 @@ pub fn prepare_system(project: &mut Project, unit: usize) -> Result<Prepared, Co
 mod tests {
     use super::*;
     use crate::config::vocab::{Arch, Os};
+
+    #[test]
+    fn a_program_that_cannot_run_says_so_in_the_log_and_the_error() {
+        let mut log = String::new();
+        let e = run_process("forge-no-such-program-xyz", &[], &[], &mut log).unwrap_err();
+        assert_eq!(
+            e,
+            "forge-no-such-program-xyz is not installed or not on PATH"
+        );
+        assert_eq!(log, format!("{e}\n"));
+    }
 
     #[test]
     fn splits_pkg_config_output() {

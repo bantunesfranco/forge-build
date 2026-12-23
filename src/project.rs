@@ -4,6 +4,7 @@
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
@@ -31,6 +32,7 @@ use crate::{
         Toolchains, check_combination, cross_compile_warning, detect_compiler, host_os_arch,
         load_toolchains, parse_target,
     },
+    run_log::RunLog,
 };
 
 /// A validated, configured project: one build target per lib and bin, each
@@ -52,6 +54,9 @@ pub struct Project {
     pub diagnostics: Diagnostics,
     /// Where the manifest's tables and keys are, for messages about them.
     pub locations: Locations,
+    /// The run log of the command, which the dependency steps write to. A
+    /// log that is off when the command has none.
+    pub log: Arc<RunLog>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +293,10 @@ impl Project {
             prepared: BTreeMap::new(),
             diagnostics,
             locations: m.locations.clone(),
+            log: inv
+                .log
+                .clone()
+                .unwrap_or_else(|| Arc::new(RunLog::disabled())),
         };
         if prepare {
             project.note_unused_dependencies();
