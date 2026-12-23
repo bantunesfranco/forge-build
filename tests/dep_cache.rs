@@ -394,7 +394,10 @@ fn each_input_of_the_key_invalidates_the_result() {
     ] {
         let w = World::new();
         w.run().prepared.unwrap();
-        w.set_var(var, "/somewhere/else");
+        // Absolute on every host: a relative search directory makes a
+        // result uncacheable.
+        let elsewhere = w.dir.path().join("somewhere-else");
+        w.set_var(var, elsewhere.to_str().unwrap());
         let again = w.run();
         assert!(!again.ran.is_empty(), "{var}");
         assert_eq!(
