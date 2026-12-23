@@ -193,13 +193,12 @@ const BIN_SCALARS: &[&str] = &[
     "output",
     "subsystem",
 ];
-/// A test table takes every `bin` key, and these.
+/// A test table takes every `bin` key except `output`, and these.
 const TEST_LISTS_NOVIS: &[&str] = &["sources", "features", "programs", "labels", "args"];
 const TEST_SCALARS: &[&str] = &[
     "warnings",
     "warnings_as_errors",
     "opt",
-    "output",
     "subsystem",
     "timeout",
 ];
@@ -597,6 +596,23 @@ fn parse_test(
     scope: TestScope,
     body: &toml::Table,
 ) -> Result<TestDecl, ConfigError> {
+    // `output` is a `bin` key that does not apply: the program names come from
+    // the table and its files.
+    if let Some(raw) = body.keys().find(|k| {
+        k.strip_prefix("remove.")
+            .unwrap_or(k)
+            .split('.')
+            .next()
+            .is_some_and(|n| n == "output")
+    }) {
+        return Err(ConfigError::at_key(
+            &origin,
+            raw,
+            format!(
+                "`{raw}` is not allowed on a test table: its programs are named after the table and their files (`{name}`, or `{name}/<file name>` for `programs`)"
+            ),
+        ));
+    }
     let entries = parse_entries(&origin, body, &TEST_RULES)?;
     let mut timeouts = Vec::new();
     for e in &entries {
@@ -1707,7 +1723,6 @@ sources = ["tests/smoke.cpp"]
             "opt.windows = \"none\"\n",
             "warnings = \"high\"\n",
             "warnings_as_errors = true\n",
-            "output = \"o\"\n",
             "subsystem = \"console\"\n",
             "programs.linux = [\"p.c\"]\n",
             "labels.windows = [\"l\"]\n",
@@ -1715,13 +1730,24 @@ sources = ["tests/smoke.cpp"]
             "timeout.linux = \"5s\"\n",
         ))
         .unwrap();
-        assert_eq!(x.tests["t"].settings.entries.len(), 21);
+        assert_eq!(x.tests["t"].settings.entries.len(), 20);
         // Same suffix rules as a bin: a plain-only key takes no condition.
         assert!(err("[test.t]\nroot.windows = \"a\"\n").contains("condition"));
         assert!(err("[test.t]\ntimeout.public = \"1s\"\n").contains("visibility"));
         assert!(err("[test.t]\nlabels.public = [\"a\"]\n").contains("visibility"));
         assert!(err("[test.t]\ndefines.windows.arm64 = []\n").contains("one condition"));
         assert!(err("[test.t]\nkind = \"shared\"\n").contains("unknown key `kind`"));
+        // `output` is a `bin` key that tests do not take.
+        for key in ["output", "output.windows", "remove.output"] {
+            let e = err(&format!("[test.t]\n{key} = \"o\"\n"));
+            assert!(
+                e.contains("test.t")
+                    && e.contains(&format!("`{key}` is not allowed on a test table")),
+                "{key}: {e}"
+            );
+        }
+        let e = err("[lib.l]\nsources = [\"a\"]\n[lib.l.test.u]\noutput = \"o\"\n");
+        assert!(e.contains("is not allowed on a test table"), "{e}");
         assert!(err("[test.t]\nbogus = 1\n").contains("test.t: unknown key `bogus`"));
         // `programs`, `labels`, `args` and `timeout` belong to tests only.
         for key in [

@@ -16,14 +16,16 @@ use crate::config::{
     key::Visibility,
     schema::{Manifest, Table, TestScope},
     types::{Opt, parse_duration},
+    vocab::Os,
 };
 use crate::discover::{check_patterns, discover_globs};
 
 use super::merge::{Layer, Sourced};
 use super::model::{ProfileScalars, TestProgram, TestUnit, Unit, UnitKind};
 use super::{
-    Cx, PathCx, check_output, ensure_ndebug, invalid, root_relative, scalar_bool, scalar_enum,
-    scalar_string, strings, unit_deps, unit_origin, want_str,
+    Cx, LOGICAL, PathCx, ensure_ndebug, exe_dependency_message, invalid,
+    logical_dependency_message, root_relative, scalar_bool, scalar_enum, scalar_string, strings,
+    unit_deps, unit_origin, unknown_dependency_message, want_str,
 };
 
 /// A scoped test already has full access to its library.
@@ -44,6 +46,7 @@ pub(super) fn configure_tests(
     shared_removals: &mut BTreeMap<(String, String, String), bool>,
 ) -> Result<Vec<TestUnit>, ConfigError> {
     let mut tests = Vec::new();
+    let mut program_names: HashMap<String, (String, String)> = HashMap::new();
     for (name, decl) in &m.tests {
         let origin = &decl.settings.origin;
         let mut layers = vec![Layer {
@@ -185,6 +188,18 @@ pub(super) fn configure_tests(
             .map_err(|message| error_at(outer_key, "sources", message))?;
         check_patterns("programs", root, &base, &program_patterns, &program_files)
             .map_err(|message| error_at(program_key, "programs", message))?;
+        // Without this the table would silently become one sources-only program.
+        if program_files.is_empty() && !program_patterns.is_empty() {
+            return Err(error_at(
+                program_key,
+                "programs",
+                format!(
+                    "`programs` of test {name} matches no files ({}; relative to {})",
+                    program_patterns.join(", "),
+                    root_relative(root, &base).display()
+                ),
+            ));
+        }
 
         if let Some(file) = program_files.iter().find(|f| shared.contains(f)) {
             return Err(error_at(
@@ -203,7 +218,7 @@ pub(super) fn configure_tests(
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if let Some(first) = stems.insert(stem.clone(), file) {
+            if let Some(first) = stems.insert(output_key(&stem, cx.platform.os), file) {
                 return Err(error_at(
                     program_key,
                     "programs",
@@ -289,14 +304,29 @@ pub(super) fn configure_tests(
             warnings: scalar_enum(&merged, "warnings")?,
             warnings_as_errors: scalar_bool(&merged, "warnings_as_errors")?.unwrap_or(false),
             opt: scalar_enum::<Opt>(&merged, "opt")?,
-            output: match merged.scalar("output") {
-                Some(s) => check_output(s, want_str(s)?.to_string())?,
-                None => name.clone(),
-            },
+            // Test tables take no `output`: programs are named by the table.
+            output: name.clone(),
             subsystem: scalar_enum(&merged, "subsystem")?,
             dep: None,
             merged,
         };
+        // Programs of different tables can name one file too (`Smoke` and
+        // `smoke` on Windows).
+        for program in &programs {
+            if let Some(other) = program_names.insert(
+                output_key(&program.name, cx.platform.os),
+                (name.clone(), program.name.clone()),
+            ) {
+                return Err(ConfigError::at_key(
+                    origin,
+                    "programs",
+                    format!(
+                        "program `{}` of test {name} and program `{}` of test {} would be the same file on Windows (file names ignore case); rename one",
+                        program.name, other.1, other.0
+                    ),
+                ));
+            }
+        }
         tests.push(TestUnit {
             name: name.clone(),
             origin: origin.clone(),
@@ -312,6 +342,15 @@ pub(super) fn configure_tests(
     Ok(tests)
 }
 
+/// A program's file name as the file system compares it: Windows ignores case.
+fn output_key(name: &str, os: Os) -> String {
+    if os == Os::Windows {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
 /// A scoped test links its library's objects, so the library must not come in a
 /// second way, through a dependency of the test (spec "Full access").
 pub(super) fn check_tests(units: &[Unit], tests: &[TestUnit]) -> Result<(), ConfigError> {
@@ -320,6 +359,37 @@ pub(super) fn check_tests(units: &[Unit], tests: &[TestUnit]) -> Result<(), Conf
         .enumerate()
         .map(|(i, u)| (u.name.as_str(), i))
         .collect();
+    // The names a lookup (`${option.dep}`) produced were not validated with
+    // the literal ones.
+    for t in tests {
+        let origin = &t.origin;
+        for (dep, _) in &t.unit.deps {
+            match index.get(dep.as_str()) {
+                Some(&i) if units[i].kind == UnitKind::Bin => {
+                    return Err(ConfigError::at_key(
+                        origin,
+                        "deps",
+                        exe_dependency_message(dep),
+                    ));
+                }
+                Some(_) => {}
+                None if LOGICAL.contains(&dep.as_str()) => {
+                    return Err(ConfigError::at_key(
+                        origin,
+                        "deps",
+                        logical_dependency_message(dep),
+                    ));
+                }
+                None => {
+                    return Err(ConfigError::at_key(
+                        origin,
+                        "deps",
+                        unknown_dependency_message(dep),
+                    ));
+                }
+            }
+        }
+    }
     for t in tests {
         let (Some(lib), Some(lib_unit)) = (&t.lib, t.lib_unit) else {
             continue;
@@ -629,6 +699,89 @@ sources = [\"tests/common.cpp\"]
         .unwrap();
         assert_eq!(c.tests[0].labels, vec!["a", "w"]);
         assert_eq!(c.tests[0].args, vec!["-x", "-w"]);
+    }
+
+    #[test]
+    fn programs_that_match_no_file_are_an_error_not_a_sources_only_program() {
+        let e = err(
+            "[test.t]\nsources = [\"harness.cpp\"]\nprograms = [\"missing/*.cpp\"]\n",
+            &["harness.cpp"],
+        );
+        assert!(
+            e.starts_with("test.t: ")
+                && e.contains("`programs` of test t matches no files")
+                && e.contains("missing/*.cpp"),
+            "{e}"
+        );
+        // No active `programs` is the sources-only table, and a `programs`
+        // for another platform is not active.
+        let c = cfg("[test.t]\nsources = [\"harness.cpp\"]\n", &["harness.cpp"]);
+        assert_eq!(programs(test(&c, "t")), vec![("t", None)]);
+        let c = cfg(
+            "[test.t]\nsources = [\"harness.cpp\"]\nprograms.macos = [\"missing/*.cpp\"]\n",
+            &["harness.cpp"],
+        );
+        assert_eq!(programs(test(&c, "t")), vec![("t", None)]);
+    }
+
+    #[test]
+    fn deps_from_a_lookup_are_validated_for_every_test() {
+        let src = |dep: &str, extra: &str| {
+            format!(
+                "[option.dep]\ntype = \"string\"\ndefault = \"{dep}\"\n[lib.core]\nsources = [\"core.cpp\"]\n[bin.app]\nsources = [\"app.cpp\"]\n[test.other]\nsources = [\"o.cpp\"]\n{extra}[test.t]\nsources = [\"t.cpp\"]\ndeps = [\"${{option.dep}}\"]\n"
+            )
+        };
+        let files = ["core.cpp", "app.cpp", "o.cpp", "t.cpp"];
+        let e = err(&src("missing", ""), &files);
+        assert!(
+            e.starts_with("test.t: ") && e.contains("unknown dependency `missing`"),
+            "{e}"
+        );
+        let e = err(&src("app", ""), &files);
+        assert!(e.contains("cannot depend on an executable `app`"), "{e}");
+        // A test is not a dependency either.
+        let e = err(&src("other", ""), &files);
+        assert!(e.contains("unknown dependency `other`"), "{e}");
+        let e = err(&src("math", ""), &files);
+        assert!(e.contains("is a system library"), "{e}");
+        // A scoped test too.
+        let scoped = format!(
+            "{ENGINE}[option.dep]\ntype = \"string\"\ndefault = \"missing\"\n[lib.engine.test.unit]\nsources = [\"engine/t.cpp\"]\ndeps = [\"${{option.dep}}\"]\n"
+        );
+        let e = err(&scoped, &["engine/src/a.cpp", "engine/t.cpp"]);
+        assert!(
+            e.starts_with("lib.engine.test.unit: ") && e.contains("unknown dependency `missing`"),
+            "{e}"
+        );
+        // A library is fine.
+        let c = cfg(&src("core", ""), &files);
+        assert_eq!(test(&c, "t").unit.deps.len(), 1);
+    }
+
+    #[test]
+    fn program_names_that_differ_only_in_case_collide_on_windows_only() {
+        let same_table = "[test.t]\nprograms = [\"a/*.cpp\", \"b/*.cpp\"]\n";
+        let files = ["a/Smoke.cpp", "b/smoke.cpp"];
+        let e = run(same_table, &files, WINDOWS).unwrap_err().to_string();
+        assert!(
+            e.starts_with("test.t: ") && e.contains("have the same name"),
+            "{e}"
+        );
+        let c = cfg(same_table, &files);
+        assert_eq!(c.tests[0].programs.len(), 2);
+
+        // Two tables: `Smoke` and `smoke` are one file on Windows.
+        let tables = "[test.Smoke]\nsources = [\"a.cpp\"]\n[test.smoke]\nsources = [\"b.cpp\"]\n";
+        let e = run(tables, &["a.cpp", "b.cpp"], WINDOWS)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("would be the same file on Windows")
+                && e.contains("`Smoke`")
+                && e.contains("`smoke`"),
+            "{e}"
+        );
+        assert_eq!(cfg(tables, &["a.cpp", "b.cpp"]).tests.len(), 2);
     }
 
     #[test]

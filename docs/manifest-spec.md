@@ -420,7 +420,7 @@ timeout         = "2m"
 timeout.windows = "4m"
 ```
 
-**Keys.** A test table accepts every `bin` key (6.1) and these:
+**Keys.** A test table accepts every `bin` key (6.1) except `output` (program names come from the table and its files, so `output` is an error on a test) and these:
 
 | Key        | Type                 | Visibility | Description                                                                                                   |
 | ---------- | -------------------- | ---------- | ------------------------------------------------------------------------------------------------------------- |
@@ -441,7 +441,7 @@ handled as on a `bin`. Nothing may list a test in `deps`.
   of `sources`. Files in `sources` are compiled once per table, not once per
   program. A file may not match both globs, and two `programs` files with the
   same stem in one table are an error.
-- A table needs `sources` or `programs` that match at least one file.
+- A table needs `sources` or `programs` that match at least one file, and `programs` that is set must match a file (a table with only `sources` is one program). On Windows, program names that differ only in case are the same file and an error.
 - A top-level table is named `<name>` (`scenes`) and its programs
   `<name>/<stem>` (`scenes/loader`). A scoped table is `<lib>/<name>`
   (`engine/unit`) and its programs `<lib>/<name>/<stem>` (`engine/unit/pool`),

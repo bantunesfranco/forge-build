@@ -214,7 +214,7 @@ timeout = "2m"
 ```
 
 A scoped test links the library's object files, so it reaches internal functions even
-when the library is shared. Both kinds take every `bin` key and `programs`, `labels`,
+when the library is shared. Both kinds take every `bin` key except `output`, and `programs`, `labels`,
 `args` and `timeout`. `forge build` skips tests unless you name one. Programs are
 written to `build/<profile>/test/<name>`. A file that is both a test source and a
 `lib` or `bin` source is an error. The [specification](docs/manifest-spec.md) (6.6) has
