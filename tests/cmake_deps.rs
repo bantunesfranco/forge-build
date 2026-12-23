@@ -909,6 +909,13 @@ fn an_edit_to_the_checkout_builds_again() {
     let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
     assert!(cached(&run_texts(&log).0));
 
+    // The same file edited once more: it is modified before and after.
+    fs::write(&source, "#include <m.h>\nint m_value(void) { return 4; }\n").unwrap();
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(built(&run_texts(&log).0));
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(cached(&run_texts(&log).0));
+
     // A new file, and then its removal.
     fs::write(source.with_file_name("extra.c"), "").unwrap();
     let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);

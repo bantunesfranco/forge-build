@@ -383,8 +383,9 @@ for a reused result unless you pass `--verbose`.
   names no file to check or whose `.pc` files and search directories cannot be listed.
 - **`cmake` from `git`.** The configure step is skipped when its settings are the
   same, as before. `cmake --build` is skipped as well when the configuration, the
-  compiler and the state of the checkout (`git status --porcelain`, so a file edited,
-  added or deleted in `build/deps/<name>/source` builds again) are the same and the
+  compiler and the state of the checkout (what `git status` lists and the content of
+  the changes and of the untracked files, so a file edited, added or deleted in
+  `build/deps/<name>/source` builds again) are the same and the
   files forge read after the last build (CMake's File API reply and the exposed
   libraries) still have the same content. forge still reads the reply, so the exposed
   targets are the same as after a full build. Files changed or deleted by hand inside
