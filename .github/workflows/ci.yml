@@ -65,6 +65,22 @@ jobs:
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
+      # The runner's MSVC STL can need a newer clang than C:\Program Files\LLVM
+      # has (STL1000). Prefer the clang that ships with Visual Studio, which
+      # matches its STL; otherwise upgrade LLVM. msvc-dev-cmd exports Path, so
+      # set Path itself (GITHUB_PATH does not reach Git Bash steps).
+      - if: runner.os == 'Windows'
+        name: Clang matching the MSVC STL
+        run: |
+          function Get-ClangMajor($exe) { if (Test-Path $exe) { [int]((& $exe --version | Select-Object -First 1) -replace '.*version (\d+).*','$1') } else { 0 } }
+          $vs = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'
+          if ((Get-ClangMajor "$vs\clang.exe") -ge 22) {
+            "Path=$vs;$env:Path" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } elseif ((Get-ClangMajor 'C:\Program Files\LLVM\bin\clang.exe') -lt 22) {
+            choco upgrade llvm -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
       - name: Tool versions
         shell: bash
         run: |
@@ -121,6 +137,22 @@ jobs:
 
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
+
+      # The runner's MSVC STL can need a newer clang than C:\Program Files\LLVM
+      # has (STL1000). Prefer the clang that ships with Visual Studio, which
+      # matches its STL; otherwise upgrade LLVM. msvc-dev-cmd exports Path, so
+      # set Path itself (GITHUB_PATH does not reach Git Bash steps).
+      - if: runner.os == 'Windows'
+        name: Clang matching the MSVC STL
+        run: |
+          function Get-ClangMajor($exe) { if (Test-Path $exe) { [int]((& $exe --version | Select-Object -First 1) -replace '.*version (\d+).*','$1') } else { 0 } }
+          $vs = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'
+          if ((Get-ClangMajor "$vs\clang.exe") -ge 22) {
+            "Path=$vs;$env:Path" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } elseif ((Get-ClangMajor 'C:\Program Files\LLVM\bin\clang.exe') -lt 22) {
+            choco upgrade llvm -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
 
       # On Windows, clang-cl's LTO (release profile) archives with llvm-lib and
       # links with lld; clang always archives with llvm-ar.
