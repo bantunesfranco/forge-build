@@ -18,8 +18,11 @@ use crate::{
         vocab::{Compiler, Os, Platform},
     },
     configure::model::{Configured, IncludeDir, Settings},
+    database::{FileState, file_state},
     deps::{
-        Prepared, Step, StepEnd, command_line, git, record_step,
+        Prepared, Step, StepEnd,
+        cache::{CmakeEntry, DepCache, Input, input},
+        command_line, git, record_cached, record_step,
         system::{shell_words, split_tokens, to_prepared},
     },
     executor::path_arg,
@@ -212,7 +215,7 @@ pub fn archiver_args(
 
 /// The file that running `program` would start: a path as given, or the first
 /// match on `PATH` (with `.exe` on Windows).
-fn find_program(program: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(program: &str) -> Option<PathBuf> {
     let path = Path::new(program);
     if path.components().count() > 1 {
         return std::path::absolute(path).ok().filter(|p| p.is_file());
@@ -821,7 +824,9 @@ fn reset_configuration(build: &Path) -> std::io::Result<()> {
 /// Each `cmake` step that runs is recorded in `log`: its output in
 /// `deps/<name>-configure.log` or `-build.log`, a line in `build.log` and a
 /// `timings.tsv` row. A configure that is skipped because nothing changed is
-/// not.
+/// not. The build of a `git` dependency is skipped too when `cache` has its
+/// last build and nothing it depends on changed (a `cached` line and row); a
+/// `path` dependency always builds, because only CMake knows its sources.
 ///
 /// With `jobs` of `None` nothing is run and nothing is written: the result is
 /// read from the build directory of an earlier build, and is `None` when there
@@ -836,6 +841,7 @@ pub fn build_cmake(
     jobs: Option<usize>,
     diags: &mut Diagnostics,
     log: &RunLog,
+    cache: &mut DepCache,
 ) -> Result<Option<Prepared>, String> {
     let u = &c.units[unit];
     let dep = u.dep.as_ref().ok_or("not a dependency")?;
@@ -929,21 +935,32 @@ pub fn build_cmake(
         std::fs::write(&stamp_file, &stamp).map_err(|e| io("write", &stamp_file, e))?;
     }
 
-    cmake_step(
-        TimingKind::CmakeBuild,
-        &u.name,
-        &[
-            "--build".to_string(),
-            path_arg(&build),
-            "--config".to_string(),
-            build_type.to_string(),
-            "--parallel".to_string(),
-            jobs.max(1).to_string(),
-        ],
-        log,
-    )?;
+    // Only a `git` dependency's build can be skipped: its sources are its
+    // locked commit, which the stamp names.
+    let git = matches!(dep.source, DepSource::Git { .. });
+    let reuse = git && {
+        let inputs = build_inputs(&stamp, cache.identity(), &build);
+        cache.reuse_cmake(&u.name, &inputs, root, !up_to_date)
+    };
+    if reuse {
+        record_cached(log, TimingKind::CmakeBuild, &u.name);
+    } else {
+        cmake_step(
+            TimingKind::CmakeBuild,
+            &u.name,
+            &[
+                "--build".to_string(),
+                path_arg(&build),
+                "--config".to_string(),
+                build_type.to_string(),
+                "--parallel".to_string(),
+                jobs.max(1).to_string(),
+            ],
+            log,
+        )?;
+    }
 
-    read_prepared(
+    let prepared = read_prepared(
         c,
         root,
         &rel_build,
@@ -952,7 +969,53 @@ pub fn build_cmake(
         probe.is_some(),
         diags,
         false,
-    )
+    )?;
+    if git
+        && !reuse
+        && let Some(prepared) = &prepared
+        && let Some(entry) = build_entry(&stamp, cache.identity(), root, &rel_build, prepared)
+    {
+        cache.record_cmake(&u.name, entry);
+    }
+    Ok(prepared)
+}
+
+/// What a recorded build depends on: the configure stamp, the compilers
+/// (`identity`) and the File API reply that is in `build` (its newest index).
+fn build_inputs(stamp: &str, identity: &str, build: &Path) -> Vec<Input> {
+    let reply = newest_index(&build.join(REPLY_DIR))
+        .and_then(|index| index.file_name().map(|n| n.to_string_lossy().into_owned()));
+    vec![
+        input("configuration", Some(stamp.to_string())),
+        input("compiler", Some(identity.to_string())),
+        input("reply", reply),
+    ]
+}
+
+/// The record of a build that just succeeded: its inputs and the content of
+/// the files forge read from it, the reply index and the exposed libraries.
+/// `None` when a file cannot be found or read (nothing is then recorded).
+fn build_entry(
+    stamp: &str,
+    identity: &str,
+    root: &Path,
+    rel_build: &Path,
+    prepared: &Prepared,
+) -> Option<CmakeEntry> {
+    let build = root.join(rel_build);
+    let index = newest_index(&build.join(REPLY_DIR))?;
+    let rel_index = PathBuf::from(slashed(&rel_build.join(REPLY_DIR).join(index.file_name()?)));
+    let mut files = Vec::new();
+    for rel in std::iter::once(&rel_index).chain(&prepared.lib_files) {
+        match file_state(&root.join(rel)) {
+            Ok(state @ FileState::Present(_)) => files.push((rel.clone(), state)),
+            _ => return None,
+        }
+    }
+    Some(CmakeEntry {
+        inputs: build_inputs(stamp, identity, &build),
+        files,
+    })
 }
 
 /// What the built dependency exposes, read from its File API reply. With

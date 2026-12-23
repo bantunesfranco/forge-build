@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::{
+    build::Stream,
     config::{
         self, ConfigError, Diagnostics,
         flat::Locations,
@@ -57,6 +58,10 @@ pub struct Project {
     /// The run log of the command, which the dependency steps write to. A
     /// log that is off when the command has none.
     pub log: Arc<RunLog>,
+    /// `--refresh-deps`: the dependency cache is not used this time.
+    pub refresh_deps: bool,
+    /// Where the dependency cache says why it reused a result or not.
+    pub verbose: Option<Stream>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +302,8 @@ impl Project {
                 .log
                 .clone()
                 .unwrap_or_else(|| Arc::new(RunLog::disabled())),
+            refresh_deps: inv.refresh_deps,
+            verbose: inv.verbose,
         };
         if prepare {
             project.note_unused_dependencies();

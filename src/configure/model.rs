@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::build::Stream;
 use crate::config::{
     Diagnostics,
     key::Visibility,
@@ -33,6 +34,11 @@ pub struct Invocation {
     /// The run log of this command, which the dependency steps write to
     /// (none: they log nothing).
     pub log: Option<Arc<RunLog>>,
+    /// `--refresh-deps`: ignore the dependency cache this time.
+    pub refresh_deps: bool,
+    /// Where `--verbose` says why a dependency's result was reused or not
+    /// (none: nowhere).
+    pub verbose: Option<Stream>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,5 +1,6 @@
 //! Dependency preparation per kind (spec 10).
 
+pub mod cache;
 pub mod cmake;
 pub mod git;
 pub mod local;
@@ -20,10 +21,12 @@ use crate::{
     },
     configure::model::{Configured, IncludeDir, Settings, UnitKind, reachable, test_roots},
     executor::Executor,
+    fingerprint::compiler_identity,
     project::Project,
     run_log::{RunLog, TimingKind, TimingResult, TimingRow},
 };
 
+use cache::DepCache;
 use cmake::build_cmake;
 use git::{checkout, pin};
 use local::prepare_local;
@@ -80,14 +83,18 @@ pub(crate) struct Step<'a> {
     pub output: &'a str,
 }
 
+/// What `build.log` calls a kind of step, and the suffix of its log file.
+fn step_names(kind: TimingKind) -> (&'static str, &'static str) {
+    match kind {
+        TimingKind::CmakeConfigure => ("cmake configure", "configure"),
+        TimingKind::CmakeBuild => ("cmake build", "build"),
+        _ => ("probe", "probe"),
+    }
+}
+
 impl Step<'_> {
-    /// What `build.log` calls the step, and the suffix of its log file.
     fn names(&self) -> (&'static str, &'static str) {
-        match self.kind {
-            TimingKind::CmakeConfigure => ("cmake configure", "configure"),
-            TimingKind::CmakeBuild => ("cmake build", "build"),
-            _ => ("probe", "probe"),
-        }
+        step_names(self.kind)
     }
 
     /// The `build.log` line:
@@ -132,6 +139,21 @@ pub(crate) fn record_step(log: &RunLog, step: &Step) -> Option<PathBuf> {
         log.note_failed_step(path.clone());
     }
     path
+}
+
+/// Records a step that was not run because its result was reused: a
+/// `build.log` line, and a `timings.tsv` row that took no time. There is no
+/// log file of the step.
+pub(crate) fn record_cached(log: &RunLog, kind: TimingKind, name: &str) {
+    let (label, _) = step_names(kind);
+    log.entry(&format!("== {label} {name} (cached)"));
+    log.timing(TimingRow {
+        start_ms: log.elapsed_ms(),
+        duration_ms: 0,
+        kind,
+        name: name.to_string(),
+        result: TimingResult::Cached,
+    });
 }
 
 /// A command as the dependency logs show it: `$`, the variables set for it,
@@ -189,10 +211,14 @@ pub fn reached(c: &Configured) -> BTreeSet<usize> {
 /// `Phase::Reuse` does the same from the build directory of an earlier build,
 /// without running CMake, and leaves the dependency `not_built` if there is
 /// none or its configuration changed.
+///
+/// What the probes and builds found is kept in the build directory's
+/// `deps.db` (see [`cache`]): a result is reused while everything it depends
+/// on is as it was, unless `Project::refresh_deps` is set.
 pub fn prepare_all(
     project: &mut Project,
     phase: Phase,
-    _exec: &dyn Executor,
+    exec: &dyn Executor,
     jobs: usize,
 ) -> Result<(), ConfigError> {
     let reached = reached(&project.configured);
@@ -220,13 +246,55 @@ pub fn prepare_all(
 
     fetch_git(project, &pending)?;
 
-    for unit in pending {
+    // The dependency cache is for the probes and the builds; the compilers'
+    // identity is asked once for all of them.
+    let uses_cache = pending
+        .iter()
+        .any(|&unit| match project.configured.units[unit].kind {
+            UnitKind::Dep(DepKind::System) => true,
+            UnitKind::Dep(DepKind::Cmake) => phase == Phase::Build,
+            _ => false,
+        });
+    let mut cache = if uses_cache {
+        DepCache::open(project, compilers_identity(project, exec))
+    } else {
+        DepCache::unused()
+    };
+    let result = prepare_pending(project, phase, jobs, &pending, &mut cache);
+    cache.save();
+    result
+}
+
+/// What the compilers are: the identity of the C program and, if it is
+/// another one, of the C++ program.
+fn compilers_identity(project: &Project, exec: &dyn Executor) -> String {
+    let toolchains = &project.toolchains;
+    let mut programs = vec![toolchains.c.as_str()];
+    if toolchains.cxx != toolchains.c {
+        programs.push(&toolchains.cxx);
+    }
+    programs
+        .iter()
+        .map(|program| compiler_identity(exec, program, &project.root))
+        .collect::<Vec<_>>()
+        .join("\n--\n")
+}
+
+/// Prepares the `pending` units in order.
+fn prepare_pending(
+    project: &mut Project,
+    phase: Phase,
+    jobs: usize,
+    pending: &[usize],
+    cache: &mut DepCache,
+) -> Result<(), ConfigError> {
+    for &unit in pending {
         let kind = project.configured.units[unit].kind;
         if kind == UnitKind::Dep(DepKind::Cmake) {
-            let prepared = prepare_cmake(project, phase, unit, jobs)?;
+            let prepared = prepare_cmake(project, phase, unit, jobs, cache)?;
             project.prepared.insert(unit, prepared);
         } else if kind == UnitKind::Dep(DepKind::System) {
-            let prepared = prepare_system(project, unit)?;
+            let prepared = prepare_system(project, unit, cache)?;
             project.prepared.insert(unit, prepared);
         } else if let Some(prepared) = prepare_local(&mut project.configured, &project.root, unit)?
         {
@@ -243,9 +311,11 @@ fn prepare_cmake(
     phase: Phase,
     unit: usize,
     jobs: usize,
+    cache: &mut DepCache,
 ) -> Result<Prepared, ConfigError> {
     let u = &project.configured.units[unit];
     let field = format!("dependency.{}", u.name);
+    let name = u.name.clone();
     if u.dep.as_ref().is_none_or(|d| d.expose.is_empty()) {
         return Err(ConfigError::invalid(
             field,
@@ -268,8 +338,13 @@ fn prepare_cmake(
         (phase == Phase::Build).then_some(jobs),
         &mut project.diagnostics,
         &project.log,
+        cache,
     )
-    .map_err(|message| ConfigError::invalid(field, message))?;
+    .map_err(|message| {
+        // A failed build is not a result to keep.
+        cache.forget_cmake(&name);
+        ConfigError::invalid(field, message)
+    })?;
     let Some(prepared) = prepared else {
         return Ok(not_built);
     };

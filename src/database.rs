@@ -101,12 +101,7 @@ impl Database {
         }
         let bytes = postcard::to_allocvec(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, path)?;
+        write_atomic(path, &bytes)?;
 
         // FORGE_DEBUG_DB=1 also writes a readable copy next to the real file.
         if std::env::var_os("FORGE_DEBUG_DB").is_some() {
@@ -118,6 +113,16 @@ impl Database {
         }
         Ok(())
     }
+}
+
+/// Writes `bytes` to a temporary file next to `path`, then renames it over
+/// `path`, so an interrupted write never leaves a half-written file behind.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
 }
 
 /// Hashes the raw bytes of a file. Absent files are `Missing`, which is

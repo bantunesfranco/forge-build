@@ -8,8 +8,8 @@ use common::{Fixture, compile_args_of, exe, jobs};
 use forge_build::{
     build::build,
     configure::model::Invocation,
-    deps::{Phase, prepare_all},
-    executor::ProcessExecutor,
+    deps::{Phase, cache::DepsDb, prepare_all},
+    executor::{CommandSpec, Executor, Outcome, ProcessExecutor},
     graph::Graph,
     project::Project,
     run_log::{RunHeader, RunLog},
@@ -648,4 +648,416 @@ fn the_last_line_of_a_failed_build_is_the_dependency_log() {
         format!("note: full output in {}", dep_log.display())
     );
     assert!(stderr.contains("(full output: "), "{stderr}");
+}
+
+// ------------------------------------------------------------- the cache
+
+/// A compiler that says it is `version` when asked, and is not run otherwise.
+struct Compiler(&'static str);
+
+impl Executor for Compiler {
+    fn run(&self, spec: &CommandSpec) -> std::io::Result<Outcome> {
+        assert!(
+            spec.args == ["--version"] || spec.args == ["/Bv"],
+            "{spec:?}"
+        );
+        Ok(Outcome {
+            code: Some(0),
+            stdout: format!("{} {}\n", spec.program, self.0),
+            stderr: String::new(),
+        })
+    }
+}
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Where the dependency's repository is. It is a git dependency of the
+/// project: only those are cached.
+struct GitProject {
+    f: Fixture,
+    _upstream: tempfile::TempDir,
+}
+
+const GIT_MANIFEST: &str = r#"
+[workspace]
+name = "t"
+version = "1"
+c = "17"
+
+[dependency.m]
+git = "URL"
+rev = "master"
+kind = "cmake"
+expose = { target = "m" }
+options = { M_RESULT = 7 }
+
+[bin.app]
+sources = ["main.c"]
+deps = ["m"]
+"#;
+
+/// Skips the test (returns `None`) without CMake, git or a compiler.
+fn git_fixture() -> Option<GitProject> {
+    let (cc, cxx) = tools()?;
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("skipped: git is not installed");
+        return None;
+    }
+    let upstream = tempfile::tempdir().unwrap();
+    let repo = upstream.path().join("repo");
+    for (name, text) in [
+        (
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.10)\n",
+                "project(m C)\n",
+                "set(M_RESULT 0 CACHE STRING \"\")\n",
+                "set(M_FAIL OFF CACHE BOOL \"\")\n",
+                "if(M_FAIL)\nmessage(FATAL_ERROR \"asked to fail\")\nendif()\n",
+                "add_library(m STATIC m.c)\n",
+                "target_compile_definitions(m PRIVATE M_RESULT=${M_RESULT})\n",
+                "target_include_directories(m PUBLIC include)\n",
+            ),
+        ),
+        (
+            "m.c",
+            "#include <m.h>\nint m_value(void) { return M_RESULT; }\n",
+        ),
+        ("include/m.h", "int m_value(void);\n"),
+    ] {
+        let file = repo.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    git_in(&repo, &["init", "-b", "master", "."]);
+    git_in(&repo, &["config", "user.email", "forge@example.com"]);
+    git_in(&repo, &["config", "user.name", "Forge Test"]);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "m"]);
+
+    let url = repo.to_string_lossy().replace('\\', "/");
+    let f = Fixture::with_toolchain(&GIT_MANIFEST.replace("URL", &url), &cc, &cxx);
+    f.write(
+        "main.c",
+        "#include <m.h>\nint main(void) { return m_value(); }\n",
+    );
+    Some(GitProject {
+        f,
+        _upstream: upstream,
+    })
+}
+
+/// The C and C++ compilers to use, if CMake and they can be run.
+fn tools() -> Option<(String, String)> {
+    if !usable("cmake") {
+        eprintln!("skipped: cmake is not installed");
+        return None;
+    }
+    let (Some(cc), Some(cxx)) = (real_cc(), real_cxx()) else {
+        eprintln!("skipped: no C and C++ compiler can be run");
+        return None;
+    };
+    Some((cc, cxx))
+}
+
+/// One `forge build` as far as the dependencies go: the project is loaded
+/// again, its log is a new run directory, and the dependencies are prepared
+/// with `exec` as the compiler.
+fn prepare_run(
+    f: &Fixture,
+    logs: &Path,
+    exec: &dyn Executor,
+    refresh_deps: bool,
+) -> (Project, Arc<RunLog>) {
+    let log = Arc::new(RunLog::start(
+        logs,
+        RunHeader::new("forge build", "debug", "host"),
+    ));
+    let inv = Invocation {
+        log: Some(log.clone()),
+        refresh_deps,
+        ..f.invocation()
+    };
+    let mut p = f.load_with(&inv, &ProcessExecutor).unwrap();
+    prepare_all(&mut p, Phase::Build, exec, 2).unwrap_or_else(|e| panic!("{e}"));
+    (p, log)
+}
+
+/// The `build.log` and `timings.tsv` of a run.
+fn run_texts(log: &RunLog) -> (String, String) {
+    let dir = log.dir().unwrap();
+    (read(&dir.join("build.log")), read(&dir.join("timings.tsv")))
+}
+
+fn built(text: &str) -> bool {
+    text.lines()
+        .any(|l| l.starts_with("== cmake build m (") && l.ends_with("s, ok) -> deps/m-build.log"))
+}
+
+fn cached(text: &str) -> bool {
+    text.lines().any(|l| l == "== cmake build m (cached)")
+}
+
+fn unit_of(p: &Project, name: &str) -> usize {
+    p.configured
+        .units
+        .iter()
+        .position(|u| u.name == name)
+        .unwrap()
+}
+
+#[test]
+fn the_build_of_a_git_dependency_is_skipped_when_nothing_changed() {
+    let Some(g) = git_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    let (first, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let (text, rows) = run_texts(&log);
+    assert!(built(&text), "{text}");
+    assert!(rows.contains("\tcmake-build\tm\tok\n"), "{rows}");
+    let m = unit_of(&first, "m");
+
+    let (second, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let (text, rows) = run_texts(&log);
+    assert!(cached(&text), "{text}");
+    assert!(!built(&text), "{text}");
+    assert!(!text.contains("== cmake configure"), "{text}");
+    assert!(!log.dir().unwrap().join("deps").join("m-build.log").exists());
+    let row = rows
+        .lines()
+        .find(|l| l.contains("\tcmake-build\t"))
+        .unwrap_or_else(|| panic!("{rows}"));
+    assert!(row.ends_with("\t0\tcmake-build\tm\tcached"), "{row}");
+    assert!(
+        row.starts_with(|c: char| c.is_ascii_digit()),
+        "start_ms first: {row}"
+    );
+
+    // The reply is read as before: the same library and headers.
+    let before = &first.prepared[&m];
+    let after = &second.prepared[&m];
+    assert!(!after.not_built);
+    assert_eq!(after.lib_files, before.lib_files);
+    assert_eq!(after.include, before.include);
+    assert!(!after.lib_files.is_empty());
+    for lib in &after.lib_files {
+        assert!(g.f.root.join(lib).is_file(), "{}", lib.display());
+    }
+    assert!(!second.configured.units[m].public.include.is_empty());
+}
+
+#[test]
+fn a_changed_library_builds_again() {
+    let Some(g) = git_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    let (first, _) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let lib = first.prepared[&unit_of(&first, "m")].lib_files[0].clone();
+
+    // Its content (the file is as new as it was).
+    let path = g.f.root.join(&lib);
+    let mut content = fs::read(&path).unwrap();
+    content.push(0);
+    fs::write(&path, content).unwrap();
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let (text, _) = run_texts(&log);
+    assert!(built(&text), "{text}");
+    // What the build left is recorded.
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(cached(&run_texts(&log).0));
+
+    // The file itself.
+    fs::remove_file(&path).unwrap();
+    let (p, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(built(&run_texts(&log).0));
+    assert!(path.is_file(), "the build made it again");
+    assert!(!p.prepared[&unit_of(&p, "m")].lib_files.is_empty());
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(cached(&run_texts(&log).0));
+}
+
+#[test]
+fn another_compiler_builds_again() {
+    let Some(g) = git_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    let (_, log) = prepare_run(&g.f, logs.path(), &Compiler("1.0"), false);
+    assert!(built(&run_texts(&log).0));
+    let (_, log) = prepare_run(&g.f, logs.path(), &Compiler("1.0"), false);
+    assert!(cached(&run_texts(&log).0));
+
+    // The same program, upgraded: the configure arguments did not change.
+    let (_, log) = prepare_run(&g.f, logs.path(), &Compiler("2.0"), false);
+    let (text, _) = run_texts(&log);
+    assert!(built(&text), "{text}");
+    assert!(!text.contains("== cmake configure"), "{text}");
+    let (_, log) = prepare_run(&g.f, logs.path(), &Compiler("2.0"), false);
+    assert!(cached(&run_texts(&log).0));
+}
+
+#[test]
+fn a_configure_that_ran_again_builds_again() {
+    let Some(g) = git_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    // The same configuration, in a build directory that lost its cache: CMake
+    // configures it again, and whatever it left is not what was recorded.
+    fs::remove_file(g.f.root.join("build/debug/deps/m/cmake/CMakeCache.txt")).unwrap();
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let (text, _) = run_texts(&log);
+    assert!(text.contains("== cmake configure m ("), "{text}");
+    assert!(built(&text), "{text}");
+    assert!(!cached(&text), "{text}");
+}
+
+#[test]
+fn refresh_builds_again_and_records_the_result() {
+    let Some(g) = git_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, true);
+    assert!(built(&run_texts(&log).0));
+    let (_, log) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    assert!(cached(&run_texts(&log).0));
+}
+
+#[test]
+fn a_path_dependency_always_builds() {
+    let Some(f) = logged_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    for _ in 0..3 {
+        let (p, log) = prepare_run(&f, logs.path(), &ProcessExecutor, false);
+        let (text, rows) = run_texts(&log);
+        assert!(built(&text), "{text}");
+        assert!(!text.contains("(cached)"), "{text}");
+        assert!(!rows.contains("cached"), "{rows}");
+        let file = p.root.join(p.build_dir()).join("deps.db");
+        assert!(DepsDb::load_or_empty(&file).cmake.is_empty());
+    }
+}
+
+#[test]
+fn a_failure_removes_the_entry() {
+    let Some(g) = git_fixture() else { return };
+    let logs = tempfile::tempdir().unwrap();
+    let (p, _) = prepare_run(&g.f, logs.path(), &ProcessExecutor, false);
+    let file = p.root.join(p.build_dir()).join("deps.db");
+    assert!(DepsDb::load_or_empty(&file).cmake.contains_key("m"));
+
+    g.f.write(
+        "project.toml",
+        &fs::read_to_string(g.f.manifest())
+            .unwrap()
+            .replace("options = { ", "options = { M_FAIL = true, "),
+    );
+    let log = Arc::new(RunLog::start(
+        logs.path(),
+        RunHeader::new("forge build", "debug", "host"),
+    ));
+    let inv = Invocation {
+        log: Some(log),
+        ..g.f.invocation()
+    };
+    let mut p = g.f.load_with(&inv, &ProcessExecutor).unwrap();
+    let e = prepare_all(&mut p, Phase::Build, &ProcessExecutor, 2)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("asked to fail"), "{e}");
+    assert!(!DepsDb::load_or_empty(&file).cmake.contains_key("m"));
+}
+
+fn forge_out(f: &Fixture, args: &[&str]) -> (String, String, Option<i32>) {
+    let out = f.forge(args);
+    (
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
+        out.status.code(),
+    )
+}
+
+#[test]
+fn verbose_says_why_a_git_dependency_is_or_is_not_built() {
+    let Some(g) = git_fixture() else { return };
+    let f = &g.f;
+
+    // No entry yet: nothing to say, with or without --verbose.
+    let (out, err, code) = forge_out(f, &["build", "--verbose"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        !out.contains("cached") && !out.contains("Building m"),
+        "{out}"
+    );
+    assert!(f.root.join("build/debug/deps.db").is_file());
+
+    // Reused: said only with --verbose, on the progress stream of `build`.
+    let (out, err, _) = forge_out(f, &["build"]);
+    assert!(
+        !out.contains("Using cached") && !err.contains("Using cached"),
+        "{out}{err}"
+    );
+    let (out, err, _) = forge_out(f, &["build", "--verbose"]);
+    assert!(
+        out.lines()
+            .any(|l| l == "Using cached m (configuration, compiler and 2 files unchanged)"),
+        "{out}"
+    );
+    assert!(!err.contains("Using cached"), "{err}");
+
+    // Forced.
+    let (out, err, code) = forge_out(f, &["build", "--refresh-deps", "--verbose"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.lines().any(|l| l == "Building m: --refresh-deps given"),
+        "{out}"
+    );
+    // Without --verbose it is not said.
+    let (out, _, _) = forge_out(f, &["build", "--refresh-deps"]);
+    assert!(!out.contains("Building m"), "{out}");
+
+    // A changed option configures again.
+    f.write(
+        "project.toml",
+        &fs::read_to_string(f.manifest())
+            .unwrap()
+            .replace("M_RESULT = 7", "M_RESULT = 9"),
+    );
+    let (out, _, _) = forge_out(f, &["build", "--verbose"]);
+    assert!(
+        out.lines().any(|l| l == "Building m: configured again"),
+        "{out}"
+    );
+
+    // `run` says it on stderr, which is where its progress goes.
+    let (out, err, code) = forge_out(f, &["run", "--verbose"]);
+    assert_eq!(code, Some(9), "{err}");
+    assert!(
+        err.lines().any(|l| l.starts_with("Using cached m (")),
+        "{err}"
+    );
+    assert!(!out.contains("Using cached"), "{out}");
+}
+
+#[test]
+fn the_cache_file_goes_with_the_build_directory() {
+    let Some(g) = git_fixture() else { return };
+    let (_, err, code) = forge_out(&g.f, &["build"]);
+    assert_eq!(code, Some(0), "{err}");
+    let file = g.f.root.join("build/debug/deps.db");
+    assert!(file.is_file());
+    let (_, err, code) = forge_out(&g.f, &["clean"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!file.exists());
 }

@@ -75,6 +75,10 @@ enum Commands {
         jobs: Option<NonZeroUsize>,
         #[arg(short, long)]
         verbose: bool,
+        /// Probe and build the dependencies again, ignoring what the last
+        /// build recorded in the build directory's deps.db.
+        #[arg(long)]
+        refresh_deps: bool,
     },
     /// Build a bin and its dependency closure like `forge build <bin>`, then run it.
     /// Arguments after `--` go to the program.
@@ -85,6 +89,10 @@ enum Commands {
         jobs: Option<NonZeroUsize>,
         #[arg(short, long)]
         verbose: bool,
+        /// Probe and build the dependencies again, ignoring what the last
+        /// build recorded in the build directory's deps.db.
+        #[arg(long)]
+        refresh_deps: bool,
         /// Arguments for the program, after `--`.
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
@@ -110,6 +118,10 @@ enum Commands {
         jobs: Option<NonZeroUsize>,
         #[arg(short, long)]
         verbose: bool,
+        /// Probe and build the dependencies again, ignoring what the last
+        /// build recorded in the build directory's deps.db.
+        #[arg(long)]
+        refresh_deps: bool,
         /// Arguments for every program, after `--`.
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
@@ -133,6 +145,10 @@ enum Commands {
         jobs: Option<NonZeroUsize>,
         #[arg(short, long)]
         verbose: bool,
+        /// Probe and build the dependencies again, ignoring what the last
+        /// build recorded in the build directory's deps.db.
+        #[arg(long)]
+        refresh_deps: bool,
     },
     /// Create a project in a directory (the current one by default): a
     /// manifest, and for a directory without sources a hello-world program.
@@ -207,6 +223,36 @@ fn needs_dependencies(command: Option<&Commands>) -> bool {
     !matches!(command, Some(Commands::Clean { .. }))
 }
 
+/// `--refresh-deps`, and where `--verbose` says what the dependency cache did:
+/// the stream the command's progress goes to.
+fn dependency_flags(command: Option<&Commands>) -> (bool, Option<Stream>) {
+    match command {
+        Some(Commands::Build {
+            verbose,
+            refresh_deps,
+            ..
+        }) => (*refresh_deps, verbose.then_some(Stream::Stdout)),
+        Some(
+            Commands::Run {
+                verbose,
+                refresh_deps,
+                ..
+            }
+            | Commands::Test {
+                verbose,
+                refresh_deps,
+                ..
+            }
+            | Commands::Install {
+                verbose,
+                refresh_deps,
+                ..
+            },
+        ) => (*refresh_deps, verbose.then_some(Stream::Stderr)),
+        _ => (false, None),
+    }
+}
+
 /// Loads the project for this invocation. `--opt` values are written to the
 /// option cache once configure accepted them, so later runs reuse them.
 fn load_project(
@@ -225,12 +271,15 @@ fn load_project(
     let profile = args.profile.clone().or_else(|| {
         matches!(args.command, Some(Commands::Install { .. })).then(|| "release".to_string())
     });
+    let (refresh_deps, verbose) = dependency_flags(args.command.as_ref());
     let inv = Invocation {
         profile,
         options,
         target: args.platform_target.clone(),
         toolchain: args.toolchain.clone(),
         log: Some(log),
+        refresh_deps,
+        verbose,
     };
     let project = if prepare {
         Project::load(manifest, &inv, exec)?
@@ -390,6 +439,7 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
             target,
             jobs,
             verbose,
+            ..
         }) => {
             let opts = BuildOptions {
                 jobs: jobs.map_or_else(|| BuildOptions::default().jobs, |j| j.get()),
@@ -407,6 +457,7 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
             jobs,
             verbose,
             args: program_args,
+            ..
         }) => {
             let opts = BuildOptions {
                 jobs: jobs.map_or_else(|| BuildOptions::default().jobs, |j| j.get()),
@@ -429,6 +480,7 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
             jobs,
             verbose,
             args: program_args,
+            ..
         }) => {
             let request = TestRequest {
                 words,
@@ -447,6 +499,7 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
             destdir,
             jobs,
             verbose,
+            ..
         }) => {
             let request = InstallRequest {
                 targets,
@@ -957,6 +1010,32 @@ mod tests {
     }
 
     #[test]
+    fn refresh_deps_and_verbose_reach_the_project_on_the_commands_progress_stream() {
+        let (_t, root) = project_dir();
+        let manifest = root.join("project.toml");
+        let load = |args: &[&str]| load_project(&manifest, &cli(args), &Clang, no_log()).unwrap();
+
+        for command in ["build", "run", "test", "install"] {
+            let p = load(&[command]);
+            assert!(!p.refresh_deps && p.verbose.is_none(), "{command}");
+            let p = load(&[command, "--refresh-deps"]);
+            assert!(p.refresh_deps && p.verbose.is_none(), "{command}");
+        }
+        // Where `--verbose` goes is where the command's progress goes.
+        assert_eq!(load(&["build", "-v"]).verbose, Some(Stream::Stdout));
+        for command in ["run", "test", "install"] {
+            let p = load(&[command, "-v", "--refresh-deps"]);
+            assert!(p.refresh_deps, "{command}");
+            assert_eq!(p.verbose, Some(Stream::Stderr), "{command}");
+        }
+        // Commands that do not build have neither.
+        let p = load(&["graph"]);
+        assert!(!p.refresh_deps && p.verbose.is_none());
+        assert!(Cli::try_parse_from(["forge", "graph", "--refresh-deps"]).is_err());
+        assert!(Cli::try_parse_from(["forge", "clean", "--refresh-deps"]).is_err());
+    }
+
+    #[test]
     fn opt_flag_is_saved_to_cache_and_reused() {
         let (_t, root) = project_dir();
         let manifest = root.join("project.toml");
@@ -1148,6 +1227,7 @@ deps = [\"m\"]
             jobs,
             verbose,
             args,
+            ..
         }) = a.command
         else {
             panic!("expected run");
@@ -1212,6 +1292,7 @@ cxx = \"my-c++\"
             jobs,
             verbose,
             args,
+            ..
         }) = a.command
         else {
             panic!("expected test");
@@ -1331,6 +1412,7 @@ cxx = \"my-c++\"
             destdir,
             jobs,
             verbose,
+            ..
         }) = a.command
         else {
             panic!("expected install");
@@ -1347,6 +1429,7 @@ cxx = \"my-c++\"
             destdir,
             jobs,
             verbose,
+            ..
         }) = cli(&["install"]).command
         else {
             panic!("expected install");

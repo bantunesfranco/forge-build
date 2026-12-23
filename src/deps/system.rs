@@ -8,14 +8,21 @@ use std::{
     time::Instant,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     config::{
         ConfigError, Diagnostics,
         types::Define,
-        vocab::{Arch, Compiler, Os},
+        vocab::{Arch, Compiler, Os, Platform},
     },
     configure::{model::IncludeDir, system_libs::SystemLib},
-    deps::{Prepared, Step, StepEnd, command_line, record_step},
+    deps::{
+        Prepared, Step, StepEnd,
+        cache::{DepCache, Input, Stamp, SystemEntry, input},
+        cmake::find_program,
+        command_line, record_cached, record_step,
+    },
     executor::path_arg,
     platform::gnu_triple,
     project::Project,
@@ -23,7 +30,7 @@ use crate::{
 };
 
 /// What a finder reports, split by kind.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Found {
     pub include: Vec<PathBuf>,
     pub defines: Vec<Define>,
@@ -239,6 +246,13 @@ pub struct Cross<'a> {
     pub sysroot: Option<&'a Path>,
 }
 
+/// The `pkg-config` that found a package, as it was run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tool {
+    pub program: String,
+    pub env: Vec<(String, String)>,
+}
+
 /// The variables that point `pkg-config` at the target's sysroot, except the
 /// ones the user's environment already sets.
 fn sysroot_env(
@@ -276,7 +290,7 @@ fn find_cross_package(
     run: Runner,
     exists: &dyn Fn(&Path) -> bool,
     env: &dyn Fn(&str) -> Option<String>,
-) -> Result<Found, String> {
+) -> Result<(Found, Tool), String> {
     let target = format!("{}-{}", cross.arch.as_str(), cross.os.as_str());
     let triple = gnu_triple(cross.os, cross.arch);
     let prefixed = format!("{triple}-pkg-config");
@@ -305,8 +319,12 @@ fn find_cross_package(
         Some(sysroot) => sysroot_env(cross, sysroot, env)?,
         None => Vec::new(),
     };
-    pkg_config(&program, &vars, name, run, exists)
-        .map_err(|e| format!("cannot find system package `{name}` for {target}: {program}: {e}"))
+    match pkg_config(&program, &vars, name, run, exists) {
+        Ok(found) => Ok((found, Tool { program, env: vars })),
+        Err(e) => Err(format!(
+            "cannot find system package `{name}` for {target}: {program}: {e}"
+        )),
+    }
 }
 
 /// Finds a package: on the host with `pkg-config` and then CMake, or, when
@@ -319,14 +337,33 @@ pub fn find_package_for(
     exists: &dyn Fn(&Path) -> bool,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Found, String> {
+    find_package_with_tool(name, cross, run, exists, env).map(|(found, _)| found)
+}
+
+/// Like [`find_package_for`], and says which `pkg-config` found the package
+/// (none when CMake did).
+pub fn find_package_with_tool(
+    name: &str,
+    cross: Option<&Cross>,
+    run: Runner,
+    exists: &dyn Fn(&Path) -> bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Found, Option<Tool>), String> {
     if let Some(cross) = cross {
-        return find_cross_package(name, cross, run, exists, env);
+        return find_cross_package(name, cross, run, exists, env)
+            .map(|(found, tool)| (found, Some(tool)));
     }
     let pkg = match pkg_config("pkg-config", &[], name, run, exists) {
-        Ok(found) => return Ok(found),
+        Ok(found) => {
+            let tool = Tool {
+                program: "pkg-config".to_string(),
+                env: Vec::new(),
+            };
+            return Ok((found, Some(tool)));
+        }
         Err(e) => e,
     };
-    cmake(name, run).map_err(|cm| {
+    cmake(name, run).map(|found| (found, None)).map_err(|cm| {
         format!("cannot find system package `{name}`: pkg-config: {pkg}; cmake: {cm}")
     })
 }
@@ -449,22 +486,56 @@ pub fn to_prepared(
     prepared
 }
 
+/// The environment variables that decide what a probe finds. `PATH` decides
+/// which `pkg-config` and `cmake` run.
+const PROBE_ENV: [&str; 8] = [
+    "PKG_CONFIG_PATH",
+    "PKG_CONFIG_LIBDIR",
+    "PKG_CONFIG_SYSROOT_DIR",
+    "CMAKE_PREFIX_PATH",
+    "CMAKE_MODULE_PATH",
+    "CMAKE_FRAMEWORK_PATH",
+    "CMAKE_APPBUNDLE_PATH",
+    "PATH",
+];
+
+/// What a probe reads from the machine, so that tests can supply their own.
+pub struct Host<'a> {
+    /// Runs the tools.
+    pub run: LoggedRunner<'a>,
+    /// An environment variable (`None` when it is not set).
+    pub var: &'a dyn Fn(&str) -> Option<String>,
+    /// The file that running a program would start.
+    pub program: &'a dyn Fn(&str) -> Option<PathBuf>,
+}
+
 /// Finds a `system` dependency and adds what was found to its public
 /// settings, where `effective()` carries it to the compile of every consumer
 /// and to the final link of every `bin` that depends on it.
 ///
 /// The commands it runs and what they printed go to the run log as the
 /// dependency's probe log (`deps/<name>-probe.log`), with a line in
-/// `build.log` and a `timings.tsv` row.
-pub fn prepare_system(project: &mut Project, unit: usize) -> Result<Prepared, ConfigError> {
-    prepare_system_with(project, unit, &run_process)
+/// `build.log` and a `timings.tsv` row. A result that `cache` still vouches
+/// for is used instead of running them (a line and a row say so).
+pub fn prepare_system(
+    project: &mut Project,
+    unit: usize,
+    cache: &mut DepCache,
+) -> Result<Prepared, ConfigError> {
+    let host = Host {
+        run: &run_process,
+        var: &|key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()),
+        program: &find_program,
+    };
+    prepare_system_with(project, unit, &host, cache)
 }
 
-/// [`prepare_system`] with the programs run by `run`.
+/// [`prepare_system`] on `host`.
 pub fn prepare_system_with(
     project: &mut Project,
     unit: usize,
-    run: LoggedRunner,
+    host: &Host,
+    cache: &mut DepCache,
 ) -> Result<Prepared, ConfigError> {
     let u = &project.configured.units[unit];
     let field = format!("dependency.{}", u.name);
@@ -483,39 +554,74 @@ pub fn prepare_system_with(
         pkg_config: project.toolchains.pkg_config.as_deref(),
         sysroot: project.toolchains.sysroot.as_deref(),
     });
-    // Each command is written as it is run, with what it printed after it.
-    let transcript = RefCell::new(String::new());
-    let logged = |program: &str, args: &[String], env: &Env| {
-        let mut text = transcript.borrow_mut();
-        text.push_str(&command_line(program, args, env));
-        text.push('\n');
-        run(program, args, env, &mut text)
+    let inputs = probe_inputs(project, &find, cross.as_ref(), host, cache.identity());
+
+    let found = match cache.reuse_system(&name, &inputs) {
+        Some(found) => {
+            record_cached(&project.log, TimingKind::Probe, &name);
+            found
+        }
+        None => {
+            // Each command is written as it is run, with what it printed after it.
+            let transcript = RefCell::new(String::new());
+            let logged = |program: &str, args: &[String], env: &Env| {
+                let mut text = transcript.borrow_mut();
+                text.push_str(&command_line(program, args, env));
+                text.push('\n');
+                (host.run)(program, args, env, &mut text)
+            };
+            let start_ms = project.log.elapsed_ms();
+            let began = Instant::now();
+            let probed = find_package_with_tool(
+                &find,
+                cross.as_ref(),
+                &logged,
+                &|path| path.is_file(),
+                &|key| (host.var)(key).filter(|v| !v.is_empty()),
+            );
+            // The `.pc` file is one of the files that keep the result valid.
+            let pc = match &probed {
+                Ok((found, Some(tool))) if found.pkg_config => pc_file(tool, &find, &logged),
+                _ => None,
+            };
+            record_step(
+                &project.log,
+                &Step {
+                    kind: TimingKind::Probe,
+                    name: &name,
+                    start_ms,
+                    duration: began.elapsed(),
+                    end: if probed.is_ok() {
+                        StepEnd::Ok
+                    } else {
+                        StepEnd::Failed(None)
+                    },
+                    output: &transcript.borrow(),
+                },
+            );
+            match probed {
+                Ok((found, _)) => {
+                    let stamps = validation_stamps(&found, pc.as_deref(), platform);
+                    // Nothing to tell an upgrade by: probe again next time.
+                    if stamps.iter().any(|s| s.seen.is_some()) {
+                        let entry = SystemEntry {
+                            inputs,
+                            found: found.clone(),
+                            stamps,
+                        };
+                        cache.record_system(&name, entry);
+                    } else {
+                        cache.forget_system(&name);
+                    }
+                    found
+                }
+                Err(message) => {
+                    cache.forget_system(&name);
+                    return Err(ConfigError::at_key(&field, "find", message));
+                }
+            }
+        }
     };
-    let start_ms = project.log.elapsed_ms();
-    let began = Instant::now();
-    let found = find_package_for(
-        &find,
-        cross.as_ref(),
-        &logged,
-        &|path| path.is_file(),
-        &|key| std::env::var(key).ok().filter(|v| !v.is_empty()),
-    );
-    record_step(
-        &project.log,
-        &Step {
-            kind: TimingKind::Probe,
-            name: &name,
-            start_ms,
-            duration: began.elapsed(),
-            end: if found.is_ok() {
-                StepEnd::Ok
-            } else {
-                StepEnd::Failed(None)
-            },
-            output: &transcript.borrow(),
-        },
-    );
-    let found = found.map_err(|message| ConfigError::at_key(&field, "find", message))?;
     let msvc = matches!(
         project.platform.compiler,
         Compiler::Msvc | Compiler::ClangCl
@@ -546,6 +652,110 @@ pub fn prepare_system_with(
         push_unique(&mut public.system, lib.clone());
     }
     Ok(prepared)
+}
+
+/// What a probe of `find` depends on: the package, the target, the compilers
+/// (`identity`), the `pkg-config` that would run, the toolchain's sysroot and
+/// the environment variables of [`PROBE_ENV`].
+fn probe_inputs(
+    project: &Project,
+    find: &str,
+    cross: Option<&Cross>,
+    host: &Host,
+    identity: &str,
+) -> Vec<Input> {
+    let platform = project.platform;
+    let pkg_config = match cross {
+        None => (host.program)("pkg-config"),
+        Some(Cross {
+            pkg_config: Some(program),
+            ..
+        }) => (host.program)(program),
+        Some(cross) => (host.program)(&format!("{}-pkg-config", gnu_triple(cross.os, cross.arch)))
+            .or_else(|| (host.program)("pkg-config")),
+    };
+    let mut inputs = vec![
+        input("find", Some(find.to_string())),
+        input(
+            "target",
+            Some(format!(
+                "{}-{}",
+                platform.arch.as_str(),
+                platform.os.as_str()
+            )),
+        ),
+        input("compiler", Some(identity.to_string())),
+        input("pkg-config", pkg_config.as_deref().map(path_arg)),
+        input(
+            "sysroot",
+            project.toolchains.sysroot.as_deref().map(path_arg),
+        ),
+    ];
+    inputs.extend(PROBE_ENV.iter().map(|var| input(var, (host.var)(var))));
+    inputs
+}
+
+/// The `.pc` file that `tool` read for `module`, when it can say.
+fn pc_file(tool: &Tool, module: &str, run: Runner) -> Option<PathBuf> {
+    let args = ["--variable=pcfiledir".to_string(), module.to_string()];
+    let dir = run(&tool.program, &args, &tool.env).ok()?;
+    Some(Path::new(dir.trim()).join(format!("{module}.pc")))
+}
+
+/// The files a library of the target can be, in a library directory.
+fn library_names(lib: &str, platform: Platform) -> Vec<String> {
+    match (platform.os, platform.compiler) {
+        (Os::Windows, Compiler::Msvc | Compiler::ClangCl) => {
+            vec![format!("{lib}.lib"), format!("lib{lib}.lib")]
+        }
+        (Os::Windows, _) => vec![
+            format!("lib{lib}.dll.a"),
+            format!("lib{lib}.a"),
+            format!("{lib}.lib"),
+            format!("lib{lib}.lib"),
+        ],
+        (Os::Macos, _) => vec![
+            format!("lib{lib}.dylib"),
+            format!("lib{lib}.a"),
+            format!("lib{lib}.tbd"),
+        ],
+        _ => vec![format!("lib{lib}.so"), format!("lib{lib}.a")],
+    }
+}
+
+/// What keeps a result valid: the library files it names (each `-l` in each
+/// `-L` directory, present or not: a shared library that appears next to a
+/// static one changes what links), library files given by their path, the
+/// `.pc` file and the include directories. Only absolute paths count: a
+/// relative one depends on where the tool ran.
+fn validation_stamps(found: &Found, pc: Option<&Path>, platform: Platform) -> Vec<Stamp> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for lib in &found.libs {
+        for dir in found.lib_dirs.iter().filter(|d| d.is_absolute()) {
+            paths.extend(
+                library_names(lib, platform)
+                    .into_iter()
+                    .map(|file| dir.join(file)),
+            );
+        }
+    }
+    paths.extend(
+        found
+            .ldflags
+            .iter()
+            .filter(|flag| !flag.starts_with('-'))
+            .map(PathBuf::from),
+    );
+    paths.extend(pc.map(Path::to_path_buf));
+    paths.extend(found.include.iter().cloned());
+
+    let mut stamps: Vec<Stamp> = Vec::new();
+    for path in paths.into_iter().filter(|p| p.is_absolute()) {
+        if !stamps.iter().any(|s| s.path == path) {
+            stamps.push(Stamp::of(&path));
+        }
+    }
+    stamps
 }
 
 #[cfg(test)]

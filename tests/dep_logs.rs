@@ -7,8 +7,13 @@ use std::{fs, path::Path, sync::Arc};
 
 use common::{Fixture, VersionStub};
 use forge_build::{
+    config::ConfigError,
     configure::model::Invocation,
-    deps::system::{Env, prepare_system_with},
+    deps::{
+        Prepared,
+        cache::DepCache,
+        system::{Env, Host, prepare_system_with},
+    },
     project::Project,
     run_log::{RunHeader, RunLog},
 };
@@ -62,6 +67,20 @@ impl Setup {
     }
 }
 
+/// The probe of `unit` with `run` for the tools, and no cache.
+fn probe(
+    project: &mut Project,
+    unit: usize,
+    run: forge_build::deps::system::LoggedRunner,
+) -> Result<Prepared, ConfigError> {
+    let host = Host {
+        run,
+        var: &|_| None,
+        program: &|_| None,
+    };
+    prepare_system_with(project, unit, &host, &mut DepCache::unused())
+}
+
 fn zlib(project: &Project) -> usize {
     project
         .configured
@@ -86,7 +105,7 @@ fn a_probe_logs_every_command_with_what_it_printed() {
             Ok(String::new())
         }
     };
-    prepare_system_with(&mut project, unit, &run).unwrap();
+    probe(&mut project, unit, &run).unwrap();
 
     assert_eq!(
         s.read("deps/zlib-probe.log"),
@@ -95,6 +114,8 @@ fn a_probe_logs_every_command_with_what_it_printed() {
             "$ pkg-config --cflags --libs zlib\n",
             "-I/z/include -L/z/lib -lz\n",
             "pkg-config: a warning\n",
+            // The `.pc` file that keeps a cached result valid.
+            "$ pkg-config --variable=pcfiledir zlib\n",
         )
     );
     let build = s.read("build.log");
@@ -134,9 +155,7 @@ fn a_failed_probe_logs_the_fallback_too_and_keeps_its_error() {
             Ok("zlib not found\n".to_string())
         }
     };
-    let error = prepare_system_with(&mut project, unit, &run)
-        .unwrap_err()
-        .to_string();
+    let error = probe(&mut project, unit, &run).unwrap_err().to_string();
     // Today's message, untouched.
     assert!(
         error.contains(
@@ -183,7 +202,7 @@ fn a_probe_before_the_log_is_attached_is_written_when_it_is() {
         out.push_str("-lz\n");
         Ok("-lz\n".to_string())
     };
-    prepare_system_with(&mut project, unit, &run).unwrap();
+    probe(&mut project, unit, &run).unwrap();
     assert!(log.dir().is_none());
 
     let logs = tempfile::tempdir().unwrap();
@@ -209,7 +228,7 @@ fn a_project_without_a_log_probes_as_before() {
         Project::load_unprepared(&f.manifest(), &f.invocation(), &VersionStub).unwrap();
     let unit = zlib(&project);
     let run = |_: &str, _: &[String], _: &Env, _: &mut String| Ok("-lz\n".to_string());
-    let prepared = prepare_system_with(&mut project, unit, &run).unwrap();
+    let prepared = probe(&mut project, unit, &run).unwrap();
     assert_eq!(prepared.libs, ["z"]);
     assert!(project.log.dir().is_none());
 }
