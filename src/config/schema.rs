@@ -7,11 +7,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::ConfigError;
 use super::flat::Locations;
 use super::key::{Key, KeyRule, parse_key};
-use super::types::DepKind;
+use super::types::{DepKind, parse_duration};
 use super::vocab::{Arch, CompilerCond, Condition, Os, Platform};
 
 // ---------------------------------------------------------------- types
@@ -133,6 +134,31 @@ pub struct TargetDecl {
     pub settings: Table,
 }
 
+/// Where a test table is written. This decides what the test may see of
+/// libraries: a scoped test has full access to its library, a top-level test
+/// only the public API through `deps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestScope {
+    /// `[test.<name>]`.
+    TopLevel,
+    /// `[lib.<lib>.test.<name>]`, with the name of the library.
+    Lib(String),
+}
+
+/// A test table: `[test.<name>]` or `[lib.<lib>.test.<name>]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDecl {
+    /// The full name: `<name>` for a top-level table, `<lib>/<name>` for a scoped one.
+    pub name: String,
+    pub scope: TestScope,
+    /// Every key of the table, including `programs`, `labels`, `args` and
+    /// `timeout`, with the suffixes as written. Nothing of the library's own
+    /// table is in here, even for a scoped test.
+    pub settings: Table,
+    /// The `timeout` keys, each with the condition it was written under.
+    pub timeouts: Vec<(Option<Condition>, Duration)>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Manifest {
     pub workspace: Workspace,
@@ -141,6 +167,9 @@ pub struct Manifest {
     pub profiles: BTreeMap<String, Table>,
     pub dependencies: BTreeMap<String, DependencyDecl>,
     pub targets: BTreeMap<String, TargetDecl>,
+    /// Test tables by full name (`scenes`, `engine/unit`). Not in `targets`:
+    /// configuring and building ignore them until `forge test` uses them.
+    pub tests: BTreeMap<String, TestDecl>,
     /// Where the tables and keys are in the file; empty unless the manifest was read by `config::load`.
     pub locations: Locations,
 }
@@ -163,6 +192,15 @@ const BIN_SCALARS: &[&str] = &[
     "opt",
     "output",
     "subsystem",
+];
+/// A test table takes every `bin` key except `output`, and these.
+const TEST_LISTS_NOVIS: &[&str] = &["sources", "features", "programs", "labels", "args"];
+const TEST_SCALARS: &[&str] = &[
+    "warnings",
+    "warnings_as_errors",
+    "opt",
+    "subsystem",
+    "timeout",
 ];
 const WORKSPACE_SCALARS: &[&str] = &["warnings", "warnings_as_errors", "opt"];
 const WORKSPACE_PLAIN: &[&str] = &["name", "version", "c", "cxx", "requires"];
@@ -252,6 +290,12 @@ const BIN_RULES: Rules = Rules {
     cond_scalars: BIN_SCALARS,
     plain: &["root"],
 };
+const TEST_RULES: Rules = Rules {
+    vis_lists: VIS_LISTS,
+    cond_lists: TEST_LISTS_NOVIS,
+    cond_scalars: TEST_SCALARS,
+    plain: &["root"],
+};
 const PROFILE_RULES: Rules = Rules {
     vis_lists: PROFILE_VIS_LISTS,
     cond_lists: &[],
@@ -290,6 +334,7 @@ const TOP_LEVEL: &[&str] = &[
     "dependency",
     "lib",
     "bin",
+    "test",
 ];
 
 pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
@@ -363,6 +408,7 @@ pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
     }
 
     let mut targets: BTreeMap<String, TargetDecl> = BTreeMap::new();
+    let mut tests: BTreeMap<String, TestDecl> = BTreeMap::new();
     for (section_name, kind, rules) in [
         ("lib", TargetKind::Lib, &LIB_RULES),
         ("bin", TargetKind::Bin, &BIN_RULES),
@@ -376,7 +422,26 @@ pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
                 };
                 return Err(duplicate(&origin, name, prev_section));
             }
-            let entries = parse_entries(&origin, body, rules)?;
+            let body = match kind {
+                TargetKind::Lib => {
+                    let (rest, scoped) = split_lib_tests(&origin, name, body)?;
+                    for (test, test_body) in scoped {
+                        let decl = parse_test(
+                            format!("{origin}.test.{test}"),
+                            format!("{name}/{test}"),
+                            TestScope::Lib(name.clone()),
+                            test_body,
+                        )?;
+                        tests.insert(decl.name.clone(), decl);
+                    }
+                    rest
+                }
+                TargetKind::Bin => {
+                    reject_bin_tests(&origin, body)?;
+                    body.clone()
+                }
+            };
+            let entries = parse_entries(&origin, &body, rules)?;
             targets.insert(
                 name.clone(),
                 TargetDecl {
@@ -400,15 +465,274 @@ pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
         }
     }
 
-    Ok(Manifest {
+    // Top-level tests. Their names get a message of their own before the
+    // general name rule, because `/` and `:` mean something for tests.
+    if let Some(top) = t.get("test").and_then(toml::Value::as_table) {
+        for name in top.keys() {
+            check_test_name(&format!("test.{name}"), name)?;
+        }
+    }
+    for (name, body) in section(&t, "test")? {
+        let decl = parse_test(
+            format!("test.{name}"),
+            name.clone(),
+            TestScope::TopLevel,
+            body,
+        )?;
+        tests.insert(decl.name.clone(), decl);
+    }
+
+    let manifest = Manifest {
         workspace,
         options,
         features,
         profiles,
         dependencies,
         targets,
+        tests,
         locations: Locations::default(),
+    };
+    check_test_names(&manifest)?;
+    check_no_test_deps(&manifest)?;
+    Ok(manifest)
+}
+
+// ---------------------------------------------------------------- tests
+
+/// The key `test` in a table, flat (`test`, `test.public`) or as a sub-table.
+fn is_test_key(raw: &str) -> bool {
+    raw == "test" || raw.starts_with("test.")
+}
+
+/// A test name is a name (see [`check_name`]) without `/` and `:`. A scoped
+/// test's full name is `<lib>/<name>`, which only forge writes, and `:` is
+/// reserved for selecting tests.
+fn check_test_name(origin: &str, name: &str) -> Result<(), ConfigError> {
+    for (c, why) in [
+        (
+            '/',
+            "a scoped test is named `<lib>/<name>`, after the library it is written under",
+        ),
+        (':', "`:` is reserved for selecting tests"),
+    ] {
+        if name.contains(c) {
+            return Err(ConfigError::invalid(
+                origin,
+                format!("test name `{name}` cannot contain `{c}` ({why})"),
+            ));
+        }
+    }
+    check_name(origin, name)
+}
+
+/// A scoped test table: its name and body.
+type ScopedTest<'a> = (&'a String, &'a toml::Table);
+
+/// Splits the sub-tables `[lib.<lib>.test.<name>]` off the body of a lib table.
+/// Inside a lib table `test` is reserved: it holds test tables and nothing else.
+fn split_lib_tests<'a>(
+    origin: &str,
+    lib: &str,
+    body: &'a toml::Table,
+) -> Result<(toml::Table, Vec<ScopedTest<'a>>), ConfigError> {
+    let mut rest = toml::Table::new();
+    let mut scoped = Vec::new();
+    for (raw, value) in body {
+        if !is_test_key(raw) {
+            rest.insert(raw.clone(), value.clone());
+            continue;
+        }
+        let Some(tests) = value.as_table().filter(|_| raw == "test") else {
+            return Err(ConfigError::at_key(
+                origin,
+                raw,
+                format!(
+                    "`{raw}`: `test` is reserved in a lib table: it only holds test tables \
+                     (`[lib.{lib}.test.<name>]`); conditions go on the keys inside a test table, \
+                     such as `timeout.windows`"
+                ),
+            ));
+        };
+        for (name, test) in tests {
+            let test_origin = format!("{origin}.test.{name}");
+            check_test_name(&test_origin, name)?;
+            let test = test.as_table().ok_or_else(|| {
+                ConfigError::invalid(
+                    format!("{origin}.test"),
+                    format!(
+                        "`{name}` is not a test table: the tests of `{origin}` are written `[lib.{lib}.test.<name>]`"
+                    ),
+                )
+            })?;
+            scoped.push((name, test));
+        }
+    }
+    Ok((rest, scoped))
+}
+
+/// Only `lib` tables take tests.
+fn reject_bin_tests(origin: &str, body: &toml::Table) -> Result<(), ConfigError> {
+    for (raw, value) in body {
+        if !is_test_key(raw) {
+            continue;
+        }
+        let message = "a bin takes no tests: write a top-level `[test.<name>]` table (only `lib` tables take scoped tests)";
+        // A sub-table `[bin.b.test.x]` is located at its own header.
+        return Err(match value.as_table().and_then(|t| t.keys().next()) {
+            Some(first) if raw == "test" => {
+                ConfigError::invalid(format!("{origin}.test.{first}"), message)
+            }
+            _ => ConfigError::at_key(origin, raw, format!("`{raw}`: {message}")),
+        });
+    }
+    Ok(())
+}
+
+/// Parses one test table. `origin` is where it is written (`test.scenes`,
+/// `lib.engine.test.unit`) and `name` its full name.
+fn parse_test(
+    origin: String,
+    name: String,
+    scope: TestScope,
+    body: &toml::Table,
+) -> Result<TestDecl, ConfigError> {
+    // `output` is a `bin` key that does not apply: the program names come from
+    // the table and its files.
+    if let Some(raw) = body.keys().find(|k| {
+        k.strip_prefix("remove.")
+            .unwrap_or(k)
+            .split('.')
+            .next()
+            .is_some_and(|n| n == "output")
+    }) {
+        return Err(ConfigError::at_key(
+            &origin,
+            raw,
+            format!(
+                "`{raw}` is not allowed on a test table: its programs are named after the table and their files (`{name}`, or `{name}/<file name>` for `programs`)"
+            ),
+        ));
+    }
+    let entries = parse_entries(&origin, body, &TEST_RULES)?;
+    let mut timeouts = Vec::new();
+    for e in &entries {
+        match e.key.name.as_str() {
+            "programs" | "args" => {
+                test_strings(&origin, e)?;
+            }
+            "labels" => {
+                for label in test_strings(&origin, e)? {
+                    if label.contains(':') {
+                        return Err(ConfigError::at_key(
+                            &origin,
+                            &e.raw_key,
+                            format!(
+                                "label `{label}` cannot contain `:` (reserved for selecting tests)"
+                            ),
+                        ));
+                    }
+                }
+            }
+            "timeout" => {
+                let bad = |message: String| {
+                    ConfigError::at_key(&origin, &e.raw_key, format!("`{}`: {message}", e.raw_key))
+                };
+                let text = e
+                    .value
+                    .as_str()
+                    .ok_or_else(|| bad("must be a string such as \"30s\" or \"2m\"".into()))?;
+                if text.contains("${") {
+                    return Err(bad("takes a literal duration, not a lookup".into()));
+                }
+                timeouts.push((e.key.condition, parse_duration(text).map_err(bad)?));
+            }
+            _ => {}
+        }
+    }
+    Ok(TestDecl {
+        name,
+        scope,
+        settings: Table { origin, entries },
+        timeouts,
     })
+}
+
+/// The strings of a list key of a test table.
+fn test_strings<'a>(origin: &str, e: &'a Entry) -> Result<Vec<&'a str>, ConfigError> {
+    let bad = || {
+        ConfigError::at_key(
+            origin,
+            &e.raw_key,
+            format!("`{}` must be an array of strings", e.raw_key),
+        )
+    };
+    e.value
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|x| x.as_str().ok_or_else(bad))
+        .collect()
+}
+
+/// A test name is also what `forge build <name>` takes, so it must differ from
+/// the name of every lib, bin and dependency.
+fn check_test_names(m: &Manifest) -> Result<(), ConfigError> {
+    for (name, test) in &m.tests {
+        let other = match m.targets.get(name) {
+            Some(t) => match t.kind {
+                TargetKind::Lib => "lib",
+                TargetKind::Bin => "bin",
+            },
+            None if m.dependencies.contains_key(name) => "dependency",
+            None => continue,
+        };
+        return Err(ConfigError::invalid(
+            &test.settings.origin,
+            format!(
+                "test `{name}` has the same name as {other} `{name}`: test names must differ from targets and dependencies (`forge build {name}` would be ambiguous)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A test is run, not linked: no `deps` list may name one.
+fn check_no_test_deps(m: &Manifest) -> Result<(), ConfigError> {
+    let mut tables: Vec<&Table> = vec![&m.workspace.settings];
+    for feature in m.features.values() {
+        match feature {
+            FeatureDecl::Bundle(body) => tables.push(&body.settings),
+            FeatureDecl::Variants(variants) => {
+                tables.extend(variants.values().map(|body| &body.settings));
+            }
+        }
+    }
+    tables.extend(m.dependencies.values().map(|d| &d.settings));
+    tables.extend(m.targets.values().map(|t| &t.settings));
+    tables.extend(m.tests.values().map(|t| &t.settings));
+    for table in tables {
+        for e in table
+            .entries
+            .iter()
+            .filter(|e| e.key.name == "deps" && !e.key.remove)
+        {
+            let Some(items) = e.value.as_array() else {
+                continue;
+            };
+            for dep in items.iter().filter_map(toml::Value::as_str) {
+                if m.tests.contains_key(dep) {
+                    return Err(ConfigError::at_key(
+                        &table.origin,
+                        &e.raw_key,
+                        format!(
+                            "`{dep}` is a test, and nothing can depend on a test; list a library or dependency"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn duplicate(origin: &str, name: &str, other: &str) -> ConfigError {
@@ -1277,5 +1601,421 @@ mod tests {
                 .contains("declared more than once")
         );
         assert!(err("[lib]\nx=1\n").contains("lib.x"));
+    }
+
+    // ------------------------------------------------------------ tests
+
+    use std::time::Duration;
+
+    const TEST_MANIFEST: &str = r#"
+[lib.engine]
+root           = "engine"
+sources        = ["src/**/*.cpp"]
+include.public = ["include"]
+defines        = ["ENGINE_INTERNAL_CHECKS"]
+
+[lib.engine.test.unit]
+programs = ["engine/tests/*.cpp"]
+sources  = ["engine/tests/support/*.cpp"]
+labels   = ["unit"]
+deps     = ["engine2"]
+
+[lib.engine2]
+sources = ["b.cpp"]
+
+[test.scenes]
+sources         = ["tests/scenes/*.cpp"]
+deps            = ["engine"]
+labels          = ["integration", "slow"]
+args            = ["--data", "tests/data"]
+timeout         = "2m"
+timeout.windows = "4m"
+
+[test.smoke]
+sources = ["tests/smoke.cpp"]
+"#;
+
+    #[test]
+    fn top_level_and_scoped_tests_are_parsed() {
+        let x = m(TEST_MANIFEST).unwrap();
+        assert_eq!(
+            x.tests.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["engine/unit", "scenes", "smoke"]
+        );
+        let unit = &x.tests["engine/unit"];
+        assert_eq!(unit.name, "engine/unit");
+        assert_eq!(unit.scope, TestScope::Lib("engine".into()));
+        assert_eq!(unit.settings.origin, "lib.engine.test.unit");
+        assert_eq!(unit.settings.scalar("programs").count(), 1);
+        assert!(unit.timeouts.is_empty());
+        let scenes = &x.tests["scenes"];
+        assert_eq!(scenes.name, "scenes");
+        assert_eq!(scenes.scope, TestScope::TopLevel);
+        assert_eq!(scenes.settings.origin, "test.scenes");
+        assert_eq!(scenes.settings.scalar("labels").count(), 1);
+        assert_eq!(scenes.settings.scalar("args").count(), 1);
+        assert_eq!(
+            scenes.timeouts,
+            [
+                (None, Duration::from_secs(120)),
+                (Some(Condition::Os(Os::Windows)), Duration::from_secs(240)),
+            ]
+        );
+    }
+
+    #[test]
+    fn tests_are_not_targets() {
+        let x = m(TEST_MANIFEST).unwrap();
+        let mut names: Vec<_> = x.targets.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["engine", "engine2"]);
+        // The lib's own settings carry nothing of its tests.
+        assert!(
+            x.targets["engine"]
+                .settings
+                .entries
+                .iter()
+                .all(|e| e.key.name != "test")
+        );
+    }
+
+    #[test]
+    fn two_libs_can_each_have_a_unit_test() {
+        let x = m(
+            "[lib.a]\nsources=[\"a.c\"]\n[lib.a.test.unit]\nsources=[\"ta.c\"]\n\
+             [lib.b]\nsources=[\"b.c\"]\n[lib.b.test.unit]\nsources=[\"tb.c\"]\n",
+        )
+        .unwrap();
+        assert!(x.tests.contains_key("a/unit") && x.tests.contains_key("b/unit"));
+    }
+
+    #[test]
+    fn a_manifest_without_tests_has_none() {
+        let x = m(include_str!("../../tests/fixtures/spec_example.toml")).unwrap();
+        assert!(x.tests.is_empty());
+        let x = m("[lib.a]\nsources=[\"a.c\"]\n[bin.b]\nsources=[\"b.c\"]\n").unwrap();
+        assert!(x.tests.is_empty() && x.targets.len() == 2);
+        // An empty `[lib.a.test]` table declares nothing.
+        assert!(
+            m("[lib.a]\nsources=[\"a.c\"]\n[lib.a.test]\n")
+                .unwrap()
+                .tests
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_tables_take_every_bin_key_and_conditions() {
+        let x = m(concat!(
+            "[test.t]\n",
+            "sources = [\"a.c\"]\n",
+            "sources.windows = [\"w.c\"]\n",
+            "defines.public.linux = [\"A\"]\n",
+            "defines.macos = [\"B\"]\n",
+            "include = [\"i\"]\n",
+            "deps = []\n",
+            "flags.gcc_like = [\"-x\"]\n",
+            "link_flags = []\n",
+            "system = []\n",
+            "features = []\n",
+            "remove.flags = [\"-y\"]\n",
+            "root = \"r\"\n",
+            "opt.windows = \"none\"\n",
+            "warnings = \"high\"\n",
+            "warnings_as_errors = true\n",
+            "subsystem = \"console\"\n",
+            "programs.linux = [\"p.c\"]\n",
+            "labels.windows = [\"l\"]\n",
+            "args.macos = [\"-v\"]\n",
+            "timeout.linux = \"5s\"\n",
+        ))
+        .unwrap();
+        assert_eq!(x.tests["t"].settings.entries.len(), 20);
+        // Same suffix rules as a bin: a plain-only key takes no condition.
+        assert!(err("[test.t]\nroot.windows = \"a\"\n").contains("condition"));
+        assert!(err("[test.t]\ntimeout.public = \"1s\"\n").contains("visibility"));
+        assert!(err("[test.t]\nlabels.public = [\"a\"]\n").contains("visibility"));
+        assert!(err("[test.t]\ndefines.windows.arm64 = []\n").contains("one condition"));
+        assert!(err("[test.t]\nkind = \"shared\"\n").contains("unknown key `kind`"));
+        // `output` is a `bin` key that tests do not take.
+        for key in ["output", "output.windows", "remove.output"] {
+            let e = err(&format!("[test.t]\n{key} = \"o\"\n"));
+            assert!(
+                e.contains("test.t")
+                    && e.contains(&format!("`{key}` is not allowed on a test table")),
+                "{key}: {e}"
+            );
+        }
+        let e = err("[lib.l]\nsources = [\"a\"]\n[lib.l.test.u]\noutput = \"o\"\n");
+        assert!(e.contains("is not allowed on a test table"), "{e}");
+        assert!(err("[test.t]\nbogus = 1\n").contains("test.t: unknown key `bogus`"));
+        // `programs`, `labels`, `args` and `timeout` belong to tests only.
+        for key in [
+            "programs = []",
+            "labels = []",
+            "args = []",
+            "timeout = \"1s\"",
+        ] {
+            assert!(
+                err(&format!("[bin.b]\n{key}\n")).contains("unknown key"),
+                "{key}"
+            );
+            assert!(
+                err(&format!("[lib.l]\n{key}\n")).contains("unknown key"),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_table_inherits_nothing() {
+        let x = m(TEST_MANIFEST).unwrap();
+        let names: Vec<_> = x.tests["engine/unit"]
+            .settings
+            .entries
+            .iter()
+            .map(|e| e.raw_key.as_str())
+            .collect();
+        assert_eq!(names, ["deps", "labels", "programs", "sources"]);
+    }
+
+    #[test]
+    fn test_in_a_lib_table_is_reserved() {
+        for key in [
+            "test = 1",
+            "test = \"x\"",
+            "test.public = [\"a\"]",
+            "test.windows = []",
+        ] {
+            let e = err(&format!("[lib.engine]\nsources=[\"a.c\"]\n{key}\n"));
+            let name = key.split(' ').next().unwrap();
+            assert!(
+                e.contains("lib.engine")
+                    && e.contains(&format!("`{name}`"))
+                    && e.contains("reserved"),
+                "{key}: {e}"
+            );
+            assert!(e.contains("[lib.engine.test.<name>]"), "{e}");
+        }
+        // Keys of a scoped table do not hide a reserved key beside the tables.
+        let e = err(
+            "[lib.a]\nsources=[\"a.c\"]\ntest.windows = []\n[lib.a.test.u]\nsources=[\"t.c\"]\n",
+        );
+        assert!(
+            e.contains("`test.windows`") && e.contains("reserved"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_non_table_under_lib_test_is_an_error() {
+        let e = err("[lib.a]\nsources=[\"a.c\"]\n[lib.a.test]\nsources=[\"t.c\"]\n");
+        assert!(
+            e.contains("lib.a.test")
+                && e.contains("`sources`")
+                && e.contains("[lib.a.test.<name>]"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn test_in_a_bin_table_points_to_top_level_tests() {
+        for src in [
+            "[bin.b]\nsources=[\"b.c\"]\n[bin.b.test.t]\nsources=[\"t.c\"]\n",
+            "[bin.b]\nsources=[\"b.c\"]\ntest = 1\n",
+            "[bin.b]\nsources=[\"b.c\"]\ntest.windows = []\n",
+        ] {
+            let e = err(src);
+            assert!(
+                e.contains("bin.b") && e.contains("no tests") && e.contains("[test.<name>]"),
+                "{src}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_in_other_tables_is_just_an_unknown_key() {
+        for table in ["workspace", "feature.f", "profile.p"] {
+            assert!(
+                err(&format!("[{table}]\ntest = 1\n")).contains("unknown key `test`"),
+                "{table}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_level_test_names_are_restricted() {
+        let e = err("[test.\"a/b\"]\nsources=[\"a.c\"]\n");
+        assert!(e.contains("test.a/b") && e.contains("`/`"), "{e}");
+        let e = err("[test.\"a:b\"]\nsources=[\"a.c\"]\n");
+        assert!(e.contains("test.a:b") && e.contains("`:`"), "{e}");
+        let e = err("[test.\"1a\"]\nsources=[\"a.c\"]\n");
+        assert!(e.contains("not a valid name"), "{e}");
+        m("[test.a-b_1]\nsources=[\"a.c\"]\n").unwrap();
+    }
+
+    #[test]
+    fn scoped_test_names_are_restricted_too() {
+        let base = "[lib.l]\nsources=[\"a.c\"]\n";
+        let e = err(&format!("{base}[lib.l.test.\"a/b\"]\nsources=[\"t.c\"]\n"));
+        assert!(e.contains("lib.l.test.a/b") && e.contains("`/`"), "{e}");
+        let e = err(&format!("{base}[lib.l.test.\"a:b\"]\nsources=[\"t.c\"]\n"));
+        assert!(e.contains("`:`"), "{e}");
+    }
+
+    #[test]
+    fn labels_cannot_contain_a_colon() {
+        let e = err("[test.t]\nlabels = [\"ok\", \"a:b\"]\n");
+        assert!(
+            e.contains("test.t") && e.contains("`a:b`") && e.contains("`:`"),
+            "{e}"
+        );
+        // Under any condition, and in a scoped table.
+        assert!(err("[test.t]\nlabels.windows = [\"a:b\"]\n").contains("`a:b`"));
+        let e = err("[lib.l]\nsources=[\"a.c\"]\n[lib.l.test.u]\nlabels = [\"x:y\"]\n");
+        assert!(e.contains("lib.l.test.u") && e.contains("`x:y`"), "{e}");
+        m("[test.t]\nlabels = [\"unit\", \"slow\"]\n").unwrap();
+    }
+
+    #[test]
+    fn test_list_keys_must_be_string_arrays() {
+        for key in ["programs", "labels", "args"] {
+            let e = err(&format!("[test.t]\n{key} = \"x\"\n"));
+            assert!(
+                e.contains(&format!("`{key}` must be an array of strings")),
+                "{e}"
+            );
+            let e = err(&format!("[test.t]\n{key}.linux = [1]\n"));
+            assert!(
+                e.contains(&format!("`{key}.linux` must be an array of strings")),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeouts_are_durations() {
+        let timeout = |v: &str| m(&format!("[test.t]\ntimeout = {v}\n"));
+        let x = timeout("\"500ms\"").unwrap();
+        assert_eq!(x.tests["t"].timeouts[0].1, Duration::from_millis(500));
+        assert_eq!(
+            timeout("\"1h\"").unwrap().tests["t"].timeouts[0].1,
+            Duration::from_secs(3600)
+        );
+        for (value, why) in [
+            ("\"0s\"", "greater than zero"),
+            ("\"-5s\"", "negative"),
+            ("\"30\"", "no unit"),
+            ("\"2d\"", "unknown unit `d`"),
+            ("\"\"", "empty"),
+            ("30", "must be a string"),
+            ("[\"1s\"]", "must be a string"),
+            ("\"${option.t}\"", "literal"),
+        ] {
+            let e = timeout(value).unwrap_err().to_string();
+            assert!(
+                e.contains("test.t") && e.contains("`timeout`") && e.contains(why),
+                "{value}: {e}"
+            );
+        }
+        let e = err("[test.t]\ntimeout.windows = \"soon\"\n");
+        assert!(e.contains("`timeout.windows`"), "{e}");
+    }
+
+    #[test]
+    fn nothing_may_list_a_test_in_deps() {
+        let base = "[lib.engine]\nsources=[\"a.c\"]\n[lib.engine.test.unit]\nsources=[\"t.c\"]\n[test.scenes]\nsources=[\"s.c\"]\n";
+        for (table, dep) in [
+            ("[bin.b]\nsources=[\"b.c\"]\n", "scenes"),
+            ("[bin.b]\nsources=[\"b.c\"]\n", "engine/unit"),
+            ("[lib.other]\nsources=[\"o.c\"]\n", "scenes"),
+            ("[test.more]\nsources=[\"m.c\"]\n", "scenes"),
+            ("[test.more]\nsources=[\"m.c\"]\n", "engine/unit"),
+        ] {
+            let (header, rest) = table.split_once('\n').unwrap();
+            let e = err(&format!(
+                "{base}{header}\n{rest}deps.windows = [\"{dep}\"]\n"
+            ));
+            assert!(
+                e.contains(&format!("`{dep}` is a test"))
+                    && e.contains("nothing can depend on a test"),
+                "{dep}: {e}"
+            );
+        }
+        let e = err(&format!(
+            "{base}[lib.x.test.t2]\ndeps.public = [\"scenes\"]\n[lib.x]\nsources=[\"x.c\"]\n"
+        ));
+        assert!(
+            e.contains("lib.x.test.t2") && e.contains("`scenes` is a test"),
+            "{e}"
+        );
+        let e = err(&format!("{base}[feature.f]\ndeps = [\"scenes\"]\n"));
+        assert!(
+            e.contains("feature.f") && e.contains("`scenes` is a test"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_test_may_not_be_named_like_a_target_or_dependency() {
+        for (decl, other) in [
+            ("[lib.engine]\nsources=[\"a.c\"]\n", "lib"),
+            ("[bin.engine]\nsources=[\"a.c\"]\n", "bin"),
+            (
+                "[dependency.engine]\npath=\"d\"\nkind=\"header-only\"\n",
+                "dependency",
+            ),
+        ] {
+            let e = err(&format!("{decl}[test.engine]\nsources=[\"t.c\"]\n"));
+            assert!(
+                e.starts_with("test.engine: ")
+                    && e.contains(&format!(
+                        "test `engine` has the same name as {other} `engine`"
+                    ))
+                    && e.contains("`forge build engine` would be ambiguous"),
+                "{other}: {e}"
+            );
+        }
+        // A scoped test is `<lib>/<name>` and never clashes.
+        m("[lib.engine]\nsources=[\"a.c\"]\n[lib.engine.test.engine]\nsources=[\"t.c\"]\n")
+            .unwrap();
+    }
+
+    #[test]
+    fn an_unknown_dep_is_left_to_configure() {
+        // The schema only knows tests; unknown names are reported when configuring.
+        m("[test.t]\nsources=[\"t.c\"]\ndeps=[\"nonexistent\"]\n").unwrap();
+    }
+
+    #[test]
+    fn test_errors_are_located_at_the_key_and_the_table() {
+        use crate::config::flat::parse_located;
+        let located = |src: &str| {
+            let (t, l) = parse_located(src).unwrap();
+            l.with_file("project.toml".into())
+                .locate(parse_manifest(t).unwrap_err())
+                .to_string()
+        };
+        let e = located("[lib.a]\nsources = [\"a.c\"]\ntest.public = []\n");
+        assert!(e.starts_with("project.toml:3:"), "{e}");
+        let e = located("[test.t]\nsources = [\"t.c\"]\ntimeout = \"0s\"\n");
+        assert!(e.starts_with("project.toml:3:"), "{e}");
+        let e = located(
+            "[lib.a]\nsources = [\"a.c\"]\n[lib.a.test.u]\nsources = [\"t.c\"]\nlabels = [\"a:b\"]\n",
+        );
+        assert!(e.starts_with("project.toml:5:"), "{e}");
+        let e = located("[bin.b]\nsources = [\"b.c\"]\n\n[bin.b.test.x]\nsources = [\"x.c\"]\n");
+        assert!(e.starts_with("project.toml:4:"), "{e}");
+        let e = located("[bin.b]\nsources = [\"b.c\"]\ntest.windows = []\n");
+        assert!(e.starts_with("project.toml:3:"), "{e}");
+        let e = located("[test.\"a/b\"]\nsources = [\"x.c\"]\n");
+        assert!(e.starts_with("project.toml:1:"), "{e}");
+        let e = located("[lib.a]\nsources = [\"a.c\"]\n[lib.a.test]\nsources = [\"x.c\"]\n");
+        assert!(e.starts_with("project.toml:3:"), "{e}");
+        let e = located("[lib.a]\nsources = [\"a.c\"]\n[test.t]\ndeps = [\"t\"]\n");
+        assert!(
+            e.starts_with("project.toml:4:") && e.contains("`t` is a test"),
+            "{e}"
+        );
     }
 }

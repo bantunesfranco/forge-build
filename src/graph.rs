@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crate::{
     lang::Lang,
@@ -13,6 +13,9 @@ pub enum TaskKind {
     Compile,
     Archive,
     Link,
+    /// Puts a copy of the file `inputs[0]` at `outputs[0]` (a DLL beside a test
+    /// program on Windows). Done by forge itself, no process runs.
+    Copy,
 }
 
 #[derive(Clone, Debug)]
@@ -97,7 +100,20 @@ impl Graph {
         })
     }
 
+    /// The tasks of every lib and bin, which is what `forge build` builds:
+    /// no test table is in it.
     pub fn from_project(project: &Project) -> Result<Graph, GraphError> {
+        Self::from_targets(project, false)
+    }
+
+    /// Like `from_project`, plus the tasks of every test table. For what needs
+    /// all the files, such as `compile_commands.json`, and as the base of
+    /// `select_target` and `for_programs`.
+    pub fn with_tests(project: &Project) -> Result<Graph, GraphError> {
+        Self::from_targets(project, true)
+    }
+
+    fn from_targets(project: &Project, with_tests: bool) -> Result<Graph, GraphError> {
         let mut tasks = Vec::new();
         let index: HashMap<&str, usize> = project
             .targets
@@ -115,23 +131,37 @@ impl Graph {
             files
         };
 
+        let wanted = |t: &BuildTarget| with_tests || t.kind != BuildTargetKind::Test;
         let mut objects: Vec<Vec<PathBuf>> = vec![Vec::new(); project.targets.len()];
-        for (ti, target) in project.targets.iter().enumerate() {
+        for (ti, target) in project
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| wanted(t))
+        {
+            let group = target.group();
             for src in &target.sources {
-                let obj = project.target_object_path(&target.name, src);
+                let obj = project.target_object_path(&group, src);
                 tasks.push(Task {
                     kind: TaskKind::Compile,
                     target: ti,
                     lang: Lang::from_path(src).expect("discovered sources have a known language"),
                     inputs: vec![src.clone()],
                     implicit_inputs: vec![],
-                    outputs: vec![obj.clone(), project.target_depfile_path(&target.name, src)],
+                    outputs: vec![obj.clone(), project.target_depfile_path(&group, src)],
                 });
                 objects[ti].push(obj);
             }
         }
 
-        for (ti, target) in project.targets.iter().enumerate() {
+        // Copies of DLLs by where they go: programs in one directory share them.
+        let mut copies: HashSet<PathBuf> = HashSet::new();
+        for (ti, target) in project
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| wanted(t))
+        {
             let has_cxx = |t: &BuildTarget| {
                 t.sources
                     .iter()
@@ -153,6 +183,70 @@ impl Graph {
             match target.kind {
                 // Header-only: consumers compile it, nothing is built for it.
                 BuildTargetKind::Interface => {}
+                BuildTargetKind::Test => {
+                    let test = target.test.as_ref().expect("a test target has its table");
+                    // The objects of the library a scoped test is of: the
+                    // ones its archive or shared library is made of.
+                    let lib_target = test.lib_objects.and_then(|unit| {
+                        project.targets.iter().find(|t| {
+                            t.unit == unit
+                                && matches!(
+                                    t.kind,
+                                    BuildTargetKind::StaticLibrary | BuildTargetKind::SharedLibrary
+                                )
+                        })
+                    });
+                    let lib_sources: &[PathBuf] = lib_target.map_or(&[], |t| &t.sources);
+                    let lib_group = lib_target.map(BuildTarget::group).unwrap_or_default();
+                    let object = |src: &PathBuf| project.target_object_path(&target.group(), src);
+                    let shared: Vec<PathBuf> = test.shared_sources.iter().map(object).collect();
+                    let lib_objects: Vec<PathBuf> = lib_sources
+                        .iter()
+                        .map(|s| project.target_object_path(&lib_group, s))
+                        .collect();
+                    let is_cxx = |s: &PathBuf| Lang::from_path(s) == Some(Lang::Cxx);
+                    for program in &test.programs {
+                        let mut inputs: Vec<PathBuf> = program.entry.iter().map(object).collect();
+                        inputs.extend(shared.iter().cloned());
+                        inputs.extend(lib_objects.iter().cloned());
+                        let any_cxx = test.shared_sources.iter().any(is_cxx)
+                            || program.entry.iter().any(is_cxx)
+                            || lib_sources.iter().any(is_cxx)
+                            || libs.iter().any(|&i| has_cxx(&project.targets[i]));
+                        let mut implicit_inputs: Vec<PathBuf> =
+                            libs.iter().map(|&i| link_file(i)).collect();
+                        implicit_inputs.extend(target.link_inputs.iter().cloned());
+                        // A DLL is found beside the program, so the program is
+                        // not ready before the copies are.
+                        let dir = program.output.parent().unwrap_or(Path::new(""));
+                        for &unit in &test.runtime_dlls {
+                            let Some(dll) = project.targets.iter().find(|t| t.unit == unit) else {
+                                continue;
+                            };
+                            let from = project.target_output_path(dll);
+                            let to = dir.join(from.file_name().expect("a DLL has a file name"));
+                            if copies.insert(to.clone()) {
+                                tasks.push(Task {
+                                    kind: TaskKind::Copy,
+                                    target: ti,
+                                    lang: Lang::C,
+                                    inputs: vec![from],
+                                    implicit_inputs: vec![],
+                                    outputs: vec![to.clone()],
+                                });
+                            }
+                            implicit_inputs.push(to);
+                        }
+                        tasks.push(Task {
+                            kind: TaskKind::Link,
+                            target: ti,
+                            lang: if any_cxx { Lang::Cxx } else { Lang::C },
+                            inputs,
+                            implicit_inputs,
+                            outputs: vec![program.output.clone()],
+                        });
+                    }
+                }
                 BuildTargetKind::StaticLibrary => {
                     tasks.push(Task {
                         kind: TaskKind::Archive,
@@ -188,7 +282,9 @@ impl Graph {
         Graph::new(tasks)
     }
 
-    /// Keep a target's task and its complete producer/dependency closure.
+    /// Keep a target's task and its complete producer/dependency closure. A
+    /// test table's tasks are the links of all its programs (the graph has to
+    /// have the test tasks: `with_tests`).
     pub fn select_target(&self, project: &Project, name: &str) -> Result<Graph, GraphError> {
         let target = project
             .targets
@@ -198,14 +294,45 @@ impl Graph {
         if target.kind == BuildTargetKind::Interface {
             return Err(GraphError::NothingToBuild(name.to_string()));
         }
-        let output = project.target_output_path(target);
-        let root = self
-            .tasks
-            .iter()
-            .position(|t| t.outputs.first() == Some(&output))
-            .ok_or_else(|| GraphError::UnknownTarget(name.to_string()))?;
-        let mut keep = std::collections::HashSet::new();
-        let mut stack = vec![root];
+        let outputs: Vec<PathBuf> = match &target.test {
+            Some(test) => test.programs.iter().map(|p| p.output.clone()).collect(),
+            None => vec![project.target_output_path(target)],
+        };
+        self.closure_of(&outputs, name)
+    }
+
+    /// The tasks that build the test programs named (`scenes/loader`,
+    /// `engine/unit/pool`) and everything they need, nothing else. This is
+    /// what `forge test` builds before it runs anything. Taken from the graph
+    /// of `with_tests`.
+    pub fn for_programs(project: &Project, programs: &[&str]) -> Result<Graph, GraphError> {
+        let all = Self::with_tests(project)?;
+        let mut outputs = Vec::new();
+        for name in programs {
+            let program = project
+                .targets
+                .iter()
+                .filter_map(|t| t.test.as_ref())
+                .flat_map(|t| &t.programs)
+                .find(|p| p.name == *name)
+                .ok_or_else(|| GraphError::UnknownTarget(name.to_string()))?;
+            outputs.push(program.output.clone());
+        }
+        all.closure_of(&outputs, "")
+    }
+
+    /// The tasks that write `outputs` (their primary output) and what those need.
+    fn closure_of(&self, outputs: &[PathBuf], name: &str) -> Result<Graph, GraphError> {
+        let mut keep = HashSet::new();
+        let mut stack = Vec::new();
+        for output in outputs {
+            let root = self
+                .tasks
+                .iter()
+                .position(|t| t.outputs.first() == Some(output))
+                .ok_or_else(|| GraphError::UnknownTarget(name.to_string()))?;
+            stack.push(root);
+        }
         while let Some(id) = stack.pop() {
             if keep.insert(id) {
                 stack.extend(self.deps(id).iter().copied());
@@ -246,6 +373,7 @@ impl Graph {
                 TaskKind::Compile => "compile",
                 TaskKind::Archive => "archive",
                 TaskKind::Link => "link",
+                TaskKind::Copy => "copy",
             };
             for o in &t.outputs {
                 out.push_str(&format!("{}  [{kind}]\n", o.display()));

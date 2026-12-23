@@ -23,6 +23,8 @@ use crate::{
     lang::Lang,
     platform::host_os_arch,
     project::{BuildTargetKind, Project},
+    test_runner::{RunOptions, run_tests, runs_for},
+    test_select::{self, Selected},
 };
 
 #[derive(Parser)]
@@ -79,6 +81,31 @@ enum Commands {
         #[arg(short, long)]
         verbose: bool,
         /// Arguments for the program, after `--`.
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
+    /// Build and run the test programs. WORDs pick them: a test table
+    /// (`engine/unit`), a label, a library (all tests scoped under it), a
+    /// program (`engine/unit/pool`) or a path (`./tests`, under the manifest
+    /// directory); none picks every program. Arguments after `--` go to every
+    /// program.
+    Test {
+        /// What to run (default: every test program).
+        words: Vec<String>,
+        /// Keep only programs with this label; repeatable (any of them).
+        #[arg(short, long, value_name = "LABEL", action = ArgAction::Append)]
+        label: Vec<String>,
+        /// Leave out what this WORD picks; repeatable.
+        #[arg(long, value_name = "WORD", action = ArgAction::Append)]
+        skip: Vec<String>,
+        /// Print the selected programs and exit; builds and runs nothing.
+        #[arg(long)]
+        list: bool,
+        #[arg(short, long)]
+        jobs: Option<NonZeroUsize>,
+        #[arg(short, long)]
+        verbose: bool,
+        /// Arguments for every program, after `--`.
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
     },
@@ -242,12 +269,32 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
             build_project(&mut project, Some(&name), opts, printed)?;
             return run_bin(&project, &name, &program_args);
         }
+        Some(Commands::Test {
+            words,
+            label,
+            skip,
+            list,
+            jobs,
+            verbose,
+            args: program_args,
+        }) => {
+            let request = TestRequest {
+                words,
+                labels: label,
+                skip,
+                list,
+                jobs: jobs.map_or_else(|| BuildOptions::default().jobs, |j| j.get()),
+                verbose,
+                args: program_args,
+            };
+            return test_project(&mut project, request, printed);
+        }
         Some(Commands::Compdb) => write_compdb(&mut project, &ProcessExecutor, printed)?,
         Some(Commands::Graph { target, dot }) => {
-            let mut graph: Graph = Graph::from_project(&project)?;
-            if let Some(name) = target.as_deref() {
-                graph = graph.select_target(&project, name)?;
-            }
+            let graph: Graph = match target.as_deref() {
+                Some(name) => Graph::with_tests(&project)?.select_target(&project, name)?,
+                None => Graph::from_project(&project)?,
+            };
             println!("{}", graph.render(dot));
         }
         Some(Commands::Clean { all }) => {
@@ -311,6 +358,9 @@ fn init_project(
     }
     println!("  forge build");
     println!("  forge run");
+    if created.tests {
+        println!("  forge test");
+    }
     Ok(())
 }
 
@@ -323,24 +373,116 @@ fn build_project(
     opts: BuildOptions,
     printed: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let all = prepare_build(project, opts.jobs, printed)?;
+    // Tests are only built when named (`forge build <test>`).
+    let graph = match target {
+        Some(name) => all.select_target(project, name)?,
+        None => Graph::from_project(project)?,
+    };
+    build(project, &graph, &ProcessExecutor, opts)?;
+    Ok(())
+}
+
+/// What every building command does first: prepares the dependencies for the
+/// build phase and writes the compilation database. Returns the graph of
+/// everything, tests included.
+fn prepare_build(
+    project: &mut Project,
+    jobs: usize,
+    printed: usize,
+) -> Result<Graph, Box<dyn std::error::Error>> {
     // Whatever needs the network or a build system happens now; the
     // local kinds were prepared when the project was loaded.
-    prepare_all(project, Phase::Build, &ProcessExecutor, opts.jobs)
+    prepare_all(project, Phase::Build, &ProcessExecutor, jobs)
         .map_err(|e| project.locations.locate(e))?;
     // The build phase may warn too (CMake, system packages).
     print_diagnostics(&project.diagnostics, &project.locations, printed);
     project.rebuild_targets()?;
 
-    let mut graph: Graph = Graph::from_project(project)?;
-    // An editor needs every file, whichever target is built.
-    if let Err(e) = compdb::write(project, &graph) {
+    // An editor needs every file, tests included, whichever target is built.
+    let all: Graph = Graph::with_tests(project)?;
+    if let Err(e) = compdb::write(project, &all) {
         eprintln!("warning: {e}");
     }
-    if let Some(name) = target {
-        graph = graph.select_target(project, name)?;
-    }
+    Ok(all)
+}
+
+/// What `forge test` was asked for.
+struct TestRequest {
+    words: Vec<String>,
+    labels: Vec<String>,
+    skip: Vec<String>,
+    list: bool,
+    jobs: usize,
+    verbose: bool,
+    args: Vec<String>,
+}
+
+/// `forge test`: selects the programs, then (unless only listing) builds
+/// exactly those and runs them. Returns 0 if they all passed, else 1; errors
+/// before running (selection, build) are errors like in any command.
+fn test_project(
+    project: &mut Project,
+    request: TestRequest,
+    printed: usize,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let root = std::path::absolute(&project.root).unwrap_or_else(|_| project.root.clone());
+    let names: Vec<String> = {
+        let selected = test_select::select(
+            &project.configured.tests,
+            &root,
+            &request.words,
+            &request.labels,
+            &request.skip,
+        )?;
+        if request.list {
+            print!("{}", test_select::format_list(&selected));
+            return Ok(0);
+        }
+        check_runnable(project, &selected)?;
+        selected.iter().map(|s| s.name.to_string()).collect()
+    };
+
+    // The progress goes to stderr: stdout is the test report.
+    let opts = BuildOptions {
+        jobs: request.jobs,
+        verbose: request.verbose,
+        progress: Stream::Stderr,
+    };
+    prepare_build(project, opts.jobs, printed)?;
+    let programs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let graph = Graph::for_programs(project, &programs)?;
     build(project, &graph, &ProcessExecutor, opts)?;
-    Ok(())
+
+    let runs = runs_for(project, &names)?;
+    let run_opts = RunOptions {
+        jobs: request.jobs,
+        verbose: request.verbose,
+        extra_args: request.args,
+    };
+    let mut stdout = std::io::stdout().lock();
+    let summary = run_tests(runs, &run_opts, &mut stdout);
+    let _ = std::io::Write::flush(&mut stdout);
+    Ok(if summary.success() { 0 } else { 1 })
+}
+
+/// Programs built for another platform cannot run here (`--list` and
+/// `forge build <test> --target ...` still work).
+fn check_runnable(project: &Project, selected: &[Selected]) -> Result<(), String> {
+    let (os, arch) = host_os_arch().map_err(|e| e.to_string())?;
+    if (project.platform.os, project.platform.arch) == (os, arch) {
+        return Ok(());
+    }
+    let target = format!(
+        "{}-{}",
+        project.platform.arch.as_str(),
+        project.platform.os.as_str()
+    );
+    let table = selected.first().map_or("<test>", |s| s.table.name.as_str());
+    Err(format!(
+        "forge cannot run programs built for {target} on this machine; \
+         `forge build {table} --target {target}` only builds them"
+    ))
 }
 
 /// The bin `forge run` runs: the one named, or the manifest's only one.
@@ -442,7 +584,7 @@ fn write_compdb(
     }
     print_diagnostics(&project.diagnostics, &project.locations, printed);
 
-    let graph = Graph::from_project(project)?;
+    let graph = Graph::with_tests(project)?;
     let written = compdb::write(project, &graph)?;
     if written.is_empty() {
         println!("{} is up to date", compdb::FILE);
@@ -765,6 +907,107 @@ cxx = \"my-c++\"
     }
 
     #[test]
+    fn test_takes_words_filters_and_the_programs_arguments() {
+        let a = cli(&[
+            "test", "engine", "./tests", "-l", "unit", "--label", "fast", "--skip", "slow",
+            "--skip", "x", "--list", "-j", "3", "-v", "--", "a", "--flag", "-l",
+        ]);
+        let Some(Commands::Test {
+            words,
+            label,
+            skip,
+            list,
+            jobs,
+            verbose,
+            args,
+        }) = a.command
+        else {
+            panic!("expected test");
+        };
+        assert_eq!(words, ["engine", "./tests"]);
+        assert_eq!(label, ["unit", "fast"]);
+        assert_eq!(skip, ["slow", "x"]);
+        assert!(list && verbose);
+        assert_eq!(jobs.map(|j| j.get()), Some(3));
+        assert_eq!(args, ["a", "--flag", "-l"]);
+
+        let Some(Commands::Test {
+            words,
+            label,
+            skip,
+            list,
+            args,
+            ..
+        }) = cli(&["test"]).command
+        else {
+            panic!("expected test");
+        };
+        assert!(words.is_empty() && label.is_empty() && skip.is_empty() && args.is_empty());
+        assert!(!list);
+
+        // the global flags are accepted, before or after the subcommand
+        let a = cli(&[
+            "-p",
+            "release",
+            "test",
+            "--target",
+            "arm64-macos",
+            "--opt",
+            "a=b",
+        ]);
+        assert_eq!(a.profile.as_deref(), Some("release"));
+        assert_eq!(a.platform_target.as_deref(), Some("arm64-macos"));
+        assert_eq!(a.opt, ["a=b"]);
+        let a = cli(&["test", "--toolchain", "t.toml", "-p", "release"]);
+        assert_eq!(a.toolchain, Some(PathBuf::from("t.toml")));
+    }
+
+    #[test]
+    fn test_loads_its_dependencies_like_build() {
+        assert!(needs_dependencies(cli(&["test"]).command.as_ref()));
+    }
+
+    #[test]
+    fn test_refuses_programs_built_for_another_platform() {
+        let (_t, root) = project_dir();
+        let (os, arch) = host_os_arch().unwrap();
+        let other = if (os.as_str(), arch.as_str()) == ("linux", "x86_64") {
+            "arm64-linux"
+        } else {
+            "x86_64-linux"
+        };
+        fs::write(
+            root.join("tc.toml"),
+            "[toolchain]\nc = \"my-cc\"\ncxx = \"my-c++\"\n",
+        )
+        .unwrap();
+        let tc = root.join("tc.toml");
+        let a = cli(&[
+            "--target",
+            other,
+            "--toolchain",
+            tc.to_str().unwrap(),
+            "test",
+        ]);
+        let p = load_project(&root.join("project.toml"), &a, &Clang).unwrap();
+        let e = check_runnable(&p, &[]).unwrap_err();
+        assert_eq!(
+            e,
+            format!(
+                "forge cannot run programs built for {other} on this machine; \
+                 `forge build <test> --target {other}` only builds them"
+            )
+        );
+        // the host's own platform is fine, spelled out or not
+        let host = format!("{}-{}", arch.as_str(), os.as_str());
+        let a = cli(&["--target", &host, "test"]);
+        let p = load_project(&root.join("project.toml"), &a, &Clang).unwrap();
+        check_runnable(&p, &[]).unwrap();
+        let p = load_project(&root.join("project.toml"), &cli(&["test"]), &Clang).unwrap();
+        check_runnable(&p, &[]).unwrap();
+    }
+
+    #[test]
     fn only_clean_skips_the_dependencies() {
         for (args, want) in [
             (&["clean"][..], false),
@@ -773,6 +1016,7 @@ cxx = \"my-c++\"
             (&["build"], true),
             (&["graph"], true),
             (&["compdb"], true),
+            (&["test"], true),
             (&["explain"], true),
             (&[], true),
         ] {

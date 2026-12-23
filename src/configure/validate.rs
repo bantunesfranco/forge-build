@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use crate::config::{
     ConfigError,
-    schema::{DepSource, DependencyDecl, FeatureDecl, Manifest, Table, TargetKind},
+    schema::{DepSource, DependencyDecl, FeatureDecl, Manifest, Table, TargetKind, TestScope},
     types::{Define, LibKind, Opt, Subsystem, Warnings},
     vocab::{Arch, Compiler, Os, Platform},
 };
@@ -18,6 +18,7 @@ use crate::configure::lookup::{LookupCtx, expand};
 use crate::configure::merge::Sourced;
 use crate::configure::system_libs::LOGICAL;
 
+use super::test_units::own_lib_message;
 use super::{
     LIST_KEYS, check_output, exe_dependency_message, invalid, logical_dependency_message,
     unknown_dependency_message, unknown_feature_message, unknown_system_message, want_bool,
@@ -52,6 +53,7 @@ pub fn validate(m: &Manifest) -> Result<(), ConfigError> {
     }
     tables.extend(m.dependencies.values().map(|d| &d.settings));
     tables.extend(m.targets.values().map(|t| &t.settings));
+    tables.extend(m.tests.values().map(|t| &t.settings));
     for table in tables {
         for entry in &table.entries {
             names.entry(table, entry)?;
@@ -59,6 +61,31 @@ pub fn validate(m: &Manifest) -> Result<(), ConfigError> {
     }
     for dep in m.dependencies.values() {
         names.dependency_source(dep)?;
+    }
+    for test in m.tests.values() {
+        if let TestScope::Lib(lib) = &test.scope {
+            check_own_lib(&test.settings, lib)?;
+        }
+    }
+    Ok(())
+}
+
+/// A scoped test has full access to its library; listing it in `deps`, under
+/// any condition, is an error.
+fn check_own_lib(table: &Table, lib: &str) -> Result<(), ConfigError> {
+    for e in &table.entries {
+        if e.key.name == "deps"
+            && !e.key.remove
+            && e.value
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(lib)))
+        {
+            return Err(ConfigError::at_key(
+                &table.origin,
+                &e.raw_key,
+                own_lib_message(lib),
+            ));
+        }
     }
     Ok(())
 }

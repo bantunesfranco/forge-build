@@ -144,7 +144,74 @@ pub struct Configured {
     pub units: Vec<Unit>,
     /// Every unit once, consumers before the units they depend on.
     pub link_order: Vec<usize>,
+    /// Test tables by full name. Kept apart from `units`, so nothing that
+    /// walks the units (the build graph, `explain`) sees them.
+    pub tests: Vec<TestUnit>,
     pub diagnostics: Diagnostics,
+}
+
+/// One program of a test table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestProgram {
+    /// `<table>` for a table without `programs`, else `<table>/<stem>`; the
+    /// table name is the full one (`engine/unit`), so `engine/unit/pool`.
+    pub name: String,
+    /// The file of the program, relative to the project root; `None` for a
+    /// table without `programs`, whose one program is all of `sources`.
+    pub entry: Option<PathBuf>,
+}
+
+/// A configured test table (`[test.<name>]` or `[lib.<lib>.test.<name>]`).
+#[derive(Debug)]
+pub struct TestUnit {
+    /// The full name: `scenes`, `engine/unit`.
+    pub name: String,
+    /// The table it is written in: `test.scenes`, `lib.engine.test.unit`.
+    pub origin: String,
+    /// The library a scoped test belongs to, which it has full access to.
+    pub lib: Option<String>,
+    /// The library's index in `Configured::units` (scoped tests only).
+    pub lib_unit: Option<usize>,
+    /// Resolved like a `bin`: its own settings, `deps`, warnings, `opt`, ...
+    /// `unit.sources` are the shared `sources` files (compiled once, linked
+    /// into every program); the `programs` files are in `programs`. Not in
+    /// `Configured::units`. `unit.name` is the full table name and `unit.output`
+    /// the `output` key if set, else the full name (it can contain `/`).
+    pub unit: Unit,
+    pub labels: Vec<String>,
+    pub args: Vec<String>,
+    /// Per program; `None` when the table sets none.
+    pub timeout: Option<std::time::Duration>,
+    /// At least one. Files of `programs` in path order.
+    pub programs: Vec<TestProgram>,
+}
+
+/// What a test sees: the test's own settings, the library's for a scoped test
+/// and what their dependencies export.
+#[derive(Debug, Default)]
+pub struct TestEffective {
+    /// `defines`, `include` and `flags` for compiling every file of the table
+    /// (`sources` and `programs`). For a scoped test: the test's own private and
+    /// public side, then everything the library's own sources compile with
+    /// (its private and public side, which include forge's `<NAME>_BUILDING`),
+    /// then what the dependencies of both export. The library's
+    /// `warnings` and `warnings_as_errors` are not part of this.
+    pub compile: Settings,
+    /// The library whose object files the test links directly (not its archive
+    /// or shared library): a scoped test of a library that has sources. Its
+    /// objects are the ones the library is built from.
+    pub link_objects: Option<usize>,
+    /// Libraries to link, like `Effective::link_units`, for the test's `deps`
+    /// merged with the library's, each once. Never the tested library.
+    pub link_units: Vec<usize>,
+    /// Every unit the link takes in, in `link_order` (nothing behind a shared
+    /// library): `link_units` and the prebuilt dependencies among them, whose
+    /// files `Project` looks up.
+    pub reach: Vec<usize>,
+    /// System libraries of the test, the library and what their link reaches.
+    pub link_system: Vec<SystemLib>,
+    /// Raw link flags of the test, the library and what their link reaches.
+    pub link_flags: Vec<String>,
 }
 
 /// What one unit sees: its own settings plus what its dependencies export.
@@ -385,6 +452,124 @@ pub fn effective(c: &Configured, unit: usize) -> Effective {
         link_system,
         link_flags,
     }
+}
+
+/// The library a scoped test of `lib` links as objects: one with sources.
+fn has_objects(kind: UnitKind) -> bool {
+    matches!(kind, UnitKind::Lib | UnitKind::SharedLib)
+}
+
+/// [`effective`] for a test table. A top-level test is a bin that is not in
+/// `units`. A scoped test is that, plus the library: it compiles with
+/// everything the library's own sources compile with (private and public side,
+/// and what the library's dependencies export), and it links the library's
+/// objects with the library's own link inputs merged into its own `deps`, each
+/// unit once (spec "Full access").
+pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
+    let index = name_index(c);
+    let lib = test.lib_unit.map(|l| (l, &c.units[l]));
+    let mut roots = edges_of(&index, &test.unit.deps);
+    if let Some((l, _)) = lib {
+        roots.extend(edges(c, &index, l));
+    }
+
+    let mut compile = Settings::default();
+    let sides = [&test.unit.private, &test.unit.public]
+        .into_iter()
+        .chain(lib.into_iter().flat_map(|(_, u)| [&u.private, &u.public]));
+    let sides: Vec<&Settings> = sides.collect();
+    for side in &sides {
+        append_compile(&mut compile, side);
+    }
+    let mut seen = HashSet::new();
+    for (dep, _) in &roots {
+        export_into(c, &index, *dep, &mut seen, &mut compile);
+    }
+
+    // As `link_reach`, from the dependencies of the test and the library.
+    let mut reached = HashSet::new();
+    let mut stack = Vec::new();
+    for (dep, _) in &roots {
+        if reached.insert(*dep) {
+            stack.push(*dep);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        if c.units[u].kind == UnitKind::SharedLib {
+            continue;
+        }
+        for (dep, _) in edges(c, &index, u) {
+            if reached.insert(dep) {
+                stack.push(dep);
+            }
+        }
+    }
+    let reach: Vec<usize> = c
+        .link_order
+        .iter()
+        .copied()
+        .filter(|u| reached.contains(u))
+        .collect();
+    let link_units = reach
+        .iter()
+        .copied()
+        .filter(|u| {
+            matches!(
+                c.units[*u].kind,
+                UnitKind::Lib | UnitKind::SharedLib | UnitKind::Dep(DepKind::Sources)
+            )
+        })
+        .collect();
+
+    let mut link_system = Vec::new();
+    let mut link_flags = Vec::new();
+    for side in &sides {
+        push_unique(&mut link_system, &side.system);
+        push_unique(&mut link_flags, &side.link_flags);
+    }
+    for &u in &reach {
+        let reached = &c.units[u];
+        if reached.kind == UnitKind::SharedLib {
+            continue;
+        }
+        for side in [&reached.private, &reached.public] {
+            push_unique(&mut link_system, &side.system);
+            push_unique(&mut link_flags, &side.link_flags);
+        }
+    }
+
+    TestEffective {
+        compile,
+        link_objects: lib.filter(|(_, u)| has_objects(u.kind)).map(|(l, _)| l),
+        link_units,
+        reach,
+        link_system,
+        link_flags,
+    }
+}
+
+/// The units a test starts from: its own `deps`, and for a scoped test those
+/// of its library (the library itself is a unit of its own).
+pub fn test_roots(c: &Configured, test: &TestUnit) -> Vec<usize> {
+    let index = name_index(c);
+    let mut roots: Vec<usize> = edges_of(&index, &test.unit.deps)
+        .into_iter()
+        .map(|(u, _)| u)
+        .collect();
+    if let Some(lib) = test.lib_unit {
+        roots.extend(edges(c, &index, lib).into_iter().map(|(u, _)| u));
+    }
+    roots
+}
+
+/// `deps` as indices into the units. Names were validated by `configure`.
+fn edges_of(
+    index: &HashMap<&str, usize>,
+    deps: &[(String, Visibility)],
+) -> Vec<(usize, Visibility)> {
+    deps.iter()
+        .filter_map(|(n, v)| index.get(n.as_str()).map(|i| (*i, *v)))
+        .collect()
 }
 
 #[cfg(test)]

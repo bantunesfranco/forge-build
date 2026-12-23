@@ -7,8 +7,8 @@ use std::{
     process::Output,
 };
 
-use common::{Fixture, VersionStub, real_cxx};
-use forge_build::project::Project;
+use common::{Fixture, VersionStub, exe, real_cxx};
+use forge_build::project::{BuildTargetKind, Project};
 
 /// A fixture whose root already holds a `project.toml`: `forge init` in a
 /// directory below it must not see that manifest.
@@ -65,6 +65,7 @@ fn sources_of(project: &Project) -> Vec<String> {
     let mut all: Vec<String> = project
         .targets
         .iter()
+        .filter(|t| t.kind != BuildTargetKind::Test)
         .flat_map(|t| t.sources.iter())
         .map(|s| s.display().to_string().replace('\\', "/"))
         .collect();
@@ -165,7 +166,7 @@ fn an_existing_manifest_is_refused_and_nothing_is_touched() {
 }
 
 #[test]
-fn existing_sources_get_only_a_manifest() {
+fn existing_sources_are_found_and_listed_in_the_manifest() {
     let f = parent();
     f.write("proj/srcs/main.cpp", "int main() {}\n");
     f.write("proj/srcs/core/engine.cpp", "int engine() { return 1; }\n");
@@ -303,4 +304,242 @@ fn a_name_that_cannot_be_valid_is_an_error_and_nothing_is_written() {
     let out = init_in(&f, "named", &["--name", "tool_1"]);
     assert!(out.status.success(), "{}", text(&out).1);
     assert!(read(&f, "named/project.toml").contains("[bin.tool_1]"));
+}
+
+/// A C compiler, like `real_cxx`.
+fn real_cc() -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    candidates.extend(std::env::var("CC").ok().filter(|v| !v.is_empty()));
+    candidates.extend(["gcc", "clang", "cc"].map(String::from));
+    candidates.into_iter().find(|c| {
+        std::process::Command::new(c)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// The test files of every `[test.*]` table, sorted, as forge loads them.
+fn test_sources(project: &Project) -> Vec<String> {
+    let mut all: Vec<String> = project
+        .configured
+        .tests
+        .iter()
+        .flat_map(|t| t.unit.sources.iter())
+        .map(|s| s.display().to_string().replace('\\', "/"))
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_new_project_lists_its_smoke_test() {
+    let f = parent();
+    let out = init_in(&f, "hello", &[]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let manifest = read(&f, "hello/project.toml");
+    assert!(manifest.contains("[test.smoke]"), "{manifest}");
+    assert!(!manifest.contains("[test.hello]"), "{manifest}");
+    assert!(read(&f, "hello/tests/smoke.cpp").contains("assert"));
+    assert!(stdout.contains("tests/smoke.cpp"), "{stdout}");
+    assert!(stdout.contains("forge test"), "{stdout}");
+    // the bin is still the only program source
+    assert_eq!(sources_of(&load(&f, "hello")), ["src/main.cpp"]);
+    assert_eq!(test_sources(&load(&f, "hello")), ["tests/smoke.cpp"]);
+}
+
+#[test]
+fn a_new_c_project_gets_a_c_smoke_test() {
+    let f = parent();
+    let out = init_in(&f, "plain", &["--lang", "c"]);
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(read(&f, "plain/tests/smoke.c").contains("<assert.h>"));
+    assert!(!f.root.join("plain/tests/smoke.cpp").exists());
+    assert_eq!(test_sources(&load(&f, "plain")), ["tests/smoke.c"]);
+}
+
+#[test]
+fn existing_sources_without_tests_get_a_smoke_test_and_stay_untouched() {
+    let f = parent();
+    f.write("proj/src/main.cpp", "int main() {}\n");
+    f.write("proj/src/util/u.cpp", "int u() { return 0; }\n");
+    // a recursive glob for another extension cannot reach tests/smoke.cpp
+    f.write("proj/gen.cc", "int g() { return 0; }\n");
+    let before = snapshot(&f.root.join("proj"));
+
+    let out = init(&f, "proj", &[]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+
+    let after = snapshot(&f.root.join("proj"));
+    for (path, content) in &before {
+        assert_eq!(after.get(path), Some(content), "{}", path.display());
+    }
+    let added: Vec<String> = after
+        .keys()
+        .filter(|p| !before.contains_key(*p))
+        .map(|p| p.display().to_string().replace('\\', "/"))
+        .collect();
+    assert_eq!(added, ["project.toml", "tests/smoke.cpp"]);
+
+    // the manifest loads: the overlap check does not fire
+    let project = load(&f, "proj");
+    assert_eq!(
+        sources_of(&project),
+        ["gen.cc", "src/main.cpp", "src/util/u.cpp"]
+    );
+    assert_eq!(test_sources(&project), ["tests/smoke.cpp"]);
+}
+
+#[test]
+fn a_top_level_recursive_glob_of_the_tests_extension_skips_the_scaffold() {
+    for (top, below, ext, main) in [
+        ("main.cpp", "util/u.cpp", "cpp", "int main() {}\n"),
+        ("main.c", "util/u.c", "c", "int main(void) { return 0; }\n"),
+    ] {
+        let f = parent();
+        f.write(&format!("proj/{top}"), main);
+        f.write(&format!("proj/{below}"), "int u(void) { return 0; }\n");
+        let before = snapshot(&f.root.join("proj"));
+
+        let out = init(&f, "proj", &[]);
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stdout}{stderr}");
+
+        // the globs are what they always were, and no test is added
+        let manifest = read(&f, "proj/project.toml");
+        assert!(
+            manifest.contains(&format!("sources = [\"**/*.{ext}\"]")),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("[test"), "{manifest}");
+        assert!(!f.root.join("proj/tests").exists());
+        assert!(!stdout.contains("forge test"), "{stdout}");
+        let after = snapshot(&f.root.join("proj"));
+        let added: Vec<_> = after.keys().filter(|p| !before.contains_key(*p)).collect();
+        assert_eq!(added, [&PathBuf::from("project.toml")]);
+        assert!(test_sources(&load(&f, "proj")).is_empty());
+    }
+}
+
+#[test]
+fn an_existing_tests_directory_means_no_test_at_all() {
+    let f = parent();
+    f.write("proj/src/main.c", "int main(void) { return 0; }\n");
+    f.write("proj/tests/mine.c", "int main(void) { return 0; }\n");
+    let before = snapshot(&f.root.join("proj"));
+
+    let out = init(&f, "proj", &[]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let manifest = read(&f, "proj/project.toml");
+    assert!(!manifest.contains("[test"), "{manifest}");
+    assert!(!stdout.contains("forge test"), "{stdout}");
+    assert!(!stdout.contains("smoke"), "{stdout}");
+
+    let after = snapshot(&f.root.join("proj"));
+    let added: Vec<_> = after.keys().filter(|p| !before.contains_key(*p)).collect();
+    assert_eq!(added, [&PathBuf::from("project.toml")]);
+    load(&f, "proj");
+}
+
+#[test]
+fn existing_c_sources_get_a_c_test() {
+    let f = parent();
+    f.write("cproj/src/main.c", "int main(void) { return 0; }\n");
+    assert!(init(&f, "cproj", &[]).status.success());
+    assert!(f.root.join("cproj/tests/smoke.c").is_file());
+    assert!(!f.root.join("cproj/tests/smoke.cpp").exists());
+    let project = load(&f, "cproj");
+    assert_eq!(sources_of(&project), ["src/main.c"]);
+    assert_eq!(test_sources(&project), ["tests/smoke.c"]);
+}
+
+#[test]
+fn a_project_named_smoke_still_loads() {
+    let f = parent();
+    let out = init_in(&f, "smoke", &[]);
+    assert!(out.status.success(), "{}", text(&out).1);
+    let project = load(&f, "smoke");
+    assert_eq!(test_sources(&project), ["tests/smoke.cpp"]);
+}
+
+/// `forge init`, then `forge test` passes and `forge build` builds the bin only.
+fn init_test_and_build(f: &Fixture, dir: &str, tests: &str) {
+    let out = f.forge(&["init", dir]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let root = f.root.join(dir);
+
+    let out = f.forge_in(&root, &["test"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("PASS smoke ("), "{stdout}");
+    assert!(stdout.contains("1 passed, 0 failed"), "{stdout}");
+    assert!(root.join("build/debug/test").join(exe("smoke")).exists());
+
+    // a fresh build of the same project: only the bin
+    std::fs::remove_dir_all(root.join("build")).unwrap();
+    let out = f.forge_in(&root, &["build"]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        !stdout.contains(tests) && !stderr.contains(tests),
+        "{stdout}{stderr}"
+    );
+    assert!(root.join("build/debug/bin").join(exe(dir)).exists());
+    assert!(!root.join("build/debug/test").exists());
+}
+
+#[test]
+fn a_new_cxx_project_passes_forge_test_and_build_leaves_the_test_out() {
+    let Some(cxx) = real_cxx() else {
+        eprintln!("skipped: no C++ compiler");
+        return;
+    };
+    let f = Fixture::with_toolchain(
+        "[workspace]\nname = \"parent\"\nversion = \"1\"\n",
+        &cxx,
+        &cxx,
+    );
+    init_test_and_build(&f, "greeter", "smoke");
+}
+
+#[test]
+fn a_new_c_project_passes_forge_test() {
+    let (Some(cc), Some(cxx)) = (real_cc(), real_cxx()) else {
+        eprintln!("skipped: no C compiler");
+        return;
+    };
+    let f = Fixture::with_toolchain(
+        "[workspace]\nname = \"parent\"\nversion = \"1\"\n",
+        &cc,
+        &cxx,
+    );
+    let out = f.forge(&["init", "--lang", "c", "cgreeter"]);
+    assert!(out.status.success(), "{}", text(&out).1);
+    let root = f.root.join("cgreeter");
+    let out = f.forge_in(&root, &["test"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("1 passed, 0 failed"), "{stdout}");
+}
+
+#[test]
+fn existing_top_level_sources_still_build_without_a_test() {
+    let Some(cxx) = real_cxx() else {
+        eprintln!("skipped: no C++ compiler");
+        return;
+    };
+    let f = Fixture::with_toolchain(
+        "[workspace]\nname = \"parent\"\nversion = \"1\"\n",
+        &cxx,
+        &cxx,
+    );
+    f.write("old/main.cpp", "int main() { return 0; }\n");
+    assert!(f.forge(&["init", "old"]).status.success());
+    let out = f.forge_in(&f.root.join("old"), &["build"]);
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(!f.root.join("old/tests").exists());
 }

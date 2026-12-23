@@ -13,13 +13,14 @@ plan without running anything.
 
 ## Features
 
-- A declarative `project.toml` manifest ([spec 0.4](docs/manifest-spec.md)): no conditionals or scripting, one key grammar for platforms, compilers and architectures.
+- A declarative `project.toml` manifest ([spec 0.5](docs/manifest-spec.md)): no conditionals or scripting, one key grammar for platforms, compilers and architectures.
 - Typed options (`--opt name=value`) and features that bundle defines, flags and libraries.
 - C and C++ in one project, static and shared libraries and executables, and dependencies from a local path, git, CMake or the system.
 - `project.lock` pins git dependencies to a commit.
 - Header dependencies from the compiler itself, not from guessing.
 - Rebuild decisions from **file contents**, not timestamps.
 - Parallel compilation (`-j N`) that never links before its objects exist.
+- `forge test`: tests are declared in the manifest, a library's tests get full access to it, and you select by name, library, label or path.
 - A persistent, versioned, atomically written build database, one per profile and target platform.
 - `explain`: the merged configuration of a target with the origin of every value, and the planner's decision and reason for every task.
 - Failures never look like successes: a failed task is never recorded as up to date.
@@ -56,21 +57,23 @@ Build is up to date
 Build successful
 ```
 
-To start a new project, run `forge init my-app`, then `cd my-app && forge run`.
+To start a new project, run `forge init my-app`, then `cd my-app && forge run`. It also adds a starter test: `forge test`.
 
 `forge explain` shows what a rebuild would do and why, without running anything.
 The `examples/` directory has more projects. `examples/features` uses an option, a
 variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries.
 `examples/shared-library` is a shared library that links a static one;
 `forge --opt lib_kind=static build` builds the same project all static.
+`examples/testing` is a library with a scoped test and a top-level test, for `forge test`.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `forge build [NAME] [-j N] [-v]` | Build all targets, or the named target and its dependency closure. `-v` prints each command and why it runs. |
+| `forge build [NAME] [-j N] [-v]` | Build all libraries and bins, or the named target and its dependency closure. Test programs are built only when named. `-v` prints each command and why it runs. |
+| `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [-- ARGS...]` | Build the selected test programs and run them in parallel. See Tests below. |
 | `forge run [NAME] [-j N] [-v] [-- ARGS...]` | Build the bin (and its dependency closure, like `forge build NAME`), then run it. Without a name, the manifest's only bin; with several bins you must name one. Arguments after `--` go to the program unchanged. It runs in the directory you started `forge` from, with your environment and standard streams, and `forge` exits with its exit code (128 plus the signal number on Unix when a signal killed it). A `Running <path>` line and the build progress (`Compiling ...`, `Build is up to date`) go to stderr, so stdout holds only the program's output. If the build fails the program is not run. With `--target` for another platform it builds but refuses to run. |
-| `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
+| `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. A new project also gets `tests/smoke.cpp` (or `.c`), a test with plain asserts, and a `[test.smoke]` table for it; for existing sources it does so only when there is no `tests/` directory and the generated globs would not match the file. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
 | `forge compdb` | Write `compile_commands.json` for editors without building anything (see Editor support). |
 | `forge explain [NAME\|PATH]` | With a lib, bin or dependency name: its merged configuration and where every value came from, then why its archive or link task would rebuild. With a path: why that file is rebuilt. With nothing: one line per task. |
 | `forge graph [NAME] [--dot]` | Print all tasks or a target's dependency closure; `--dot` emits Graphviz (`... \| dot -Tpng -o graph.png`). |
@@ -134,7 +137,8 @@ defines.windows = ["NOMINMAX"]
 Any key can take a visibility and a condition suffix (`defines.public.macos`).
 Targets are `[lib.<name>]` (a static library by default, or a shared one with
 `kind = "shared"`) and `[bin.<name>]` (an executable, `build/<profile>/bin/`). Unknown tables, keys and
-conditions are errors that name the key and the file.
+conditions are errors that name the key and the file. Tests are `[test.<name>]` and
+`[lib.<lib>.test.<name>]` (see Tests).
 
 The dotted-key grammar is only lexically TOML: Forge has its own reader, and generic
 TOML tools or editors may flag `project.toml` files.
@@ -179,6 +183,78 @@ deps    = ["engine"]
   the executables and shared libraries get a run path relative to their own
   location (`$ORIGIN/../lib` and `$ORIGIN`, or `@loader_path/../lib` and
   `@loader_path`). Moving the files elsewhere is up to you; there is no install step.
+
+### Tests
+
+A test is a program that exits with 0 when it passes. forge builds the test programs,
+runs them and reports one result per program, whatever is inside (plain `assert`s,
+doctest, Catch2, GoogleTest). There are two kinds of table:
+
+```toml
+[lib.engine]
+sources        = ["src/**/*.cpp"]
+include.public = ["include"]
+include        = ["src"]                  # private
+
+# A test of engine, with full access to it: its private headers, defines and
+# internal functions. Each file in `programs` is a program of its own
+# (engine/unit/pool, engine/unit/vec); `sources` are linked into every one.
+[lib.engine.test.unit]
+programs = ["tests/unit/*.cpp"]
+sources  = ["tests/support/*.cpp"]
+labels   = ["unit"]
+
+# A test of public APIs only, like a bin. Name: scenes.
+[test.scenes]
+sources = ["tests/scenes/*.cpp"]
+deps    = ["engine"]
+labels  = ["integration", "slow"]
+args    = ["--data", "tests/data"]
+timeout = "2m"
+```
+
+A scoped test links the library's object files, so it reaches internal functions even
+when the library is shared. Both kinds take every `bin` key except `output`, and `programs`, `labels`,
+`args` and `timeout`. `forge build` skips tests unless you name one. Programs are
+written to `build/<profile>/test/<name>`. A file that is both a test source and a
+`lib` or `bin` source is an error. The [specification](docs/manifest-spec.md) (6.6) has
+the rules.
+
+`forge test` words select by table name, library, label or path, and add up; with no
+words everything runs. A word that matches nothing is an error, so a typo never runs
+zero tests.
+
+| Command | Runs |
+| --- | --- |
+| `forge test` | everything |
+| `forge test engine` | every test scoped under `lib.engine` |
+| `forge test engine/unit` | that table's programs |
+| `forge test unit` | everything labelled `unit` |
+| `forge test engine -l unit` | `engine`'s tests labelled `unit` |
+| `forge test ./tests/unit` | programs built from files under that path |
+| `forge test engine/unit/pool` | that one program |
+| `forge test --skip slow` | everything except `slow` |
+| `forge test -- --gtest_filter=Pool.*` | everything, with these arguments for every program |
+| `forge test --list` | lists the programs; builds and runs nothing |
+
+```text
+$ forge test
+PASS engine/unit/vec (0.01s)
+FAIL engine/unit/pool (exit 1)
+tests/unit/pool.cpp:12: check failed: pool.size() == 3
+PASS scenes (1.20s)
+
+2 passed, 1 failed
+Failed:
+  engine/unit/pool
+```
+
+Build progress goes to stderr, so stdout holds only the report. A failed program's
+output follows its line; `-v` shows it for passing programs too. The exit code is 0 if
+every selected program passed and 1 if any failed or anything went wrong before
+running. A program that runs past its `timeout` fails (`FAIL scenes (timed out after
+2m)`), and it is killed with every process it started. Programs run in the manifest
+directory. `--target` must be the host's platform, except with `--list`.
 
 ### Dependencies and `project.lock`
 
@@ -335,6 +411,7 @@ per task, in one piece, so parallel builds stay readable.
 build/<profile>/obj/<target>/<source>.o  objects, grouped by target
 build/<profile>/dep/<target>/<source>.o.d depfiles
 build/<profile>/bin/<target>             executable targets
+build/<profile>/test/<program>           test programs (`forge test`)
 build/<profile>/lib/lib<target>.a        static library targets
 build/<profile>/lib/lib<target>.so       shared library targets (Linux; `.dylib` on macOS)
 build/<profile>/bin/<target>.dll         shared library targets (Windows), import library in lib/
@@ -367,6 +444,7 @@ so switching between them never rebuilds.
 | `compdb` | The JSON compilation database for editors |
 | `init` | `forge init`: a starter project or a manifest for existing sources |
 | `build`, `executor` | The scheduler and the process boundary (a trait, so tests can fake it) |
+| `test_select`, `test_runner` | `forge test`: choosing programs, and running them with timeouts and a report |
 | `explain` | Renders merged configuration and the plan |
 
 ## Development

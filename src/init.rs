@@ -10,12 +10,14 @@ use std::{
 
 use walkdir::WalkDir;
 
-use crate::lang::Lang;
+use crate::{discover::glob_match, lang::Lang};
 
 const MANIFEST: &str = "project.toml";
 const GITIGNORE: &str = ".gitignore";
 /// Directories next to the manifest that are taken as include directories.
 const INCLUDE_DIRS: [&str; 3] = ["include", "inc", "incs"];
+/// Where the starter test goes, and the directory that stops init adding one.
+const TESTS_DIR: &str = "tests";
 
 /// What `init` did, for the caller to print.
 #[derive(Debug)]
@@ -25,6 +27,8 @@ pub struct Created {
     pub files: Vec<String>,
     /// For existing sources: the source globs and include directories found.
     pub detected: Option<Detected>,
+    /// Whether a starter test (`tests/smoke.*`) was added.
+    pub tests: bool,
 }
 
 #[derive(Debug)]
@@ -50,30 +54,55 @@ pub fn init(dir: &Path, name: Option<&str>, lang: Option<Lang>) -> Result<Create
     let manifest;
     let mut detected = None;
     let mut starter = None;
+    let test;
     if found.files == 0 {
         let lang = lang.unwrap_or(Lang::Cxx);
+        let globs = [glob_for("src", lang)];
+        let smoke = smoke_fits(dir, &globs, lang).then_some(lang);
         manifest = manifest_text(
             &name,
             &BTreeSet::from([lang]),
-            &[glob_for("src", lang)],
+            &globs,
             &[],
+            smoke.map(|l| smoke_table(&name, l)).as_deref(),
         );
         starter = Some(lang);
+        test = smoke;
     } else {
         let mut langs = found.langs.clone();
         langs.extend(lang);
         let globs = found.globs();
+        // A starter test only where there is no `tests` yet, so nothing of the
+        // user's is mixed up with it, and only where the program's globs do not
+        // reach it: a top-level `**/*.cpp` would build it into the program.
+        // The globs are never changed to make room for it.
+        let smoke = Some(
+            // the explicit language, else C++ when the sources have any
+            lang.unwrap_or(if langs.contains(&Lang::Cxx) {
+                Lang::Cxx
+            } else {
+                Lang::C
+            }),
+        )
+        .filter(|l| smoke_fits(dir, &globs, *l));
         let include: Vec<String> = INCLUDE_DIRS
             .iter()
             .filter(|d| dir.join(d).is_dir())
             .map(|d| d.to_string())
             .collect();
-        manifest = manifest_text(&name, &langs, &globs, &include);
+        manifest = manifest_text(
+            &name,
+            &langs,
+            &globs,
+            &include,
+            smoke.map(|l| smoke_table(&name, l)).as_deref(),
+        );
         detected = Some(Detected {
             files: found.files,
             globs,
             include,
         });
+        test = smoke;
     }
 
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -91,10 +120,19 @@ pub fn init(dir: &Path, name: Option<&str>, lang: Option<Lang>) -> Result<Create
             files.push(GITIGNORE.to_string());
         }
     }
+    if let Some(lang) = test {
+        let (file, text) = smoke_source(lang);
+        let path = dir.join(&file);
+        fs::create_dir_all(dir.join(TESTS_DIR))
+            .map_err(|e| format!("cannot create {}: {e}", dir.join(TESTS_DIR).display()))?;
+        write_new(&path, text)?;
+        files.push(file);
+    }
     Ok(Created {
         name,
         files,
         detected,
+        tests: test.is_some(),
     })
 }
 
@@ -246,6 +284,7 @@ fn manifest_text(
     langs: &BTreeSet<Lang>,
     sources: &[String],
     include: &[String],
+    test: Option<&str>,
 ) -> String {
     let list = |items: &[String]| {
         items
@@ -272,7 +311,65 @@ fn manifest_text(
     if !include.is_empty() {
         text.push_str(&format!("include = [{}]\n", list(include)));
     }
+    if let Some(test) = test {
+        text.push('\n');
+        text.push_str(test);
+    }
     text
+}
+
+/// Whether the starter test can be added: nothing is named `tests` yet, and
+/// none of the program's globs matches the test's file.
+fn smoke_fits(dir: &Path, globs: &[String], lang: Lang) -> bool {
+    let (file, _) = smoke_source(lang);
+    !dir.join(TESTS_DIR).exists() && !globs.iter().any(|g| glob_match(g, &file))
+}
+
+/// The extension of the starter test's file.
+fn lang_ext(lang: Lang) -> &'static str {
+    match lang {
+        Lang::C => "c",
+        Lang::Cxx => "cpp",
+    }
+}
+
+/// The starter test's table. The test is not named after the project: the bin
+/// is, and a test may not share a bin's name.
+fn smoke_table(project: &str, lang: Lang) -> String {
+    let name = if project == "smoke" {
+        "smoke_test"
+    } else {
+        "smoke"
+    };
+    format!(
+        "[test.{name}]\nsources = [\"{TESTS_DIR}/smoke.{}\"]\n",
+        lang_ext(lang)
+    )
+}
+
+/// The starter test (relative path, content): plain asserts, no framework.
+fn smoke_source(lang: Lang) -> (String, &'static str) {
+    let text = match lang {
+        Lang::Cxx => concat!(
+            "// A test is a program that passes when it exits 0. `forge test` builds and\n",
+            "// runs the ones listed in project.toml.\n",
+            "#include <cassert>\n\n",
+            "int main() {\n",
+            "    assert(1 + 1 == 2);\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+        Lang::C => concat!(
+            "/* A test is a program that passes when it exits 0. `forge test` builds and\n",
+            "   runs the ones listed in project.toml. */\n",
+            "#include <assert.h>\n\n",
+            "int main(void) {\n",
+            "    assert(1 + 1 == 2);\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    };
+    (format!("{TESTS_DIR}/smoke.{}", lang_ext(lang)), text)
 }
 
 /// A TOML basic string.
@@ -407,6 +504,179 @@ mod tests {
             places(&[("core", "cpp"), ("ui", "cpp"), ("core2", "cpp")]).globs(),
             ["core/**/*.cpp", "core2/**/*.cpp", "ui/**/*.cpp"]
         );
+    }
+
+    fn tmp() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        (t, dir)
+    }
+
+    fn put(dir: &Path, rel: &str, text: &str) {
+        let p = dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    fn manifest_of(dir: &Path) -> String {
+        fs::read_to_string(dir.join(MANIFEST)).unwrap()
+    }
+
+    #[test]
+    fn a_new_cxx_project_gets_a_smoke_test() {
+        let (_t, dir) = tmp();
+        let created = init(&dir, Some("app"), None).unwrap();
+        let manifest = manifest_of(&dir);
+        assert!(
+            manifest.contains("[test.smoke]\nsources = [\"tests/smoke.cpp\"]\n"),
+            "{manifest}"
+        );
+        assert!(created.files.contains(&"tests/smoke.cpp".to_string()));
+        assert!(created.tests);
+        let test = fs::read_to_string(dir.join("tests/smoke.cpp")).unwrap();
+        assert!(test.contains("#include <cassert>"), "{test}");
+        assert!(test.contains("forge test"), "{test}");
+        assert!(!dir.join("tests/smoke.c").exists());
+    }
+
+    #[test]
+    fn a_new_c_project_gets_a_c_smoke_test() {
+        let (_t, dir) = tmp();
+        init(&dir, Some("app"), Some(Lang::C)).unwrap();
+        let manifest = manifest_of(&dir);
+        assert!(
+            manifest.contains("[test.smoke]\nsources = [\"tests/smoke.c\"]\n"),
+            "{manifest}"
+        );
+        let test = fs::read_to_string(dir.join("tests/smoke.c")).unwrap();
+        assert!(test.contains("#include <assert.h>"), "{test}");
+        assert!(test.contains("forge test"), "{test}");
+        assert!(!dir.join("tests/smoke.cpp").exists());
+    }
+
+    #[test]
+    fn a_project_named_smoke_keeps_its_bin_and_names_the_test_apart() {
+        let (_t, dir) = tmp();
+        init(&dir, Some("smoke"), None).unwrap();
+        let manifest = manifest_of(&dir);
+        assert!(manifest.contains("[bin.smoke]"), "{manifest}");
+        assert!(manifest.contains("[test.smoke_test]"), "{manifest}");
+        assert!(!manifest.contains("[test.smoke]"), "{manifest}");
+    }
+
+    #[test]
+    fn existing_sources_get_a_test_only_without_a_tests_directory() {
+        let (_t, dir) = tmp();
+        put(&dir, "src/main.c", "int main(void) { return 0; }\n");
+        let created = init(&dir, Some("app"), None).unwrap();
+        assert!(created.tests);
+        assert!(manifest_of(&dir).contains("sources = [\"tests/smoke.c\"]"));
+        assert!(dir.join("tests/smoke.c").is_file());
+        // the language is the sources'
+        assert!(!dir.join("tests/smoke.cpp").exists());
+
+        let (_t2, dir) = tmp();
+        put(&dir, "src/main.cpp", "int main() {}\n");
+        put(&dir, "tests/mine.cpp", "int main() {}\n");
+        put(&dir, "tests/notes.txt", "keep");
+        let created = init(&dir, Some("app"), None).unwrap();
+        assert!(!created.tests);
+        let manifest = manifest_of(&dir);
+        assert!(!manifest.contains("[test"), "{manifest}");
+        assert!(!dir.join("tests/smoke.cpp").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("tests/notes.txt")).unwrap(),
+            "keep"
+        );
+        assert!(created.files.iter().all(|f| !f.starts_with("tests")));
+    }
+
+    #[test]
+    fn a_file_named_tests_is_left_alone() {
+        let (_t, dir) = tmp();
+        put(&dir, "src/main.cpp", "int main() {}\n");
+        put(&dir, "tests", "not a directory");
+        let created = init(&dir, Some("app"), None).unwrap();
+        assert!(!created.tests);
+        assert_eq!(
+            fs::read_to_string(dir.join("tests")).unwrap(),
+            "not a directory"
+        );
+    }
+
+    #[test]
+    fn a_file_named_tests_in_an_empty_directory_gets_no_test_either() {
+        let (_t, dir) = tmp();
+        put(&dir, "tests", "not a directory");
+        let created = init(&dir, Some("app"), None).unwrap();
+        assert!(!created.tests);
+        assert_eq!(
+            fs::read_to_string(dir.join("tests")).unwrap(),
+            "not a directory"
+        );
+        let manifest = manifest_of(&dir);
+        assert!(!manifest.contains("[test"), "{manifest}");
+        assert!(dir.join("src/main.cpp").is_file());
+        assert!(created.files.iter().all(|f| !f.starts_with("tests")));
+    }
+
+    #[test]
+    fn any_glob_that_matches_the_smoke_file_skips_the_test() {
+        let (_t, dir) = tmp();
+        // Not the plain `**/*.cpp`, but they reach tests/smoke.cpp all the same.
+        for glob in [
+            "t*/**/*.cpp",
+            "tests/**/*.cpp",
+            "te?ts/*.cpp",
+            "**/smoke.cpp",
+            "**/*.cpp",
+        ] {
+            assert!(!smoke_fits(&dir, &[glob.to_string()], Lang::Cxx), "{glob}");
+        }
+        // These cannot.
+        for glob in ["src/**/*.cpp", "t*/**/*.c", "tests2/**/*.cpp", "**/*.cc"] {
+            assert!(smoke_fits(&dir, &[glob.to_string()], Lang::Cxx), "{glob}");
+        }
+        assert!(!smoke_fits(&dir, &["t*/*.c".to_string()], Lang::C));
+        // One matching glob among others is enough.
+        assert!(!smoke_fits(
+            &dir,
+            &["src/**/*.cpp".to_string(), "t*/**/*.cpp".to_string()],
+            Lang::Cxx
+        ));
+    }
+
+    #[test]
+    fn a_top_level_recursive_glob_of_the_tests_extension_skips_the_test() {
+        for (top, below, ext) in [
+            ("main.cpp", "util/u.cpp", "cpp"),
+            ("main.c", "util/u.c", "c"),
+        ] {
+            let (_t, dir) = tmp();
+            put(&dir, top, "int main() {}\n");
+            put(&dir, below, "int f() { return 0; }\n");
+            let created = init(&dir, Some("app"), None).unwrap();
+            assert!(!created.tests);
+            assert_eq!(created.detected.unwrap().globs, [format!("**/*.{ext}")]);
+            let manifest = manifest_of(&dir);
+            assert!(
+                manifest.contains(&format!("sources = [\"**/*.{ext}\"]")),
+                "{manifest}"
+            );
+            assert!(!manifest.contains("[test"), "{manifest}");
+            assert!(!dir.join("tests").exists());
+        }
+    }
+
+    #[test]
+    fn a_top_level_glob_of_another_extension_does_not_skip_the_test() {
+        // `**/*.cc` cannot match tests/smoke.cpp
+        let (_t, dir) = tmp();
+        put(&dir, "main.cc", "int main() {}\n");
+        let created = init(&dir, Some("app"), None).unwrap();
+        assert!(created.tests);
+        assert_eq!(created.detected.unwrap().globs, ["**/*.cc"]);
+        assert!(dir.join("tests/smoke.cpp").is_file());
     }
 
     #[test]

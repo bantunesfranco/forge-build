@@ -17,7 +17,7 @@ use crate::{
         schema::{DepSource, Manifest},
         types::DepKind,
     },
-    configure::model::{Configured, IncludeDir, Settings, UnitKind, reachable},
+    configure::model::{Configured, IncludeDir, Settings, UnitKind, reachable, test_roots},
     executor::Executor,
     project::Project,
 };
@@ -53,12 +53,14 @@ pub enum Phase {
     Build,
 }
 
-/// The dependency units that some lib or bin reaches on this platform, through
-/// `deps` of any visibility and through other dependencies. Only these are
-/// prepared (spec 10): a dependency that only another platform uses may have
-/// no files here at all.
+/// The dependency units that some lib, bin or test reaches on this platform,
+/// through `deps` of any visibility and through other dependencies. Only these
+/// are prepared (spec 10): a dependency that only another platform uses may
+/// have no files here at all. A test starts from its own `deps` and, when it
+/// is scoped, those of its library.
 pub fn reached(c: &Configured) -> BTreeSet<usize> {
-    c.units
+    let ordinary = c
+        .units
         .iter()
         .enumerate()
         .filter(|(_, u)| {
@@ -67,8 +69,13 @@ pub fn reached(c: &Configured) -> BTreeSet<usize> {
                 UnitKind::Lib | UnitKind::SharedLib | UnitKind::InterfaceLib | UnitKind::Bin
             )
         })
-        .flat_map(|(index, _)| reachable(c, index))
-        .collect()
+        .flat_map(|(index, _)| reachable(c, index));
+    let tests = c.tests.iter().flat_map(|t| {
+        test_roots(c, t)
+            .into_iter()
+            .flat_map(|root| std::iter::once(root).chain(reachable(c, root)))
+    });
+    ordinary.chain(tests).collect()
 }
 
 /// Prepares every reached dependency that is ready to be prepared, storing the

@@ -1,0 +1,45 @@
+# A library with unit tests that reach its internals, and a test of its public API.
+# Try: forge test                forge test textkit        forge test -l integration
+#      forge test --list         forge test --skip slow
+
+[workspace]
+name = "testing"
+version = "0.1.0"
+cxx  = "17"
+
+[profile.debug]
+opt        = "none"
+debug_info = true
+
+[profile.release]
+opt        = "speed"
+debug_info = false
+
+[lib.textkit]
+sources        = ["src/textkit.cpp"]
+include.public = ["include"]
+include        = ["src"]                       # private: src/internal.hpp
+defines        = ["TEXTKIT_INTERNAL_CHECKS"]   # private
+
+[bin.testing]
+sources = ["src/main.cpp"]
+deps    = ["textkit"]
+
+# A test of `textkit` with full access to it: its private include path and
+# defines, and its internal functions. Each file in `programs` is its own test
+# program (textkit/unit/trim, textkit/unit/words, textkit/unit/blank); the
+# files in `sources` are compiled once and linked into each of them.
+[lib.textkit.test.unit]
+programs = ["tests/unit/*.cpp"]
+sources  = ["tests/unit/support/*.cpp"]
+include  = ["tests/unit/support"]
+labels   = ["unit"]
+
+# A top-level test sees `textkit` only through its public API, like a `bin`.
+# `args` reach the program; `timeout` kills it (and anything it started).
+[test.api]
+sources = ["tests/api/api_test.cpp"]
+deps    = ["textkit"]
+labels  = ["integration", "slow"]
+args    = ["--greeting", "hello"]
+timeout = "30s"

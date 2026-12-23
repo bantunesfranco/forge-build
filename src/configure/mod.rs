@@ -7,6 +7,7 @@ pub mod merge;
 pub mod model;
 pub mod options;
 pub mod system_libs;
+pub mod test_units;
 pub mod validate;
 
 use std::collections::{BTreeMap, HashMap};
@@ -44,6 +45,9 @@ const LIST_KEYS: &[&str] = &[
     "features",
     "files",
     "libs",
+    "programs",
+    "labels",
+    "args",
 ];
 
 const C_STANDARDS: &[&str] = &["89", "99", "11", "17", "23"];
@@ -724,6 +728,16 @@ pub fn configure(
         units.push(unit);
     }
 
+    let tests = test_units::configure_tests(
+        &cx,
+        m,
+        root,
+        &profile_tables,
+        &profile_scalars,
+        &units,
+        &mut shared_removals,
+    )?;
+
     // A removal in `workspace` or a profile that no target had the value for is probably a typo.
     for ((origin, key, value), removed) in &shared_removals {
         if !removed {
@@ -746,6 +760,7 @@ pub fn configure(
     }
 
     let link_order = check_deps(&units)?;
+    test_units::check_tests(&units, &tests)?;
     // A build for a platform other than the host's has to say so to the compiler.
     let cross_triple = (inv.target.is_some()
         && host_os_arch().is_ok_and(|host| host != (platform.os, platform.arch)))
@@ -762,6 +777,7 @@ pub fn configure(
         cxx_std: m.workspace.cxx.clone(),
         units,
         link_order,
+        tests,
         diagnostics: diags,
     };
     warn_duplicate_static_links(&mut configured);

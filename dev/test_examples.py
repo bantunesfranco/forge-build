@@ -67,6 +67,12 @@ PROJECTS = {
             "diagonal(3, 4) = 5",
         ],
     },
+    "testing": {
+        "expected_output": [
+            "trimmed: 'forge runs the tests'",
+            "words: 4",
+        ],
+    },
 }
 
 
@@ -478,6 +484,157 @@ def test_shared_library(temp_root: Path) -> None:
     print("[PASS] shared-library")
 
 
+def test_programs(project: Path, profile: str = "debug") -> list[Path]:
+    """Return the built test programs of a project (empty if there are none)."""
+    test_dir = project / "build" / profile / "test"
+    if not test_dir.is_dir():
+        return []
+    return sorted(p for p in test_dir.rglob("*") if p.is_file())
+
+
+def report_lines(output: str, verdict: str) -> list[str]:
+    """Return the names on the `<verdict> <name> (...)` lines of a test report."""
+    return sorted(
+        line.split()[1]
+        for line in output.splitlines()
+        if line.startswith(f"{verdict} ")
+    )
+
+
+def expect_tests(
+    project: Path,
+    expected: list[str],
+    *arguments: str,
+) -> subprocess.CompletedProcess[str]:
+    """Run `forge test` and check that exactly these programs ran and passed."""
+    result = forge(project, "test", *arguments)
+    passed = report_lines(result.stdout, "PASS")
+    if passed != sorted(expected):
+        raise IntegrationTestFailure(
+            f"forge test {' '.join(arguments)}: expected {sorted(expected)} "
+            f"to pass, but got {passed}:\n{result.stdout}"
+        )
+    if report_lines(result.stdout, "FAIL"):
+        raise IntegrationTestFailure(
+            f"forge test {' '.join(arguments)} reported a failure:\n{result.stdout}"
+        )
+    summary = f"{len(expected)} passed, 0 failed"
+    if summary not in result.stdout:
+        raise IntegrationTestFailure(
+            f"forge test {' '.join(arguments)}: expected {summary!r}:\n{result.stdout}"
+        )
+    return result
+
+
+def test_testing(temp_root: Path) -> None:
+    """Scoped and top-level tests: selection, filters, --list and a failure."""
+    print("[TEST] testing")
+
+    source = require_project("testing")
+    project = copy_project(source, temp_root)
+
+    unit = [
+        "textkit/unit/blank",
+        "textkit/unit/trim",
+        "textkit/unit/words",
+    ]
+    everything = [*unit, "api"]
+
+    # `--list` builds nothing and names every program with its labels.
+    listing = forge(project, "test", "--list").stdout
+    for name in everything:
+        if not any(line.split()[:1] == [name] for line in listing.splitlines()):
+            raise IntegrationTestFailure(
+                f"forge test --list does not list {name}:\n{listing}"
+            )
+    if "integration" not in listing or "lib=textkit" not in listing:
+        raise IntegrationTestFailure(
+            f"forge test --list does not show labels and the library:\n{listing}"
+        )
+    if test_programs(project):
+        raise IntegrationTestFailure(
+            f"forge test --list built test programs: {test_programs(project)}"
+        )
+
+    # `forge build` builds the bin and the library, and no test program.
+    build(project)
+    run_program(
+        project,
+        "testing",
+        "debug",
+        PROJECTS["testing"]["expected_output"],
+    )
+    if test_programs(project):
+        raise IntegrationTestFailure(
+            f"forge build built test programs: {test_programs(project)}"
+        )
+
+    # Everything passes, and the programs land in build/<profile>/test/.
+    expect_tests(project, everything)
+    suffix = ".exe" if sys.platform == "win32" else ""
+    for name in everything:
+        program = project / "build" / "debug" / "test" / f"{name}{suffix}"
+        if not program.is_file():
+            raise IntegrationTestFailure(f"test program was not built: {program}")
+
+    # Selection: a library, a table, a program, a label, a path.
+    expect_tests(project, unit, "textkit")
+    expect_tests(project, unit, "textkit/unit")
+    expect_tests(project, ["textkit/unit/trim"], "textkit/unit/trim")
+    expect_tests(project, ["api"], "-l", "integration")
+    expect_tests(project, unit, "-l", "unit")
+    expect_tests(project, unit, "textkit", "-l", "unit")
+    expect_tests(project, ["api"], "./tests/api")
+
+    # Filters: --skip takes a label or a program name.
+    expect_tests(project, unit, "--skip", "slow")
+    expect_tests(
+        project,
+        ["textkit/unit/trim", "textkit/unit/words", "api"],
+        "--skip",
+        "textkit/unit/blank",
+    )
+
+    # A typo is an error, not a pass that ran nothing.
+    typo = forge(project, "test", "nonexistent", check=False)
+    if typo.returncode == 0 or "nonexistent" not in typo.stderr:
+        raise IntegrationTestFailure(
+            f"forge test nonexistent should have failed naming the word:\n{typo.stderr}"
+        )
+
+    # A failing test makes `forge test` exit 1, shows its output, and the
+    # other programs still run.
+    broken = project / "tests" / "unit" / "trim.cpp"
+    broken.write_text(broken.read_text().replace('== "hi"', '== "hello"'))
+    failed = forge(project, "test", check=False)
+    if failed.returncode != 1:
+        raise IntegrationTestFailure(
+            f"forge test with a failing test exited {failed.returncode}, expected 1:\n"
+            f"{failed.stdout}\n{failed.stderr}"
+        )
+    if report_lines(failed.stdout, "FAIL") != ["textkit/unit/trim"]:
+        raise IntegrationTestFailure(
+            f"expected only textkit/unit/trim to fail:\n{failed.stdout}"
+        )
+    if report_lines(failed.stdout, "PASS") != sorted(
+        ["textkit/unit/blank", "textkit/unit/words", "api"]
+    ):
+        raise IntegrationTestFailure(
+            f"the other programs did not pass:\n{failed.stdout}"
+        )
+    if "3 passed, 1 failed" not in failed.stdout:
+        raise IntegrationTestFailure(
+            f"forge test did not summarise the failure:\n{failed.stdout}"
+        )
+    if "check failed" not in failed.stdout + failed.stderr:
+        raise IntegrationTestFailure(
+            "the output of the failed program was not shown:\n"
+            f"{failed.stdout}\n{failed.stderr}"
+        )
+
+    print("[PASS] testing")
+
+
 def write_cutoff_project(root: Path) -> Path:
     """Write a small library and program for the early-cutoff test.
 
@@ -642,6 +799,7 @@ def main() -> int:
             test_dependencies(temp_root)
             test_features(temp_root)
             test_shared_library(temp_root)
+            test_testing(temp_root)
             test_early_cutoff(temp_root)
 
     except (IntegrationTestFailure, OSError) as error:
