@@ -1016,7 +1016,8 @@ fn the_project_root_as_an_include_directory_installs_only_headers() {
             ".git/hooks/x.h",
             ".hidden/y.h",
             "sub/.cache/z.h",
-            "toolchain.toml",
+            // Not `toolchain.toml`: the fixture's toolchain file is that.
+            "settings.toml",
             "notes.md",
         ],
     );
