@@ -358,6 +358,9 @@ fn init_project(
     }
     println!("  forge build");
     println!("  forge run");
+    if created.tests {
+        println!("  forge test");
+    }
     Ok(())
 }
 
