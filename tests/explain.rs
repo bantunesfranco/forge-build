@@ -127,7 +127,7 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
     );
     assert!(
         text.contains(&format!(
-            "build/debug/bin/{}: rebuild: {object} was rebuilt",
+            "build/debug/bin/{}: rebuild: {object} was rebuilt (skipped if it comes out unchanged)",
             exe("app")
         )),
         "{text}"

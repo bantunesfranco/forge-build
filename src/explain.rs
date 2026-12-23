@@ -664,7 +664,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("build/debug/app: rebuild: build/debug/obj/a.o was rebuilt"),
+            text.contains(
+                "build/debug/app: rebuild: build/debug/obj/a.o was rebuilt (skipped if it comes out unchanged)"
+            ),
             "{text}"
         );
         assert!(text.contains("2 of 2 tasks need to run."), "{text}");

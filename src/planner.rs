@@ -12,8 +12,8 @@ use std::{
 };
 
 use crate::{
-    database::{Database, FileState, Snapshot},
-    graph::{Graph, TaskId},
+    database::{Database, FileState, Snapshot, TaskRecord},
+    graph::{Graph, Task, TaskId},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +40,11 @@ impl fmt::Display for DirtyReason {
             DirtyReason::InputChanged(p) => write!(f, "{} changed", p.display()),
             DirtyReason::OutputMissing(p) => write!(f, "output missing: {}", p.display()),
             DirtyReason::OutputModified(p) => write!(f, "output modified: {}", p.display()),
-            DirtyReason::InputRebuilt(p) => write!(f, "{} was rebuilt", p.display()),
+            DirtyReason::InputRebuilt(p) => write!(
+                f,
+                "{} was rebuilt (skipped if it comes out unchanged)",
+                p.display()
+            ),
         }
     }
 }
@@ -100,7 +104,31 @@ fn reason_for(
         }
     }
 
-    if rec.command_hash != commands[id] {
+    record_reason(task, rec, snap, &commands[id])
+}
+
+/// Why `task` differs from its own saved `rec`, ignoring upstream tasks.
+///
+/// Checks, in order: command hash, outputs missing or modified, the declared
+/// input list, then the recorded input contents. `None` means the record
+/// still matches. It does not look at whether an upstream task is being
+/// rebuilt: the build loop calls this right before launching a task that was
+/// planned only for that reason (early cutoff), with a fresh snapshot.
+///
+/// `snap` must hold a current state for every path in `task.outputs` and
+/// every key of `rec.inputs` (the declared inputs plus the discovered
+/// headers). `task.all_inputs()` is covered too, because when the declared
+/// list matches the record those paths are keys of `rec.inputs`. A path
+/// absent from `snap` is treated as `Missing`, never as unchanged, so a
+/// snapshot that is too small can only make the answer "dirty", not hide a
+/// change. It must be complete for the answer `None` to be trustworthy.
+pub fn record_reason(
+    task: &Task,
+    rec: &TaskRecord,
+    snap: &Snapshot,
+    command_hash: &[u8; 32],
+) -> Option<DirtyReason> {
+    if rec.command_hash != *command_hash {
         return Some(DirtyReason::CommandChanged);
     }
 
@@ -309,4 +337,80 @@ mod tests {
     }
 
     use std::path::Path;
+
+    fn rr(f: &Fx, id: TaskId) -> Option<DirtyReason> {
+        let task = &f.graph.tasks[id];
+        record_reason(task, &f.db.tasks[&task.outputs[0]], &f.snap, &f.cmds[id])
+    }
+
+    #[test]
+    fn record_reason_matching_record_is_none() {
+        let f = fx();
+        assert_eq!(rr(&f, 0), None);
+        assert_eq!(rr(&f, 1), None);
+    }
+
+    #[test]
+    fn record_reason_command_changed() {
+        let mut f = fx();
+        f.cmds[0] = [9; 32];
+        assert_eq!(rr(&f, 0), Some(DirtyReason::CommandChanged));
+    }
+
+    #[test]
+    fn record_reason_output_missing_and_modified() {
+        let mut f = fx();
+        f.snap.remove(Path::new("a.o.d"));
+        assert_eq!(rr(&f, 0), Some(DirtyReason::OutputMissing(p("a.o.d"))));
+        f.snap.insert(p("a.o.d"), h(4));
+        f.snap.insert(p("a.o"), h(8));
+        assert_eq!(rr(&f, 0), Some(DirtyReason::OutputModified(p("a.o"))));
+    }
+
+    #[test]
+    fn record_reason_input_list_changed() {
+        let mut f = fx();
+        f.db.tasks
+            .get_mut(Path::new("a.o"))
+            .unwrap()
+            .declared_inputs = vec![p("old.cpp")];
+        assert_eq!(rr(&f, 0), Some(DirtyReason::InputListChanged));
+    }
+
+    #[test]
+    fn record_reason_input_changed_or_absent_from_snapshot() {
+        let mut f = fx();
+        f.snap.insert(p("a.hpp"), h(9));
+        assert_eq!(rr(&f, 0), Some(DirtyReason::InputChanged(p("a.hpp"))));
+        // A path missing from the snapshot is never treated as unchanged.
+        f.snap.remove(Path::new("a.hpp"));
+        assert_eq!(rr(&f, 0), Some(DirtyReason::InputChanged(p("a.hpp"))));
+    }
+
+    #[test]
+    fn record_reason_ignores_upstream_rebuilds() {
+        // The link is planned only because a.o is rebuilt, but its own inputs
+        // match its record (the early-cutoff case): record_reason says clean.
+        let mut f = fx();
+        f.snap.insert(p("a.hpp"), h(9));
+        let r = run(&f);
+        assert_eq!(r[&1], DirtyReason::InputRebuilt(p("a.o")));
+        assert_eq!(rr(&f, 1), None);
+    }
+
+    #[test]
+    fn record_reason_sees_changed_upstream_output() {
+        // Once the compile actually produced a different a.o, the link differs.
+        let mut f = fx();
+        f.snap.insert(p("a.o"), h(8));
+        assert_eq!(rr(&f, 1), Some(DirtyReason::InputChanged(p("a.o"))));
+    }
+
+    #[test]
+    fn input_rebuilt_display_mentions_cutoff() {
+        assert_eq!(
+            DirtyReason::InputRebuilt(p("a.o")).to_string(),
+            "a.o was rebuilt (skipped if it comes out unchanged)"
+        );
+    }
 }
