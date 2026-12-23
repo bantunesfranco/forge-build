@@ -478,3 +478,135 @@ fn runs_come_from_the_projects_test_programs() {
     let unit = runs[1].program.to_string_lossy().replace('\\', "/");
     assert!(unit.contains("/test/engine/unit/vec"), "{unit}");
 }
+
+/// `forge test`'s run log: `test.log` holds what the terminal got plus the
+/// output of the programs that passed, and `timings.tsv` a row per program.
+mod run_log {
+    use super::*;
+    use forge_build::{
+        run_log::{RunHeader, RunLog},
+        test_runner::run_tests_logged,
+    };
+    use std::{fs, path::Path};
+
+    /// Two commands in a row, in the shell of the platform.
+    fn then(a: &str, b: &str) -> String {
+        format!("{a}{}{b}", if cfg!(windows) { " & " } else { "; " })
+    }
+
+    /// Runs with a log below `base`, which the caller keeps alive to read it.
+    fn logged(base: &Path, runs: Vec<TestRun>, opts: &RunOptions) -> (Summary, String, RunLog) {
+        let log = RunLog::start(base, RunHeader::new("forge test", "debug", "x86_64-linux"));
+        let mut out = Vec::new();
+        let summary = run_tests_logged(runs, opts, &mut out, &log);
+        (summary, String::from_utf8_lossy(&out).into_owned(), log)
+    }
+
+    fn read(log: &RunLog, name: &str) -> String {
+        fs::read_to_string(log.dir().unwrap().join(name))
+            .unwrap()
+            .replace("\r\n", "\n")
+    }
+
+    #[test]
+    fn test_log_has_every_program_with_its_output_even_when_it_passed() {
+        let (d, logs) = (dir(), dir());
+        let runs = vec![
+            shell("good", "echo hello-from-good", d.path()),
+            shell("bad", &then("echo hello-from-bad", "exit 3"), d.path()),
+        ];
+        let (s, terminal, log) = logged(logs.path(), runs, &opts(1));
+        assert_eq!(s.passed, ["good"]);
+
+        // The terminal still hides the output of the program that passed.
+        assert!(!terminal.contains("hello-from-good"), "{terminal}");
+        assert!(terminal.contains("hello-from-bad"), "{terminal}");
+
+        let text = read(&log, "test.log");
+        let pass = text.find("PASS good (").expect(&text);
+        let good = text.find("hello-from-good").expect(&text);
+        let fail = text.find("FAIL bad (exit 3)").expect(&text);
+        let bad = text.find("hello-from-bad").expect(&text);
+        assert!(pass < good && good < fail && fail < bad, "{text}");
+        assert!(text.contains("1 passed, 1 failed"), "{text}");
+        assert!(
+            text.trim_end().ends_with("bad"),
+            "failed names last: {text}"
+        );
+    }
+
+    #[test]
+    fn the_terminal_report_is_the_same_with_or_without_a_log() {
+        let d = dir();
+        let runs = || {
+            vec![
+                shell("good", "echo hello", d.path()),
+                shell("bad", "exit 2", d.path()),
+            ]
+        };
+        let (_, plain) = run(runs(), &opts(1));
+        let logs = dir();
+        let (_, with_log, _) = logged(logs.path(), runs(), &opts(1));
+        // Only the timings differ.
+        let strip = |s: &str| {
+            s.lines()
+                .map(|l| l.split(" (").next().unwrap_or(l).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(strip(&plain), strip(&with_log));
+    }
+
+    #[test]
+    fn each_program_adds_a_test_row() {
+        let d = dir();
+        let runs = vec![
+            shell("good", "exit 0", d.path()),
+            shell("bad", "exit 1", d.path()),
+        ];
+        let logs = dir();
+        let (_, _, log) = logged(logs.path(), runs, &opts(1));
+        let text = read(&log, "timings.tsv");
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect())
+            .collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        let find = |name: &str| rows.iter().find(|r| r[3] == name).unwrap();
+        for (name, result) in [("good", "ok"), ("bad", "failed")] {
+            let row = find(name);
+            assert_eq!(row[2], "test");
+            assert_eq!(row[4], result);
+            assert!(row[0].parse::<u64>().is_ok() && row[1].parse::<u64>().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_in_the_log() {
+        let d = dir();
+        let r = TestRun {
+            name: "ghost".into(),
+            program: d.path().join("no-such-program"),
+            cwd: d.path().to_path_buf(),
+            args: Vec::new(),
+            timeout: None,
+        };
+        let logs = dir();
+        let (_, _, log) = logged(logs.path(), vec![r], &opts(1));
+        assert!(read(&log, "test.log").contains("FAIL ghost (could not start: "));
+        assert!(read(&log, "timings.tsv").contains("\tghost\tfailed"));
+    }
+
+    #[test]
+    fn a_log_that_is_off_changes_nothing() {
+        let d = dir();
+        let mut out = Vec::new();
+        let s = run_tests_logged(
+            vec![shell("ok", "exit 0", d.path())],
+            &opts(1),
+            &mut out,
+            &RunLog::disabled(),
+        );
+        assert!(s.success());
+    }
+}

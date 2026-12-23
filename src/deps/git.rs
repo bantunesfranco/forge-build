@@ -34,6 +34,16 @@ fn git(args: &[&str], cwd: &Path) -> Result<String, String> {
 }
 
 fn git_with(args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<String, String> {
+    git_raw(args, cwd, env).map(|out| out.trim().to_string())
+}
+
+/// Like [`git_with`], and the output is as git wrote it.
+fn git_raw(args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<String, String> {
+    git_bytes(args, cwd, env).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Like [`git_raw`], without turning the output into text.
+fn git_bytes(args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<Vec<u8>, String> {
     let mut command = Command::new("git");
     command
         .args(["-c", "advice.detachedHead=false"])
@@ -49,7 +59,7 @@ fn git_with(args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<String,
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
     if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        return Ok(out.stdout);
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
     Err(format!("git {} failed: {}", args.join(" "), stderr.trim()))
@@ -143,17 +153,67 @@ fn ensure_clone(dir: &Path, url: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot clone {url}: {e}"))
 }
 
-fn is_work_tree(dir: &Path) -> bool {
-    // Git looks for a repository in the parent directories when `.git` is
-    // unusable, which would find the project's own repository. The parent is a
-    // ceiling it may not enter.
-    let ceiling: Vec<(&str, String)> = dir
-        .parent()
+/// Git looks for a repository in the parent directories when `.git` is
+/// unusable, which would find the project's own repository. The parent of
+/// `dir` is a ceiling it may not enter.
+fn ceiling(dir: &Path) -> Vec<(&'static str, String)> {
+    dir.parent()
         .map(|parent| vec![("GIT_CEILING_DIRECTORIES", path_arg(parent))])
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn is_work_tree(dir: &Path) -> bool {
     dir.join(".git").exists()
-        && git_with(&["rev-parse", "--is-inside-work-tree"], dir, &ceiling)
+        && git_with(&["rev-parse", "--is-inside-work-tree"], dir, &ceiling(dir))
             .is_ok_and(|out| out == "true")
+}
+
+/// A hash of the state of the work tree at `dir`: what `git status` lists as
+/// modified, deleted, added or untracked (ignored files are not), the content
+/// of the tracked changes (`git diff HEAD`) and the path and content of every
+/// untracked file. A checkout that is as it was cloned, and checked out at its
+/// commit, gives the same hash and costs one `git status`. An untracked file
+/// that cannot be read is an error.
+pub fn work_tree_state(dir: &Path) -> Result<String, String> {
+    let ceiling = ceiling(dir);
+    let status = git_bytes(
+        &["status", "--porcelain", "--untracked-files=all", "-z"],
+        dir,
+        &ceiling,
+    )?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&status);
+    if status.is_empty() {
+        return Ok(hasher.finalize().to_hex().to_string());
+    }
+    hasher.update(&git_bytes(&["diff", "HEAD", "--binary"], dir, &ceiling)?);
+    let untracked = git_bytes(
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        dir,
+        &ceiling,
+    )?;
+    for name in untracked.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let relative = String::from_utf8_lossy(name);
+        let path = dir.join(relative.as_ref());
+        let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", path_arg(&path));
+        hasher.update(name);
+        hasher.update(&[0]);
+        let meta = std::fs::symlink_metadata(&path).map_err(unreadable)?;
+        if meta.is_dir() {
+            // A repository inside the checkout: git lists it, not its files.
+            continue;
+        }
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&path).map_err(unreadable)?;
+            hasher.update(target.to_string_lossy().as_bytes());
+        } else {
+            let file = std::fs::File::open(&path).map_err(unreadable)?;
+            let mut content = blake3::Hasher::new();
+            content.update_reader(file).map_err(unreadable)?;
+            hasher.update(content.finalize().as_bytes());
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// Whether `dir` is a work tree of `url` that is already at `commit`.
@@ -318,6 +378,76 @@ mod tests {
         assert_ne!(run(&["remote", "get-url", "origin"]), url);
         assert!(is_at(&dir, url, &head));
         assert!(!is_at(&dir, "https://example.com/other.git", &head));
+    }
+
+    #[test]
+    fn the_state_of_a_work_tree_follows_its_edits() {
+        if !have_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| git(args, &dir).unwrap();
+        run(&["init", "-q", "."]);
+        run(&["config", "user.email", "forge@example.com"]);
+        run(&["config", "user.name", "Forge Test"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.c"), "one").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "one"]);
+
+        let clean = work_tree_state(&dir).unwrap();
+        assert_eq!(work_tree_state(&dir).unwrap(), clean);
+
+        std::fs::write(dir.join("a.c"), "two").unwrap();
+        let edited = work_tree_state(&dir).unwrap();
+        assert_ne!(edited, clean);
+        std::fs::write(dir.join("a.c"), "one").unwrap();
+        assert_eq!(work_tree_state(&dir).unwrap(), clean);
+
+        // The same file edited again is `M` before and after: its content
+        // counts.
+        std::fs::write(dir.join("a.c"), "two").unwrap();
+        std::fs::write(dir.join("a.c"), "three").unwrap();
+        let three = work_tree_state(&dir).unwrap();
+        assert_ne!(three, edited);
+        assert_ne!(three, clean);
+        std::fs::write(dir.join("a.c"), "two").unwrap();
+        assert_eq!(work_tree_state(&dir).unwrap(), edited);
+        std::fs::write(dir.join("a.c"), "one").unwrap();
+        assert_eq!(work_tree_state(&dir).unwrap(), clean);
+
+        // An untracked file: its content counts, and removing it restores the
+        // clean state.
+        std::fs::write(dir.join("new.c"), "a").unwrap();
+        let added = work_tree_state(&dir).unwrap();
+        assert_ne!(added, clean);
+        std::fs::write(dir.join("new.c"), "b").unwrap();
+        assert_ne!(work_tree_state(&dir).unwrap(), added);
+        std::fs::remove_file(dir.join("new.c")).unwrap();
+        assert_eq!(work_tree_state(&dir).unwrap(), clean);
+
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/new.c"), "").unwrap();
+        assert_ne!(work_tree_state(&dir).unwrap(), clean, "an untracked file");
+        std::fs::remove_file(dir.join("sub/new.c")).unwrap();
+        std::fs::remove_file(dir.join("a.c")).unwrap();
+        assert_ne!(work_tree_state(&dir).unwrap(), clean, "a deleted file");
+    }
+
+    #[test]
+    fn the_state_of_what_is_not_a_work_tree_cannot_be_read() {
+        if !have_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let outer = t.path().join("project");
+        let inner = outer.join("build/deps/dep/source");
+        std::fs::create_dir_all(&inner).unwrap();
+        git(&["init", "-q", "."], &outer).unwrap();
+        // The outer repository's state is not this directory's.
+        assert!(work_tree_state(&inner).is_err());
     }
 
     #[test]

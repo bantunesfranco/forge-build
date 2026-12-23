@@ -3,7 +3,7 @@
 use std::{fmt, str::FromStr, time::Duration};
 
 use serde::de;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::ConfigError;
 
@@ -43,6 +43,16 @@ impl fmt::Display for Define {
         match &self.value {
             None => write!(f, "-D{}", self.name),
             Some(v) => write!(f, "-D{}={}", self.name, v),
+        }
+    }
+}
+
+/// Written as it is read: `NAME` or `NAME=value`.
+impl Serialize for Define {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.value {
+            None => s.serialize_str(&self.name),
+            Some(v) => s.serialize_str(&format!("{}={v}", self.name)),
         }
     }
 }

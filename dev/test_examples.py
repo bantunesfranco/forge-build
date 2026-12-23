@@ -891,6 +891,200 @@ def test_early_cutoff(temp_root: Path) -> None:
     print("[PASS] early-cutoff")
 
 
+def git(directory: Path, *arguments: str) -> None:
+    """Run git in a directory, without signing."""
+    run(["git", "-c", "commit.gpgsign=false", *arguments], cwd=directory)
+
+
+def write_git_cmake_project(root: Path) -> tuple[Path, Path]:
+    """Write a project with a git CMake dependency, and the dependency's repository.
+
+    The repository is local, so the test needs no network. Only git
+    dependencies are cached, which `examples/dependencies` (a `sources` path
+    dependency) is not. Returns the project and its `main.c`.
+    """
+    repository = root / "m-repository"
+    (repository / "include").mkdir(parents=True)
+    (repository / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.10)\n"
+        "project(m C)\n"
+        "add_library(m STATIC m.c)\n"
+        "target_include_directories(m PUBLIC include)\n"
+    )
+    (repository / "m.c").write_text(
+        "#include <m.h>\nint m_value(void) { return 7; }\n"
+    )
+    (repository / "include" / "m.h").write_text("int m_value(void);\n")
+    git(repository, "init", "-b", "master", ".")
+    git(repository, "config", "user.email", "forge@example.com")
+    git(repository, "config", "user.name", "Forge Test")
+    git(repository, "add", ".")
+    git(repository, "commit", "-m", "m")
+
+    project = root / "cached-deps"
+    project.mkdir()
+    (project / "project.toml").write_text(
+        '[workspace]\n'
+        'name    = "cached-deps"\n'
+        'version = "0.1.0"\n'
+        'c       = "17"\n'
+        '\n'
+        '[dependency.m]\n'
+        f'git    = "{repository.as_posix()}"\n'
+        'rev    = "master"\n'
+        'kind   = "cmake"\n'
+        'expose = { target = "m" }\n'
+        '\n'
+        '[bin.cached-deps]\n'
+        'sources = ["main.c"]\n'
+        'deps    = ["m"]\n'
+    )
+    main_c = project / "main.c"
+    main_c.write_text(
+        "#include <stdio.h>\n"
+        "#include <m.h>\n"
+        "\n"
+        "int main(void)\n"
+        "{\n"
+        '    printf("m = %d\\n", m_value());\n'
+        "    return 0;\n"
+        "}\n"
+    )
+    return project, main_c
+
+
+def run_directories(logs: Path) -> list[str]:
+    """Return the names of the run directories in a `logs/` directory, sorted."""
+    if not logs.is_dir():
+        return []
+    return sorted(p.name for p in logs.iterdir() if p.is_dir())
+
+
+def timing_rows(run_dir: Path) -> list[list[str]]:
+    """Return the rows of a run's timings.tsv; the header line is checked."""
+    lines = (run_dir / "timings.tsv").read_text().splitlines()
+    if not lines or lines[0] != "start_ms\tduration_ms\tkind\tname\tresult":
+        raise IntegrationTestFailure(
+            f"unexpected header in {run_dir / 'timings.tsv'}: {lines[:1]}"
+        )
+    return [line.split("\t") for line in lines[1:]]
+
+
+def expect_dependency_row(run_dir: Path, result: str) -> None:
+    """Check that the run's cmake-build row for `m` has this result."""
+    rows = [row for row in timing_rows(run_dir) if row[2:4] == ["cmake-build", "m"]]
+    if len(rows) != 1 or rows[0][4] != result:
+        raise IntegrationTestFailure(
+            f"expected one cmake-build row for m with result {result!r} in "
+            f"{run_dir / 'timings.tsv'}, got {rows}"
+        )
+
+
+def test_dependency_cache_and_logs(temp_root: Path) -> None:
+    """A git CMake dependency is built once, and every build writes its logs."""
+    print("[TEST] dependency-cache-and-logs")
+
+    if not shutil.which("cmake") or not shutil.which("git"):
+        print("[SKIP] dependency-cache-and-logs needs cmake and git on PATH")
+        return
+
+    root = temp_root / "dependency-cache"
+    root.mkdir()
+    project, main_c = write_git_cmake_project(root)
+    logs = project / "build" / "debug" / "logs"
+    expected = ["m = 7"]
+    seen: set[str] = set()
+
+    def new_run() -> Path:
+        """The one run directory that appeared since the last call."""
+        names = set(run_directories(logs))
+        added = names - seen
+        seen.update(names)
+        if len(added) != 1:
+            raise IntegrationTestFailure(
+                f"expected one new run directory in {logs}, got {sorted(added)}"
+            )
+        return logs / added.pop()
+
+    # The first build builds the dependency and logs every step.
+    build(project)
+    run_program(project, "cached-deps", "debug", expected)
+    first = new_run()
+    if len(seen) != 1:
+        raise IntegrationTestFailure(f"expected one run directory, got {sorted(seen)}")
+    text = (first / "build.log").read_text()
+    for line in ("== cmake configure m", "== cmake build m", "== done ("):
+        if line not in text:
+            raise IntegrationTestFailure(f"{first / 'build.log'} has no {line!r}:\n{text}")
+    expect_dependency_row(first, "ok")
+    for name in ("m-configure.log", "m-build.log"):
+        if not (first / "deps" / name).is_file():
+            raise IntegrationTestFailure(f"missing dependency log {first / 'deps' / name}")
+
+    # The second build reuses the dependency's build.
+    second_output = build(project).stdout
+    if "Using cached m (" not in second_output:
+        raise IntegrationTestFailure(
+            f"the second build did not reuse the dependency:\n{second_output}"
+        )
+    second = new_run()
+    expect_dependency_row(second, "cached")
+    if "== cmake build m (cached)" not in (second / "build.log").read_text():
+        raise IntegrationTestFailure(
+            f"{second / 'build.log'} does not say the build was cached"
+        )
+    run_program(project, "cached-deps", "debug", expected)
+
+    # --refresh-deps builds it again.
+    refreshed = forge(project, "build", "-v", "--refresh-deps").stdout
+    if "Building m: --refresh-deps given" not in refreshed:
+        raise IntegrationTestFailure(
+            f"--refresh-deps did not build the dependency again:\n{refreshed}"
+        )
+    expect_dependency_row(new_run(), "ok")
+
+    # Only the last 5 runs are kept, and they are the newest.
+    for _ in range(4):
+        build(project)
+        new_run()
+    kept = run_directories(logs)
+    if len(seen) < 7 or kept != sorted(seen)[-5:]:
+        raise IntegrationTestFailure(
+            f"expected the 5 newest of {len(seen)} runs to be kept, got {kept} "
+            f"of {sorted(seen)}"
+        )
+
+    # A failed build ends with a pointer to the full output.
+    good_source = main_c.read_text()
+    try:
+        main_c.write_text(good_source + "\nthis is not C;\n")
+        failed = forge(project, "build", check=False)
+    finally:
+        main_c.write_text(good_source)
+    if failed.returncode == 0:
+        raise IntegrationTestFailure("a build of broken source succeeded")
+    last = failed.stderr.rstrip().splitlines()[-1] if failed.stderr.strip() else ""
+    prefix = "note: full output in "
+    if not last.startswith(prefix):
+        raise IntegrationTestFailure(
+            f"the last line of a failed build is not a note:\n{failed.stderr}"
+        )
+    failed_run = new_run()
+    note_path = Path(last[len(prefix):])
+    if not note_path.is_absolute():
+        note_path = project / note_path
+    if not note_path.is_file() or not note_path.samefile(failed_run / "build.log"):
+        raise IntegrationTestFailure(
+            f"the note names {note_path}, expected {failed_run / 'build.log'}"
+        )
+
+    # The repaired source builds and runs again.
+    build(project)
+    run_program(project, "cached-deps", "debug", expected)
+
+    print("[PASS] dependency-cache-and-logs")
+
+
 def main() -> int:
     if not FORGE.is_file():
         print(
@@ -938,6 +1132,7 @@ def main() -> int:
             test_install(temp_root)
             test_testing(temp_root)
             test_early_cutoff(temp_root)
+            test_dependency_cache_and_logs(temp_root)
 
     except (IntegrationTestFailure, OSError) as error:
         print(f"\n[FAIL] {error}", file=sys.stderr)

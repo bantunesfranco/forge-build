@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -17,6 +17,7 @@ use crate::{
     lang::Lang,
     planner::{self, DirtyReason},
     project::Project,
+    run_log::{RunLog, TimingKind, TimingResult, TimingRow},
 };
 
 pub struct BuildPlan {
@@ -361,11 +362,100 @@ fn rebuilt_inputs_unchanged(
     planner::record_reason(task, rec, &snap, command_hash).is_none()
 }
 
+/// What a task is called in `build.log`.
+fn log_word(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Compile => "Compiling",
+        TaskKind::Archive => "Archiving",
+        TaskKind::Link => "Linking",
+        TaskKind::Copy => "Copying",
+    }
+}
+
+fn timing_kind(kind: TaskKind) -> TimingKind {
+    match kind {
+        TaskKind::Compile => TimingKind::Compile,
+        TaskKind::Archive => TimingKind::Archive,
+        TaskKind::Link => TimingKind::Link,
+        TaskKind::Copy => TimingKind::Copy,
+    }
+}
+
+/// How a finished task ends its `build.log` header line.
+fn log_status(result: &io::Result<Outcome>) -> String {
+    match result {
+        Ok(o) if o.success() => "ok".to_string(),
+        Ok(o) => o.code.map_or("FAILED (killed by signal)".to_string(), |c| {
+            format!("FAILED (exit {c})")
+        }),
+        Err(e) => format!("FAILED (could not run: {e})"),
+    }
+}
+
+/// The `build.log` entry of a task that ran: a header line, the command and
+/// whatever the task printed.
+fn task_entry(
+    task: &Task,
+    took: Duration,
+    status: &str,
+    command: &str,
+    outcome: Option<&Outcome>,
+) -> String {
+    let mut text = format!(
+        "== {} {} ({:.2}s, {status})\n$ {command}\n",
+        log_word(task.kind),
+        task.outputs[0].display(),
+        took.as_secs_f64()
+    );
+    for part in outcome.iter().flat_map(|o| [&o.stdout, &o.stderr]) {
+        text.push_str(part);
+        if !part.is_empty() && !part.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// Logs a task that failed before it could be launched.
+fn log_failed_start(log: &RunLog, task: &Task, why: &str) {
+    log.entry(&format!(
+        "== {} {} (0.00s, FAILED ({why}))",
+        log_word(task.kind),
+        task.outputs[0].display()
+    ));
+    log.timing(TimingRow {
+        start_ms: log.elapsed_ms(),
+        duration_ms: 0,
+        kind: timing_kind(task.kind),
+        name: task.outputs[0].display().to_string(),
+        result: TimingResult::Failed,
+    });
+}
+
+/// What was known when a task was launched.
+struct Launch {
+    at: SystemTime,
+    inputs: Snapshot,
+    /// Milliseconds into the run, for `timings.tsv`.
+    start_ms: u64,
+}
+
 pub fn build(
     project: &Project,
     graph: &Graph,
     exec: &(dyn Executor + Sync), // shared across worker threads
     opts: BuildOptions,
+) -> Result<(), BuildError> {
+    build_logged(project, graph, exec, opts, &RunLog::disabled())
+}
+
+/// Like [`build`], and writes the entries and timings of the run to `log`.
+pub fn build_logged(
+    project: &Project,
+    graph: &Graph,
+    exec: &(dyn Executor + Sync), // shared across worker threads
+    opts: BuildOptions,
+    log: &RunLog,
 ) -> Result<(), BuildError> {
     let root = project.root.as_path();
     let jobs = opts.jobs.max(1);
@@ -380,6 +470,7 @@ pub fn build(
     let db_file = db_path(project);
     if dirty.is_empty() {
         opts.progress.line(format_args!("Build is up to date"));
+        log.entry("Build is up to date");
         return Ok(());
     }
 
@@ -393,12 +484,11 @@ pub fn build(
         .copied()
         .filter(|&i| pending[i] == 0)
         .collect();
-    let mut launched: std::collections::HashMap<TaskId, (SystemTime, Snapshot)> =
-        Default::default();
+    let mut launched: std::collections::HashMap<TaskId, Launch> = Default::default();
     let mut running = 0usize;
     let mut failed = 0usize;
     let mut db_changed = false;
-    let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>)>();
+    let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration)>();
 
     thread::scope(|s| {
         loop {
@@ -415,11 +505,24 @@ pub fn build(
                 // before the archive is deleted or anything is printed.
                 let cut_off = matches!(dirty.get(&id), Some(DirtyReason::InputRebuilt(_)))
                     && rebuilt_inputs_unchanged(root, task, &db, &hashes[id]);
-                if cut_off && opts.verbose {
-                    opts.progress.line(format_args!(
-                        "Skipping {} (rebuilt inputs are unchanged)",
+                if cut_off {
+                    if opts.verbose {
+                        opts.progress.line(format_args!(
+                            "Skipping {} (rebuilt inputs are unchanged)",
+                            out.display()
+                        ));
+                    }
+                    log.entry(&format!(
+                        "== Skipped {} (rebuilt inputs are unchanged)",
                         out.display()
                     ));
+                    log.timing(TimingRow {
+                        start_ms: log.elapsed_ms(),
+                        duration_ms: 0,
+                        kind: timing_kind(task.kind),
+                        name: out.display().to_string(),
+                        result: TimingResult::Cutoff,
+                    });
                 }
 
                 // up to date: nothing to run, but its dependents may proceed
@@ -440,6 +543,11 @@ pub fn build(
                         && let Err(e) = fs::create_dir_all(parent)
                     {
                         eprintln!("error: cannot create {}: {e}", parent.display());
+                        log_failed_start(
+                            log,
+                            task,
+                            &format!("cannot create {}: {e}", parent.display()),
+                        );
                         dir_failed = true;
                         break;
                     }
@@ -456,6 +564,7 @@ pub fn build(
                     && e.kind() != io::ErrorKind::NotFound
                 {
                     eprintln!("error: cannot remove {}: {e}", out.display());
+                    log_failed_start(log, task, &format!("cannot remove {}: {e}", out.display()));
                     failed += 1;
                     break;
                 }
@@ -483,7 +592,11 @@ pub fn build(
                 // snapshot the inputs *before* the command can see them change
                 launched.insert(
                     id,
-                    (SystemTime::now(), database::states(root, task.all_inputs())),
+                    Launch {
+                        at: SystemTime::now(),
+                        inputs: database::states(root, task.all_inputs()),
+                        start_ms: log.elapsed_ms(),
+                    },
                 );
 
                 let spec = specs[id].clone();
@@ -491,13 +604,16 @@ pub fn build(
                 let copy = (task.kind == TaskKind::Copy)
                     .then(|| (root.join(&task.inputs[0]), root.join(out)));
                 s.spawn(move || {
+                    // timed here: a result waiting in the channel while the
+                    // scheduler is busy is not run time
+                    let timer = Instant::now();
                     let result =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &copy {
                             Some((from, to)) => copy_file(from, to),
                             None => exec.run(&spec),
                         }))
                         .unwrap_or_else(|_| Err(io::Error::other("executor panicked")));
-                    let _ = tx.send((id, result));
+                    let _ = tx.send((id, result, timer.elapsed()));
                 });
                 running += 1;
             }
@@ -508,10 +624,30 @@ pub fn build(
             }
 
             // 3. wait for one result
-            let (id, result) = rx.recv().expect("worker dropped its sender");
+            let (id, result, took) = rx.recv().expect("worker dropped its sender");
             running -= 1;
             let task = &graph.tasks[id];
             let out = task.outputs[0].display();
+            let launch = launched.remove(&id).expect("launched task has a snapshot");
+            let status = log_status(&result);
+            log.entry(&task_entry(
+                task,
+                took,
+                &status,
+                &specs[id].display(),
+                result.as_ref().ok(),
+            ));
+            log.timing(TimingRow {
+                start_ms: launch.start_ms,
+                duration_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                kind: timing_kind(task.kind),
+                name: out.to_string(),
+                result: if status == "ok" {
+                    TimingResult::Ok
+                } else {
+                    TimingResult::Failed
+                },
+            });
 
             match result {
                 Ok(o) if o.success() => {
@@ -519,13 +655,12 @@ pub fn build(
                     eprint!("{}{}", o.stdout, o.stderr);
 
                     // only successes are recorded; an untrustworthy one is forgotten
-                    let (at, inputs) = launched.remove(&id).expect("launched task has a snapshot");
                     match make_record(
                         root,
                         task,
                         hashes[id],
-                        at,
-                        &inputs,
+                        launch.at,
+                        &launch.inputs,
                         &produced,
                         project.depfile_format(),
                     ) {

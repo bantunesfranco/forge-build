@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
+    time::Instant,
 };
 
 use serde_json::Value;
@@ -17,14 +18,18 @@ use crate::{
         vocab::{Compiler, Os, Platform},
     },
     configure::model::{Configured, IncludeDir, Settings},
+    database::{FileState, file_state},
     deps::{
-        Prepared, git,
+        Prepared, Step, StepEnd,
+        cache::{CmakeEntry, DepCache, Input, input},
+        command_line, git, record_cached, record_step,
         system::{shell_words, split_tokens, to_prepared},
     },
     executor::path_arg,
     flags::{archiver, cmake_build_type, position_independent, profile_args},
     lang::Lang,
     platform::Toolchains,
+    run_log::{RunLog, TimingKind},
 };
 
 /// The file recording what the build directory was last configured with.
@@ -210,7 +215,7 @@ pub fn archiver_args(
 
 /// The file that running `program` would start: a path as given, or the first
 /// match on `PATH` (with `.exe` on Windows).
-fn find_program(program: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(program: &str) -> Option<PathBuf> {
     let path = Path::new(program);
     if path.components().count() > 1 {
         return std::path::absolute(path).ok().filter(|p| p.is_file());
@@ -646,27 +651,121 @@ fn write_if_changed(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(file, text)
 }
 
-/// Runs `cmake` with `args`. A failure carries cmake's stderr, or the end of
-/// its stdout when it wrote nothing to stderr.
-fn run_cmake(args: &[String]) -> Result<(), String> {
+/// What a run of `cmake` printed, and how it ended.
+struct CmakeRun {
+    /// `None` if a signal ended it.
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// How many lines of stdout an error shows when `cmake` wrote nothing to
+/// stderr.
+const EXCERPT_LINES: usize = 30;
+
+/// Runs `cmake` with `args`. `Err` says why it could not be started.
+fn run_cmake(args: &[String]) -> Result<CmakeRun, String> {
     let out = Command::new("cmake")
         .args(args)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run cmake: {e} (is CMake installed and on PATH?)"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let detail = if stderr.trim().is_empty() {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let lines: Vec<&str> = stdout.lines().collect();
-        lines[lines.len().saturating_sub(30)..].join("\n")
+    Ok(CmakeRun {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// The error of a failed run: cmake's stderr, or the end of its stdout when it
+/// wrote nothing to stderr (and then it says so).
+fn failure_message(args: &[String], run: &CmakeRun) -> String {
+    let stderr = run.stderr.trim();
+    let (how, detail) = if stderr.is_empty() {
+        let lines: Vec<&str> = run.stdout.lines().collect();
+        let how = match lines.len() {
+            0 => "",
+            n if n > EXCERPT_LINES => " (last 30 lines of output)",
+            _ => " (output)",
+        };
+        (
+            how,
+            lines[lines.len().saturating_sub(EXCERPT_LINES)..].join("\n"),
+        )
     } else {
-        stderr.trim().to_string()
+        ("", stderr.to_string())
     };
     let shown: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
-    Err(format!("`cmake {} ...` failed: {detail}", shown.join(" ")))
+    format!("`cmake {} ...` failed{how}: {detail}", shown.join(" "))
+}
+
+/// `message` followed by where the whole output is, if it is anywhere.
+fn with_full_output(message: String, log: Option<&Path>) -> String {
+    match log {
+        None => message,
+        Some(path) => {
+            let sep = if message.contains('\n') { '\n' } else { ' ' };
+            format!("{message}{sep}(full output: {})", path_arg(path))
+        }
+    }
+}
+
+/// What the dependency log holds for a run of `cmake`: the command, then its
+/// stdout and stderr, then how it ended if it failed.
+fn step_output(args: &[String], run: &CmakeRun) -> String {
+    let mut text = command_line("cmake", args, &[]);
+    text.push('\n');
+    for part in [&run.stdout, &run.stderr] {
+        text.push_str(part);
+        if !part.is_empty() && !part.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    match run.code {
+        Some(0) => {}
+        Some(code) => text.push_str(&format!("exit status: {code}\n")),
+        None => text.push_str("terminated by a signal\n"),
+    }
+    text
+}
+
+/// Runs one `cmake` step of dependency `name` (`kind` says which), records it
+/// in the run log and turns a failure into the error to report.
+fn cmake_step(kind: TimingKind, name: &str, args: &[String], log: &RunLog) -> Result<(), String> {
+    let start_ms = log.elapsed_ms();
+    let began = Instant::now();
+    let ran = run_cmake(args);
+    let duration = began.elapsed();
+    let (end, output, error) = match &ran {
+        Err(message) => (
+            StepEnd::Failed(None),
+            format!("{}\n{message}\n", command_line("cmake", args, &[])),
+            Some(message.clone()),
+        ),
+        Ok(run) if run.code == Some(0) => (StepEnd::Ok, step_output(args, run), None),
+        Ok(run) => (
+            StepEnd::Failed(run.code),
+            step_output(args, run),
+            Some(failure_message(args, run)),
+        ),
+    };
+    let path = record_step(
+        log,
+        &Step {
+            kind,
+            name,
+            start_ms,
+            duration,
+            end,
+            output: &output,
+        },
+    );
+    match error {
+        None => Ok(()),
+        // A `cmake` that did not start has no output to point at.
+        Some(message) if ran.is_err() => Err(message),
+        Some(message) => Err(with_full_output(message, path.as_deref())),
+    }
 }
 
 /// What a configuration depends on besides its arguments: the commit of a git
@@ -722,9 +821,17 @@ fn reset_configuration(build: &Path) -> std::io::Result<()> {
 /// `<root>/<build_dir>/deps/<name>/cmake`, then reads what it exposes back
 /// from the File API. Library files are relative to the project root.
 ///
+/// Each `cmake` step that runs is recorded in `log`: its output in
+/// `deps/<name>-configure.log` or `-build.log`, a line in `build.log` and a
+/// `timings.tsv` row. A configure that is skipped because nothing changed is
+/// not. The build of a `git` dependency is skipped too when `cache` has its
+/// last build and nothing it depends on changed (a `cached` line and row); a
+/// `path` dependency always builds, because only CMake knows its sources.
+///
 /// With `jobs` of `None` nothing is run and nothing is written: the result is
 /// read from the build directory of an earlier build, and is `None` when there
 /// is none that matches the current configuration.
+#[allow(clippy::too_many_arguments)]
 pub fn build_cmake(
     c: &Configured,
     root: &Path,
@@ -733,6 +840,8 @@ pub fn build_cmake(
     toolchains: &Toolchains,
     jobs: Option<usize>,
     diags: &mut Diagnostics,
+    log: &RunLog,
+    cache: &mut DepCache,
 ) -> Result<Option<Prepared>, String> {
     let u = &c.units[unit];
     let dep = u.dep.as_ref().ok_or("not a dependency")?;
@@ -822,20 +931,54 @@ pub fn build_cmake(
         // A failed configure must not leave a stamp that vouches for it.
         let _ = std::fs::remove_file(&stamp_file);
         reset_configuration(&build).map_err(|e| io("reset", &build, e))?;
-        run_cmake(&args)?;
+        cmake_step(TimingKind::CmakeConfigure, &u.name, &args, log)?;
         std::fs::write(&stamp_file, &stamp).map_err(|e| io("write", &stamp_file, e))?;
     }
 
-    run_cmake(&[
-        "--build".to_string(),
-        path_arg(&build),
-        "--config".to_string(),
-        build_type.to_string(),
-        "--parallel".to_string(),
-        jobs.max(1).to_string(),
-    ])?;
+    // Only a `git` dependency's build can be skipped: its sources are its
+    // locked commit, which the stamp names.
+    let git = matches!(dep.source, DepSource::Git { .. });
+    // ... and edits to that checkout, which the commit does not show.
+    let checkout = git
+        .then(|| {
+            dep.source_dir
+                .as_deref()
+                .ok_or_else(|| "has no source directory".to_string())
+                .and_then(git::work_tree_state)
+        })
+        .transpose();
+    let checkout = match checkout {
+        Ok(state) => state,
+        Err(_) => {
+            cache.cannot_reuse_cmake(&u.name, "cannot read the checkout's state");
+            // What gets built now is not what the entry describes.
+            cache.forget_cmake(&u.name);
+            None
+        }
+    };
+    let reuse = checkout.as_deref().is_some_and(|checkout| {
+        let inputs = build_inputs(&stamp, cache.identity(), &build, checkout);
+        cache.reuse_cmake(&u.name, &inputs, root, !up_to_date)
+    });
+    if reuse {
+        record_cached(log, TimingKind::CmakeBuild, &u.name);
+    } else {
+        cmake_step(
+            TimingKind::CmakeBuild,
+            &u.name,
+            &[
+                "--build".to_string(),
+                path_arg(&build),
+                "--config".to_string(),
+                build_type.to_string(),
+                "--parallel".to_string(),
+                jobs.max(1).to_string(),
+            ],
+            log,
+        )?;
+    }
 
-    read_prepared(
+    let prepared = read_prepared(
         c,
         root,
         &rel_build,
@@ -844,7 +987,63 @@ pub fn build_cmake(
         probe.is_some(),
         diags,
         false,
-    )
+    )?;
+    if !reuse
+        && let Some(checkout) = &checkout
+        && let Some(prepared) = &prepared
+        && let Some(entry) = build_entry(
+            &stamp,
+            cache.identity(),
+            checkout,
+            root,
+            &rel_build,
+            prepared,
+        )
+    {
+        cache.record_cmake(&u.name, entry);
+    }
+    Ok(prepared)
+}
+
+/// What a recorded build depends on: the configure stamp, the compilers
+/// (`identity`), the state of the source checkout and the File API reply that
+/// is in `build` (its newest index).
+fn build_inputs(stamp: &str, identity: &str, build: &Path, checkout: &str) -> Vec<Input> {
+    let reply = newest_index(&build.join(REPLY_DIR))
+        .and_then(|index| index.file_name().map(|n| n.to_string_lossy().into_owned()));
+    vec![
+        input("configuration", Some(stamp.to_string())),
+        input("compiler", Some(identity.to_string())),
+        input("checkout", Some(checkout.to_string())),
+        input("reply", reply),
+    ]
+}
+
+/// The record of a build that just succeeded: its inputs and the content of
+/// the files forge read from it, the reply index and the exposed libraries.
+/// `None` when a file cannot be found or read (nothing is then recorded).
+fn build_entry(
+    stamp: &str,
+    identity: &str,
+    checkout: &str,
+    root: &Path,
+    rel_build: &Path,
+    prepared: &Prepared,
+) -> Option<CmakeEntry> {
+    let build = root.join(rel_build);
+    let index = newest_index(&build.join(REPLY_DIR))?;
+    let rel_index = PathBuf::from(slashed(&rel_build.join(REPLY_DIR).join(index.file_name()?)));
+    let mut files = Vec::new();
+    for rel in std::iter::once(&rel_index).chain(&prepared.lib_files) {
+        match file_state(&root.join(rel)) {
+            Ok(state @ FileState::Present(_)) => files.push((rel.clone(), state)),
+            _ => return None,
+        }
+    }
+    Some(CmakeEntry {
+        inputs: build_inputs(stamp, identity, &build, checkout),
+        files,
+    })
 }
 
 /// What the built dependency exposes, read from its File API reply. With
@@ -1525,5 +1724,78 @@ mod tests {
         assert!(build.join(QUERY).exists() && build.join("keep.txt").exists());
         // Nothing to reset is fine.
         reset_configuration(build).unwrap();
+    }
+
+    fn ran(code: Option<i32>, stdout: &str, stderr: &str) -> CmakeRun {
+        CmakeRun {
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn numbered(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    #[test]
+    fn a_failure_shows_cmakes_stderr_as_it_always_did() {
+        let args = s(&["-S", "src", "-B", "out"]);
+        let e = failure_message(&args, &ran(Some(1), &numbered(50), "CMake Error: boom\n"));
+        assert_eq!(e, "`cmake -S src ...` failed: CMake Error: boom");
+    }
+
+    #[test]
+    fn without_stderr_the_failure_shows_and_says_it_is_the_end_of_stdout() {
+        let args = s(&["--build", "out"]);
+        let e = failure_message(&args, &ran(Some(2), &numbered(50), "  \n"));
+        assert!(
+            e.starts_with("`cmake --build out ...` failed (last 30 lines of output): line 21\n"),
+            "{e}"
+        );
+        assert!(e.ends_with("line 50"), "{e}");
+        assert!(!e.contains("line 20\n"), "{e}");
+
+        // A short output is shown whole, and not called a "last 30 lines".
+        let e = failure_message(&args, &ran(Some(2), &numbered(3), ""));
+        assert_eq!(
+            e,
+            "`cmake --build out ...` failed (output): line 1\nline 2\nline 3"
+        );
+        // No output at all has nothing to qualify.
+        let e = failure_message(&args, &ran(Some(2), "", ""));
+        assert_eq!(e, "`cmake --build out ...` failed: ");
+    }
+
+    #[test]
+    fn the_full_log_is_named_after_the_excerpt() {
+        let path = Path::new("logs").join("glfw-build.log");
+        let shown = path.display();
+        assert_eq!(
+            with_full_output("`cmake x ...` failed: boom".into(), Some(&path)),
+            format!("`cmake x ...` failed: boom (full output: {shown})")
+        );
+        // An excerpt of several lines gets the pointer on a line of its own.
+        assert_eq!(
+            with_full_output("`cmake x ...` failed: a\nb".into(), Some(&path)),
+            format!("`cmake x ...` failed: a\nb\n(full output: {shown})")
+        );
+        // Without a log the text is the one it was.
+        assert_eq!(with_full_output("failed: a".into(), None), "failed: a");
+    }
+
+    #[test]
+    fn the_step_log_has_the_command_both_streams_and_the_exit_status() {
+        let args = s(&["--build", "out"]);
+        let ok = step_output(&args, &ran(Some(0), "built\n", "a warning\n"));
+        assert_eq!(ok, "$ cmake --build out\nbuilt\na warning\n");
+
+        let failed = step_output(&args, &ran(Some(2), "partial", "bad\n"));
+        assert_eq!(
+            failed,
+            "$ cmake --build out\npartial\nbad\nexit status: 2\n"
+        );
+        let killed = step_output(&args, &ran(None, "", ""));
+        assert_eq!(killed, "$ cmake --build out\nterminated by a signal\n");
     }
 }

@@ -8,6 +8,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -101,12 +102,7 @@ impl Database {
         }
         let bytes = postcard::to_allocvec(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, path)?;
+        write_atomic(path, &bytes)?;
 
         // FORGE_DEBUG_DB=1 also writes a readable copy next to the real file.
         if std::env::var_os("FORGE_DEBUG_DB").is_some() {
@@ -118,6 +114,26 @@ impl Database {
         }
         Ok(())
     }
+}
+
+/// Writes `bytes` to a temporary file next to `path`, then renames it over
+/// `path`, so an interrupted write never leaves a half-written file behind.
+/// The temporary file is named for this process and this write, so writes
+/// that overlap (two `forge` runs, two threads) never share one.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp);
+    let written = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Hashes the raw bytes of a file. Absent files are `Missing`, which is
@@ -179,7 +195,41 @@ mod tests {
         let path = dir.path().join("forge.db");
         Database::new().save(&path).unwrap();
         assert!(path.exists());
-        assert!(!dir.path().join("forge.db.tmp").exists());
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1, "only the database is left: {names:?}");
+    }
+
+    #[test]
+    fn overlapping_writes_do_not_share_a_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        std::thread::scope(|s| {
+            for n in 0..8u8 {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..50 {
+                        // Windows may refuse a rename that meets another one;
+                        // what matters is that no file is ever mixed.
+                        let _ = write_atomic(path, &[n; 4096]);
+                    }
+                });
+            }
+        });
+        // Whoever wrote last, the file is one whole write.
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 4096);
+        assert!(bytes.iter().all(|&b| b == bytes[0]));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The destination is a directory, so the rename fails.
+        let path = dir.path().join("forge.db");
+        fs::create_dir(&path).unwrap();
+        assert!(write_atomic(&path, b"x").is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
