@@ -32,6 +32,11 @@ const MANIFEST: &str = concat!(
     "[dependency.zlib]\nkind = \"system\"\nfind = \"zlib\"\n",
 );
 
+/// `path` as `pkg-config` prints it: a backslash before each space.
+fn escaped(path: &Path) -> String {
+    path.display().to_string().replace(' ', "\\ ")
+}
+
 /// A moment well in the past, and one a minute later.
 fn before() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_000_000_000)
@@ -82,6 +87,17 @@ struct World {
     missing: Cell<bool>,
     /// What the tools print for `--cflags --libs`, instead of the package's.
     flags: RefCell<Option<String>>,
+    /// The packages `pkg-config` says each one requires, one line each, and
+    /// the same for the private requirements.
+    requires: RefCell<BTreeMap<String, Vec<String>>>,
+    requires_private: RefCell<BTreeMap<String, Vec<String>>>,
+    /// The directory of the `.pc` file of each package (`pc` by default).
+    pc_dirs: RefCell<BTreeMap<String, PathBuf>>,
+    /// `--variable=pcfiledir` fails.
+    pcfiledir_fails: Cell<bool>,
+    /// The directories `pkg-config` looks in by itself (`pc` by default), or
+    /// `None` when it cannot say.
+    pc_path: RefCell<Option<Vec<PathBuf>>>,
 }
 
 /// What one probe did.
@@ -96,7 +112,12 @@ impl World {
     fn new() -> World {
         let f = Fixture::new(MANIFEST);
         f.touch("main.c");
-        let dir = tempfile::tempdir().unwrap();
+        // With a space in its name, as a user's directory may have: `pkg-config`
+        // writes such a path with a backslash before the space (`escaped`).
+        let dir = tempfile::Builder::new()
+            .prefix("forge dep cache ")
+            .tempdir()
+            .unwrap();
         for sub in ["lib", "include", "pc"] {
             fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -109,13 +130,57 @@ impl World {
             only_cmake: Cell::new(false),
             missing: Cell::new(false),
             flags: RefCell::new(None),
+            requires: RefCell::new(BTreeMap::new()),
+            requires_private: RefCell::new(BTreeMap::new()),
+            pc_dirs: RefCell::new(BTreeMap::new()),
+            pcfiledir_fails: Cell::new(false),
+            pc_path: RefCell::new(None),
         };
+        *w.pc_path.borrow_mut() = Some(vec![w.pc_dir()]);
         fs::write(w.lib(), "the library").unwrap();
         fs::write(w.pc(), "Name: zlib\n").unwrap();
-        for path in [w.lib(), w.pc(), w.include(), w.dir.path().join("lib")] {
+        for path in [
+            w.lib(),
+            w.pc(),
+            w.pc_dir(),
+            w.include(),
+            w.dir.path().join("lib"),
+        ] {
             set_mtime(&path, before());
         }
         w
+    }
+
+    /// The directory `pkg-config` finds `.pc` files in.
+    fn pc_dir(&self) -> PathBuf {
+        self.dir.path().join("pc")
+    }
+
+    /// A `.pc` file for `module` in `dir`, as old as the others.
+    fn add_pc(&self, dir: &Path, module: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let file = dir.join(format!("{module}.pc"));
+        fs::write(&file, format!("Name: {module}\n")).unwrap();
+        set_mtime(&file, before());
+        set_mtime(dir, before());
+        self.pc_dirs
+            .borrow_mut()
+            .insert(module.to_string(), dir.to_path_buf());
+        file
+    }
+
+    /// Makes `module` required by `package`, with a `.pc` file of its own.
+    fn require(&self, package: &str, module: &str, private: bool) -> PathBuf {
+        let list = if private {
+            &self.requires_private
+        } else {
+            &self.requires
+        };
+        list.borrow_mut()
+            .entry(package.to_string())
+            .or_default()
+            .push(format!("{module} >= 1.0"));
+        self.add_pc(&self.pc_dir(), module)
     }
 
     fn lib(&self) -> PathBuf {
@@ -136,8 +201,8 @@ impl World {
         }
         format!(
             "-I{} -L{} -lz",
-            self.include().display(),
-            self.dir.path().join("lib").display()
+            escaped(&self.include()),
+            escaped(&self.dir.path().join("lib"))
         )
     }
 
@@ -181,11 +246,37 @@ impl World {
             self.calls.borrow_mut().push(line.clone());
             out.push_str(&format!("ran {line}\n"));
             let args = args.join(" ");
-            if self.missing.get() || (self.only_cmake.get() && program != "cmake") {
+            if self.missing.get() {
                 return Err("not found".to_string());
             }
-            if args.starts_with("--variable=pcfiledir") {
-                return Ok(format!("{}\n", self.pc().parent().unwrap().display()));
+            if args == "--variable pc_path pkg-config" {
+                return match &*self.pc_path.borrow() {
+                    Some(dirs) => Ok(format!(
+                        "{}\n",
+                        std::env::join_paths(dirs).unwrap().display()
+                    )),
+                    None => Err("no pc_path".to_string()),
+                };
+            }
+            if self.only_cmake.get() && program != "cmake" {
+                return Err("not found".to_string());
+            }
+            if let Some(module) = args.strip_prefix("--variable=pcfiledir ") {
+                if self.pcfiledir_fails.get() {
+                    return Err("no pcfiledir".to_string());
+                }
+                let dirs = self.pc_dirs.borrow();
+                let dir = dirs.get(module).cloned().unwrap_or_else(|| self.pc_dir());
+                return Ok(format!("{}\n", dir.display()));
+            }
+            for (flag, list) in [
+                ("--print-requires ", &self.requires),
+                ("--print-requires-private ", &self.requires_private),
+            ] {
+                if let Some(module) = args.strip_prefix(flag) {
+                    let lines = list.borrow().get(module).cloned().unwrap_or_default();
+                    return Ok(lines.iter().map(|l| format!("{l}\n")).collect());
+                }
             }
             if program == "cmake" || args.contains("--cflags") {
                 return Ok(format!("{}\n", self.flags()));
@@ -237,11 +328,24 @@ fn the_second_probe_is_reused_and_runs_nothing() {
 }
 
 #[test]
-fn the_probe_asks_for_the_pc_file_after_a_pkg_config_find() {
+fn the_probe_asks_for_the_pc_files_and_where_they_are_looked_for_after_a_find() {
     let w = World::new();
     let first = w.run();
-    let last = first.ran.last().unwrap();
-    assert_eq!(last, "pkg-config --variable=pcfiledir zlib");
+    let after_the_find: Vec<&str> = first
+        .ran
+        .iter()
+        .skip_while(|c| !c.contains("--cflags"))
+        .skip(1)
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        after_the_find,
+        [
+            "pkg-config --variable=pcfiledir zlib",
+            "pkg-config --print-requires zlib",
+            "pkg-config --variable pc_path pkg-config",
+        ]
+    );
 }
 
 #[test]
@@ -257,10 +361,10 @@ fn what_cmake_found_is_reused_as_what_cmake_found() {
     let reused = second.prepared.unwrap();
     assert_eq!(reused.pkg_config, None);
     assert_eq!(reused.libs, ["z"]);
-    // Library file and include directory.
+    // Library file, include directory and the directory of the `.pc` files.
     assert_eq!(
         second.said,
-        ["Using cached zlib (inputs and 2 files unchanged)"]
+        ["Using cached zlib (inputs and 3 files unchanged)"]
     );
 }
 
@@ -268,10 +372,11 @@ fn what_cmake_found_is_reused_as_what_cmake_found() {
 fn a_reused_probe_says_why_with_verbose() {
     let w = World::new();
     w.run().prepared.unwrap();
-    // The library file, the `.pc` file and the include directory.
+    // The library file, the `.pc` file, the directory it is in and the
+    // include directory.
     assert_eq!(
         w.run().said,
-        ["Using cached zlib (inputs and 3 files unchanged)"]
+        ["Using cached zlib (inputs and 4 files unchanged)"]
     );
 }
 
@@ -401,6 +506,216 @@ fn a_changed_pc_file_invalidates() {
 }
 
 #[test]
+fn a_changed_pc_file_of_a_required_package_invalidates() {
+    let w = World::new();
+    let child = w.require("zlib", "child", false);
+    // A requirement of the requirement.
+    let grandchild = w.require("child", "grandchild", false);
+    w.run().prepared.unwrap();
+    assert!(w.run().ran.is_empty());
+
+    for file in [&child, &grandchild] {
+        set_mtime(file, after());
+        let again = w.run();
+        assert_eq!(
+            again.said,
+            [format!("Probing zlib: {} changed", path_arg(file))]
+        );
+        assert!(!again.ran.is_empty());
+        assert!(w.run().ran.is_empty(), "the new time is what is recorded");
+    }
+}
+
+#[test]
+fn a_private_requirement_counts_when_the_probe_asked_for_static_libraries() {
+    // A shared library: the private requirements are not part of the answer.
+    let w = World::new();
+    let private = w.require("zlib", "hidden", true);
+    let first = w.run();
+    first.prepared.unwrap();
+    assert!(
+        !first
+            .ran
+            .iter()
+            .any(|c| c.contains("--print-requires-private")),
+        "{:?}",
+        first.ran
+    );
+    set_mtime(&private, after());
+    assert!(w.run().ran.is_empty());
+
+    // A static archive alone: they are.
+    let w = World::new();
+    let private = w.require("zlib", "hidden", true);
+    fs::write(w.dir.path().join("lib").join(host_libraries().1), "static").unwrap();
+    fs::remove_file(w.lib()).unwrap();
+    let first = w.run();
+    first.prepared.unwrap();
+    assert!(
+        first
+            .ran
+            .contains(&"pkg-config --print-requires-private zlib".to_string()),
+        "{:?}",
+        first.ran
+    );
+    assert!(w.run().ran.is_empty());
+    set_mtime(&private, after());
+    let again = w.run();
+    assert_eq!(
+        again.said,
+        [format!("Probing zlib: {} changed", path_arg(&private))]
+    );
+}
+
+#[test]
+fn a_package_that_requires_itself_or_twice_is_asked_about_once() {
+    let w = World::new();
+    w.require("zlib", "child", false);
+    w.require("zlib", "child", false);
+    w.require("child", "zlib", false);
+    let first = w.run();
+    first.prepared.unwrap();
+    let asked = |what: &str| first.ran.iter().filter(|c| c.contains(what)).count();
+    assert_eq!(asked("--variable=pcfiledir zlib"), 1, "{:?}", first.ran);
+    assert_eq!(asked("--variable=pcfiledir child"), 1, "{:?}", first.ran);
+    assert!(w.run().ran.is_empty());
+}
+
+#[test]
+fn a_result_whose_pc_metadata_cannot_be_listed_is_used_but_not_cached() {
+    let cached = |w: &World| {
+        DepsDb::load_or_empty(&w.cache_file(&w.project(None)))
+            .system
+            .contains_key("zlib")
+    };
+
+    // `pkg-config` cannot say where the `.pc` file is.
+    let w = World::new();
+    w.pcfiledir_fails.set(true);
+    let first = w.run();
+    assert_eq!(first.prepared.unwrap().libs, ["z"]);
+    assert!(!cached(&w));
+    assert!(!w.run().ran.is_empty());
+
+    // It says a directory that has no such `.pc` file.
+    let w = World::new();
+    w.pc_dirs
+        .borrow_mut()
+        .insert("zlib".into(), w.dir.path().join("nowhere"));
+    w.run().prepared.unwrap();
+    assert!(!cached(&w));
+
+    // A requirement it cannot place.
+    let w = World::new();
+    w.require("zlib", "child", false);
+    w.pc_dirs
+        .borrow_mut()
+        .insert("child".into(), w.dir.path().join("nowhere"));
+    w.run().prepared.unwrap();
+    assert!(!cached(&w));
+
+    // The directories it looks in cannot be told.
+    let w = World::new();
+    *w.pc_path.borrow_mut() = None;
+    w.run().prepared.unwrap();
+    assert!(!cached(&w));
+    assert!(!w.run().ran.is_empty());
+
+    // The same for what CMake found, when there is a `pkg-config` to ask.
+    let w = World::new();
+    w.only_cmake.set(true);
+    *w.pc_path.borrow_mut() = None;
+    w.run().prepared.unwrap();
+    assert!(!cached(&w));
+    // Without one there is nothing to ask.
+    *w.program.borrow_mut() = None;
+    w.run().prepared.unwrap();
+    assert!(cached(&w));
+}
+
+#[test]
+fn a_pc_file_installed_later_invalidates_what_cmake_found() {
+    let w = World::new();
+    w.only_cmake.set(true);
+    w.run().prepared.unwrap();
+    assert!(w.run().ran.is_empty());
+
+    // `pkg-config` would now find the package.
+    let installed = w.add_pc(&w.pc_dir(), "other");
+    set_mtime(&w.pc_dir(), after());
+    assert!(installed.is_file());
+    let again = w.run();
+    assert_eq!(
+        again.said,
+        [format!("Probing zlib: {} changed", path_arg(&w.pc_dir()))]
+    );
+    assert!(!again.ran.is_empty());
+    assert!(w.run().ran.is_empty());
+
+    // The same in a directory of PKG_CONFIG_PATH, even one that did not exist.
+    let extra = w.dir.path().join("extra");
+    w.set_var("PKG_CONFIG_PATH", extra.to_str().unwrap());
+    w.run().prepared.unwrap();
+    assert!(w.run().ran.is_empty());
+    w.add_pc(&extra, "thing");
+    let again = w.run();
+    assert_eq!(
+        again.said,
+        [format!("Probing zlib: {} changed", path_arg(&extra))]
+    );
+    assert!(w.run().ran.is_empty());
+    fs::write(extra.join("another.pc"), "").unwrap();
+    set_mtime(&extra, after());
+    assert!(!w.run().ran.is_empty());
+}
+
+#[test]
+fn a_pc_file_installed_later_invalidates_what_pkg_config_found() {
+    let w = World::new();
+    w.run().prepared.unwrap();
+    w.add_pc(&w.pc_dir(), "earlier");
+    set_mtime(&w.pc_dir(), after());
+    assert_eq!(
+        w.run().said,
+        [format!("Probing zlib: {} changed", path_arg(&w.pc_dir()))]
+    );
+}
+
+#[test]
+fn pkg_config_libdir_replaces_what_pkg_config_looks_in_by_itself() {
+    let w = World::new();
+    let libdir = w.dir.path().join("libdir");
+    fs::create_dir_all(&libdir).unwrap();
+    set_mtime(&libdir, before());
+    w.set_var("PKG_CONFIG_LIBDIR", libdir.to_str().unwrap());
+    let first = w.run();
+    first.prepared.unwrap();
+    assert!(
+        !first.ran.iter().any(|c| c.contains("pc_path")),
+        "{:?}",
+        first.ran
+    );
+    assert!(w.run().ran.is_empty());
+
+    // Its directories are the ones that count, not `pc_path`'s.
+    set_mtime(&w.pc_dir(), after());
+    assert!(w.run().ran.is_empty());
+    set_mtime(&libdir, after());
+    assert_eq!(
+        w.run().said,
+        [format!("Probing zlib: {} changed", path_arg(&libdir))]
+    );
+}
+
+#[test]
+fn a_relative_search_directory_cannot_be_checked() {
+    let w = World::new();
+    w.set_var("PKG_CONFIG_PATH", "relative/dir");
+    w.run().prepared.unwrap();
+    assert!(!w.run().ran.is_empty());
+}
+
+#[test]
 fn a_changed_include_directory_invalidates() {
     let w = World::new();
     w.run().prepared.unwrap();
@@ -468,9 +783,11 @@ fn a_result_with_nothing_to_validate_is_not_cached() {
     assert!(again.said.is_empty());
 
     // A library that is only named (`-lz`, no directory) and no `.pc` file
-    // either: nothing validates it.
+    // either: nothing validates it. (With a `pkg-config` there are the
+    // directories it looks in.)
     let w = World::new();
     w.only_cmake.set(true);
+    *w.program.borrow_mut() = None;
     fs::remove_file(w.lib()).unwrap();
     fs::remove_dir(w.include()).unwrap();
     w.run().prepared.unwrap();
@@ -479,6 +796,7 @@ fn a_result_with_nothing_to_validate_is_not_cached() {
     // Relative paths do not count either: they depend on where the tool ran.
     let w = World::new();
     w.only_cmake.set(true);
+    *w.program.borrow_mut() = None;
     *w.flags.borrow_mut() = Some("-Irel/include -Lrel/lib -lz rel/libz.a".to_string());
     w.run().prepared.unwrap();
     assert!(!w.run().ran.is_empty());
@@ -489,7 +807,7 @@ fn a_library_named_by_its_path_validates_the_result() {
     let w = World::new();
     w.only_cmake.set(true);
     fs::remove_dir(w.include()).unwrap();
-    *w.flags.borrow_mut() = Some(w.lib().display().to_string());
+    *w.flags.borrow_mut() = Some(escaped(&w.lib()));
     w.run().prepared.unwrap();
     assert!(w.run().ran.is_empty());
     set_mtime(&w.lib(), after());
@@ -615,4 +933,24 @@ fn a_reused_probe_is_a_cached_line_and_row_without_a_log_file() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0][1..], ["0", "probe", "zlib", "cached"]);
     rows[0][0].parse::<u64>().unwrap();
+}
+
+#[test]
+fn the_queries_for_the_pc_metadata_are_in_the_probe_log() {
+    let w = World::new();
+    w.require("zlib", "child", false);
+    let logs = tempfile::tempdir().unwrap();
+    let (log, dir) = logged(logs.path());
+    w.run_with("clang 17", Some(log), &|_| {}).prepared.unwrap();
+    let text = read(&dir.join("deps").join("zlib-probe.log"));
+    let commands: Vec<&str> = text.lines().filter(|l| l.starts_with("$ ")).collect();
+    for expected in [
+        "$ pkg-config --variable=pcfiledir zlib",
+        "$ pkg-config --print-requires zlib",
+        "$ pkg-config --variable=pcfiledir child",
+        "$ pkg-config --print-requires child",
+        "$ pkg-config --variable pc_path pkg-config",
+    ] {
+        assert!(commands.contains(&expected), "{expected}: {commands:?}");
+    }
 }

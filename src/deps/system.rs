@@ -3,6 +3,7 @@
 
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Instant,
@@ -187,7 +188,7 @@ fn pkg_config(
     name: &str,
     run: Runner,
     exists: &dyn Fn(&Path) -> bool,
-) -> Result<Found, String> {
+) -> Result<(Found, bool), String> {
     run(program, &["--exists".into(), name.into()], env)?;
     let mut args = vec!["--cflags".to_string(), "--libs".into(), name.into()];
     let mut found = split_flags(&run(program, &args, env)?);
@@ -196,12 +197,12 @@ fn pkg_config(
     // archive uses (e.g. GLFW's X11 dependencies, in Libs.private). A shared
     // one does not: asking for them would over-link.
     if !only_static_archives(&found, exists) {
-        return Ok(found);
+        return Ok((found, false));
     }
     args.insert(0, "--static".to_string());
     found = split_flags(&run(program, &args, env)?);
     found.pkg_config = true;
-    Ok(found)
+    Ok((found, true))
 }
 
 fn cmake(name: &str, run: Runner) -> Result<Found, String> {
@@ -251,6 +252,9 @@ pub struct Cross<'a> {
 pub struct Tool {
     pub program: String,
     pub env: Vec<(String, String)>,
+    /// It was asked for the private libraries too (`--static`), so the
+    /// package's private requirements are part of the answer.
+    pub static_libs: bool,
 }
 
 /// The variables that point `pkg-config` at the target's sysroot, except the
@@ -320,7 +324,14 @@ fn find_cross_package(
         None => Vec::new(),
     };
     match pkg_config(&program, &vars, name, run, exists) {
-        Ok(found) => Ok((found, Tool { program, env: vars })),
+        Ok((found, static_libs)) => Ok((
+            found,
+            Tool {
+                program,
+                env: vars,
+                static_libs,
+            },
+        )),
         Err(e) => Err(format!(
             "cannot find system package `{name}` for {target}: {program}: {e}"
         )),
@@ -354,10 +365,11 @@ pub fn find_package_with_tool(
             .map(|(found, tool)| (found, Some(tool)));
     }
     let pkg = match pkg_config("pkg-config", &[], name, run, exists) {
-        Ok(found) => {
+        Ok((found, static_libs)) => {
             let tool = Tool {
                 program: "pkg-config".to_string(),
                 env: Vec::new(),
+                static_libs,
             };
             return Ok((found, Some(tool)));
         }
@@ -579,10 +591,18 @@ pub fn prepare_system_with(
                 &|path| path.is_file(),
                 &|key| (host.var)(key).filter(|v| !v.is_empty()),
             );
-            // The `.pc` file is one of the files that keep the result valid.
-            let pc = match &probed {
-                Ok((found, Some(tool))) if found.pkg_config => pc_file(tool, &find, &logged),
-                _ => None,
+            // The `.pc` files and the directories they are looked for in are
+            // among the files that keep the result valid.
+            let metadata = match &probed {
+                Ok((found, tool)) => pkg_config_metadata(
+                    found,
+                    tool.as_ref(),
+                    &find,
+                    cross.is_none() && (host.program)("pkg-config").is_some(),
+                    host.var,
+                    &logged,
+                ),
+                Err(_) => None,
             };
             record_step(
                 &project.log,
@@ -601,9 +621,15 @@ pub fn prepare_system_with(
             );
             match probed {
                 Ok((found, _)) => {
-                    let stamps = validation_stamps(&found, pc.as_deref(), platform);
-                    // Nothing to tell an upgrade by: probe again next time.
-                    if stamps.iter().any(|s| s.seen.is_some()) {
+                    let stamps = metadata
+                        .map(|metadata| validation_stamps(&found, &metadata, platform))
+                        // The metadata could not be listed: probe again next time.
+                        .unwrap_or_default();
+                    // Nothing to tell an upgrade by, or a file whose change
+                    // cannot be seen: probe again next time.
+                    if stamps.iter().any(|s| s.seen.is_some())
+                        && !stamps.iter().any(|s| matches!(s.seen, Some((_, None))))
+                    {
                         let entry = SystemEntry {
                             inputs,
                             found: found.clone(),
@@ -695,11 +721,139 @@ fn probe_inputs(
     inputs
 }
 
-/// The `.pc` file that `tool` read for `module`, when it can say.
-fn pc_file(tool: &Tool, module: &str, run: Runner) -> Option<PathBuf> {
-    let args = ["--variable=pcfiledir".to_string(), module.to_string()];
-    let dir = run(&tool.program, &args, &tool.env).ok()?;
-    Some(Path::new(dir.trim()).join(format!("{module}.pc")))
+/// The word that starts each line of `--print-requires` output
+/// (`child >= 1.0` is `child`).
+fn module_names(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(String::from)
+}
+
+/// The `.pc` files of `module` and of every package it requires, directly or
+/// not (the private requirements too when `tool` was run with `--static`),
+/// each as the directory `tool` says it is in and the module's name. `None` if
+/// `tool` cannot say for one of them.
+fn pc_files(tool: &Tool, module: &str, run: Runner) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut queue = VecDeque::from([module.to_string()]);
+    while let Some(module) = queue.pop_front() {
+        if seen.contains(&module) {
+            continue;
+        }
+        let args = ["--variable=pcfiledir".to_string(), module.clone()];
+        let dir = run(&tool.program, &args, &tool.env).ok()?;
+        let dir = dir.trim();
+        if dir.is_empty() {
+            return None;
+        }
+        files.push(Path::new(dir).join(format!("{module}.pc")));
+        let mut kinds = vec!["--print-requires"];
+        if tool.static_libs {
+            kinds.push("--print-requires-private");
+        }
+        for kind in kinds {
+            let args = [kind.to_string(), module.clone()];
+            queue.extend(module_names(&run(&tool.program, &args, &tool.env).ok()?));
+        }
+        seen.push(module);
+    }
+    Some(files)
+}
+
+/// The directories `tool` looks for `.pc` files in: the entries of
+/// `PKG_CONFIG_PATH`, then those of `PKG_CONFIG_LIBDIR` if it is set (it
+/// replaces what `pkg-config` was built with) or else the program's own
+/// `pc_path`. `None` if they cannot be told, or one is relative (it depends on
+/// where `pkg-config` ran). `var` is the environment of the process; the
+/// variables of `tool` come first.
+fn pc_search_dirs(
+    tool: &Tool,
+    var: &dyn Fn(&str) -> Option<String>,
+    run: Runner,
+) -> Option<Vec<PathBuf>> {
+    let value = |key: &str| {
+        tool.env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .or_else(|| var(key))
+            .filter(|v| !v.is_empty())
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut add = |list: &str| {
+        for dir in std::env::split_paths(list).filter(|d| !d.as_os_str().is_empty()) {
+            if !dir.is_absolute() {
+                return false;
+            }
+            push_unique(&mut dirs, dir);
+        }
+        true
+    };
+    if let Some(list) = value("PKG_CONFIG_PATH")
+        && !add(&list)
+    {
+        return None;
+    }
+    let builtin = match value("PKG_CONFIG_LIBDIR") {
+        Some(list) => list,
+        None => {
+            let args = [
+                "--variable".to_string(),
+                "pc_path".to_string(),
+                "pkg-config".to_string(),
+            ];
+            let list = run(&tool.program, &args, &tool.env)
+                .ok()?
+                .trim()
+                .to_string();
+            if list.is_empty() {
+                return None;
+            }
+            list
+        }
+    };
+    add(&builtin).then_some(dirs)
+}
+
+/// What a result found by `pkg-config` or, with a `pkg-config` on the machine,
+/// by CMake depends on besides the files it names: the `.pc` files of the
+/// package and its requirements (a package `pkg-config` found; each one must
+/// be there) and the directories those are looked for in (a new `.pc` file
+/// there can change what a probe finds). `None` when they cannot be listed:
+/// the result is not cached then. `has_pkg_config` says whether a CMake
+/// result has a `pkg-config` to ask.
+fn pkg_config_metadata(
+    found: &Found,
+    tool: Option<&Tool>,
+    find: &str,
+    has_pkg_config: bool,
+    var: &dyn Fn(&str) -> Option<String>,
+    run: Runner,
+) -> Option<Vec<PathBuf>> {
+    let default = Tool {
+        program: "pkg-config".to_string(),
+        env: Vec::new(),
+        static_libs: false,
+    };
+    let tool = match tool {
+        Some(tool) => tool,
+        None if has_pkg_config => &default,
+        None => return Some(Vec::new()),
+    };
+    let mut paths = Vec::new();
+    if found.pkg_config {
+        let files = pc_files(tool, find, run)?;
+        let present = |file: &PathBuf| {
+            file.is_absolute() && matches!(Stamp::of(file).seen, Some((_, Some(_))))
+        };
+        if !files.iter().all(present) {
+            return None;
+        }
+        paths = files;
+    }
+    paths.extend(pc_search_dirs(tool, var, run)?);
+    Some(paths)
 }
 
 /// The files a library of the target can be, in a library directory.
@@ -726,9 +880,10 @@ fn library_names(lib: &str, platform: Platform) -> Vec<String> {
 /// What keeps a result valid: the library files it names (each `-l` in each
 /// `-L` directory, present or not: a shared library that appears next to a
 /// static one changes what links), library files given by their path, the
-/// `.pc` file and the include directories. Only absolute paths count: a
-/// relative one depends on where the tool ran.
-fn validation_stamps(found: &Found, pc: Option<&Path>, platform: Platform) -> Vec<Stamp> {
+/// `.pc` files and the directories they are looked for in (`metadata`) and the
+/// include directories. Only absolute paths count: a relative one depends on
+/// where the tool ran.
+fn validation_stamps(found: &Found, metadata: &[PathBuf], platform: Platform) -> Vec<Stamp> {
     let mut paths: Vec<PathBuf> = Vec::new();
     for lib in &found.libs {
         for dir in found.lib_dirs.iter().filter(|d| d.is_absolute()) {
@@ -746,7 +901,7 @@ fn validation_stamps(found: &Found, pc: Option<&Path>, platform: Platform) -> Ve
             .filter(|flag| !flag.starts_with('-'))
             .map(PathBuf::from),
     );
-    paths.extend(pc.map(Path::to_path_buf));
+    paths.extend(metadata.iter().cloned());
     paths.extend(found.include.iter().cloned());
 
     let mut stamps: Vec<Stamp> = Vec::new();
