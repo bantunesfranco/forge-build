@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -50,34 +50,39 @@ fn first_change(old: &[Input], new: &[Input]) -> Option<String> {
 }
 
 /// What a path was like when it was recorded: absent, or its size and
-/// modification time (nanoseconds since the epoch). System files are outside
-/// the project and large, so they are not hashed; a changed file still shows.
+/// modification time (nanoseconds since the epoch, negative before 1970),
+/// `None` when the time could not be read. System files are outside the project
+/// and large, so they are not hashed; a changed file still shows.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Stamp {
     pub path: PathBuf,
-    pub seen: Option<(u64, u128)>,
+    pub seen: Option<(u64, Option<i128>)>,
+}
+
+/// `time` as nanoseconds from the epoch, before it negative.
+fn nanos_since_epoch(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    }
 }
 
 impl Stamp {
     /// What `path` is like now.
     pub fn of(path: &Path) -> Stamp {
-        let seen = fs::metadata(path).ok().map(|meta| {
-            let nanos = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            (meta.len(), nanos)
-        });
+        let seen = fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok().map(nanos_since_epoch)));
         Stamp {
             path: path.to_path_buf(),
             seen,
         }
     }
 
-    /// Whether the path is still as it was.
+    /// Whether the path is still as it was. A file whose time could not be read
+    /// is never known to be: that is a change that cannot be seen.
     pub fn holds(&self) -> bool {
-        Stamp::of(&self.path) == *self
+        !matches!(self.seen, Some((_, None))) && Stamp::of(&self.path) == *self
     }
 }
 
@@ -367,6 +372,7 @@ fn count_files(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn inputs(pairs: &[(&str, Option<&str>)]) -> Vec<Input> {
         pairs
@@ -443,6 +449,44 @@ mod tests {
         let later = Stamp::of(&dir.path().join("other"));
         fs::write(dir.path().join("other"), "").unwrap();
         assert!(!later.holds());
+    }
+
+    #[test]
+    fn a_stamp_tells_apart_times_before_1970() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("old.pc");
+        fs::write(&file, "one").unwrap();
+        let set = |time: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set(UNIX_EPOCH - Duration::from_secs(60));
+        let stamp = Stamp::of(&file);
+        assert!(stamp.holds());
+
+        set(UNIX_EPOCH - Duration::from_secs(30));
+        assert!(!stamp.holds(), "another time before the epoch");
+        assert_eq!(
+            Stamp::of(&file).seen.unwrap().1,
+            Some(-30_000_000_000),
+            "before the epoch is negative"
+        );
+    }
+
+    #[test]
+    fn a_stamp_whose_time_could_not_be_read_never_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.pc");
+        fs::write(&file, "one").unwrap();
+        let unread = Stamp {
+            seen: Some((3, None)),
+            ..Stamp::of(&file)
+        };
+        assert!(!unread.holds());
     }
 
     #[test]
