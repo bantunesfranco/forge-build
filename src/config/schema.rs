@@ -1943,7 +1943,9 @@ sources = ["tests/smoke.cpp"]
             let e = err(&format!("{decl}[test.engine]\nsources=[\"t.c\"]\n"));
             assert!(
                 e.starts_with("test.engine: ")
-                    && e.contains(&format!("test `engine` has the same name as {other} `engine`"))
+                    && e.contains(&format!(
+                        "test `engine` has the same name as {other} `engine`"
+                    ))
                     && e.contains("`forge build engine` would be ambiguous"),
                 "{other}: {e}"
             );
