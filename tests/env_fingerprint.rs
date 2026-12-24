@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    process::Command,
     sync::Mutex,
     time::{Duration, SystemTime},
 };
@@ -753,4 +754,47 @@ fn failing_to_save_after_tasks_ran_fails_the_build() {
     let error = try_build(&f, &exec, &SET).unwrap_err();
     assert!(matches!(error, BuildError::SaveDb { .. }), "{error}");
     assert_eq!(exec.take(), ["util.c"]);
+}
+
+/// Puts a file where the directory of the object of `util.c` goes, so that its
+/// compile fails before anything is launched.
+fn block_util_object_dir(f: &Fixture) {
+    let (graph, plan) = plan(&load(f, "x86_64-linux", &SET));
+    let util = (0..graph.tasks.len())
+        .find(|&id| task_name(&graph, id) == "util.c")
+        .unwrap();
+    let object = plan.specs[util].cwd.join(&graph.tasks[util].outputs[0]);
+    let dir = object.parent().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    fs::write(dir, "").unwrap();
+}
+
+const LAUNCH_FAILURE_TEST: &str =
+    "failing_to_save_when_nothing_could_be_launched_keeps_the_build_failure";
+
+#[test]
+fn failing_to_save_when_nothing_could_be_launched_keeps_the_build_failure() {
+    let (f, exec) = built_with_v1();
+    block_util_object_dir(&f);
+    block_saves(&f);
+    let error = try_build(&f, &exec, &SET).unwrap_err();
+    assert!(matches!(error, BuildError::Failed { count: 1 }), "{error}");
+    assert_eq!(exec.take(), [""; 0]);
+    assert_eq!(db_version(&f), 1);
+}
+
+// The warning goes to stderr, which only another process can read: this runs
+// the test above in one.
+#[test]
+fn failing_to_save_when_nothing_could_be_launched_warns() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", LAUNCH_FAILURE_TEST, "--nocapture"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("warning: cannot save build database"),
+        "{stderr}"
+    );
 }

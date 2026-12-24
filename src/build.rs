@@ -512,6 +512,7 @@ pub fn build_logged(
     let mut running = 0usize;
     let mut failed = 0usize;
     let mut db_changed = adopted;
+    let mut any_ran = false;
     let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration)>();
 
     thread::scope(|s| {
@@ -640,6 +641,7 @@ pub fn build_logged(
                     let _ = tx.send((id, result, timer.elapsed()));
                 });
                 running += 1;
+                any_ran = true;
             }
 
             // 2. nothing in flight: either finished or stopped on failure
@@ -735,8 +737,12 @@ pub fn build_logged(
     });
 
     // save even after a failure, so the tasks that did succeed stay recorded
-    if db_changed {
-        save(&mut db)?;
+    if db_changed && let Err(e) = save(&mut db) {
+        if any_ran {
+            return Err(e);
+        }
+        // As above: with nothing run, only the adopted records are lost.
+        eprintln!("warning: {e}");
     }
     if failed > 0 {
         return Err(BuildError::Failed { count: failed });
