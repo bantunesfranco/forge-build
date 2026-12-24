@@ -1,0 +1,61 @@
+name: Bug report
+description: Forge does something wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please report security problems privately, as the security policy describes.
+  - type: input
+    id: version
+    attributes:
+      label: Forge version
+      description: The output of `forge --version`.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Ubuntu 24.04, Windows 11, macOS 15
+    validations:
+      required: true
+  - type: input
+    id: compiler
+    attributes:
+      label: Compiler and version
+      placeholder: gcc 14.2, MSVC 19.44, clang-cl 20
+    validations:
+      required: true
+  - type: textarea
+    id: manifest
+    attributes:
+      label: Manifest excerpt
+      description: The parts of `project.toml` that matter.
+      render: toml
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Build log
+      description: >-
+        If it helps, `build.log` from `<build dir>/logs/<run>/` (for example
+        `build/debug/logs/<UTC time>/build.log`). Remove anything private first.
+      render: text

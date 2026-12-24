@@ -645,6 +645,8 @@ so switching between them never rebuilds.
 
 ## Development
 
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send a change. Report a vulnerability as [SECURITY.md](SECURITY.md) describes.
+
 ```text
 cargo test                                   # unit and integration tests
 cargo fmt --all -- --check
