@@ -159,7 +159,7 @@ pub fn record_reason(
 mod tests {
     use super::*;
     use crate::{
-        database::TaskRecord,
+        database::{RecordEnv, TaskRecord},
         graph::{Task, TaskKind},
         lang::Lang,
     };
@@ -209,6 +209,7 @@ mod tests {
                 declared_inputs: vec![p("a.cpp")],
                 inputs: Snapshot::from([(p("a.cpp"), h(1)), (p("a.hpp"), h(2))]),
                 outputs: Snapshot::from([(p("a.o"), h(3)), (p("a.o.d"), h(4))]),
+                env: RecordEnv::None,
             },
         );
         db.tasks.insert(
@@ -218,6 +219,7 @@ mod tests {
                 declared_inputs: vec![p("a.o")],
                 inputs: Snapshot::from([(p("a.o"), h(3))]),
                 outputs: Snapshot::from([(p("app"), h(5))]),
+                env: RecordEnv::None,
             },
         );
         let snap = Snapshot::from([

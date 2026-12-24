@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     config::vocab::{Compiler, Os},
-    database::{self, Database, FileState, Snapshot, TaskRecord},
+    database::{self, Database, FileState, RecordEnv, Snapshot, TaskRecord},
     executor::{CommandSpec, Executor, Outcome, path_arg},
     fingerprint, flags,
     graph::{Graph, Task, TaskId, TaskKind},
@@ -288,6 +288,9 @@ pub fn db_path(project: &Project) -> PathBuf {
 /// * Headers are only known from the depfile, so they are hashed now. A source
 ///   or header modified after launch could have been compiled in either
 ///   state, so the record is withheld.
+///
+/// The record's environment is left unknown: the database that will hold the
+/// record is what names it.
 fn make_record(
     root: &Path,
     task: &Task,
@@ -336,6 +339,7 @@ fn make_record(
         declared_inputs: task.all_inputs().cloned().collect(),
         inputs,
         outputs,
+        env: RecordEnv::Unknown,
     })
 }
 
@@ -468,8 +472,8 @@ pub fn build_logged(
         mut db,
         specs,
         hashes,
+        watched,
         dirty,
-        ..
     } = prepare(graph, project, exec);
     let db_file = db_path(project);
     if dirty.is_empty() {
@@ -669,7 +673,9 @@ pub fn build_logged(
                         project.depfile_format(),
                     ) {
                         Ok(rec) => {
-                            db.tasks.insert(task.outputs[0].clone(), rec);
+                            let env = db.env_entry(&watched[id]);
+                            db.tasks
+                                .insert(task.outputs[0].clone(), TaskRecord { env, ..rec });
                         }
                         Err(why) => {
                             db.tasks.remove(&task.outputs[0]);

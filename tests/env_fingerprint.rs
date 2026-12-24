@@ -7,9 +7,10 @@ use std::{fs, io, path::Path, sync::Mutex};
 
 use common::{Fixture, VersionStub};
 use forge_build::{
-    build::{BuildOptions, BuildPlan, build, prepare},
+    build::{BuildOptions, BuildPlan, build, db_path, prepare},
     compdb,
     configure::model::Invocation,
+    database::{Database, RecordEnv},
     executor::{CommandSpec, Executor, Outcome},
     fingerprint::{command_hash, compiler_identity},
     graph::{Graph, TaskKind},
@@ -302,4 +303,68 @@ fn early_cutoff_compares_the_hash_that_includes_the_environment() {
     f.write("util.c", "int util(void) { return 1; } // a comment\n");
     assert_eq!(run(&f, &exec, &env), ["util.c"]);
     assert_eq!(run(&f, &exec, &env), [""; 0]);
+}
+
+/// A task's kind, and what its record says it ran with: the reference and the
+/// variables it stands for.
+type Recorded = (TaskKind, RecordEnv, Option<Vec<(String, String)>>);
+
+/// What the database says each task of the whole project ran with.
+fn recorded(f: &Fixture) -> Vec<Recorded> {
+    let project = load(f, "x86_64-linux", &[]);
+    let graph = Graph::from_project(&project).unwrap();
+    let db = Database::load_or_empty(&db_path(&project));
+    graph
+        .tasks
+        .iter()
+        .map(|task| {
+            let rec = &db.tasks[&task.outputs[0]];
+            (task.kind, rec.env, db.env_of(rec).map(<[_]>::to_vec))
+        })
+        .collect()
+}
+
+#[test]
+fn a_build_records_what_each_task_ran_with() {
+    let f = clang();
+    let exec = Fake::default();
+    // the second build leaves no record with the first value, so its entry goes
+    for value in ["/old", "/new"] {
+        run(&f, &exec, &[("CPATH", value)]);
+        // the archive and the link are cut off, and keep their records
+        for (kind, env, vars) in recorded(&f) {
+            let expected = match kind {
+                TaskKind::Compile => (
+                    RecordEnv::Entry(0),
+                    vec![("CPATH".to_string(), value.to_string())],
+                ),
+                _ => (RecordEnv::None, vec![]),
+            };
+            assert_eq!((env, vars), (expected.0, Some(expected.1)), "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn records_outside_a_selected_target_keep_their_environment() {
+    let f = clang();
+    let exec = Fake::default();
+    run(&f, &exec, &[("CPATH", "/all")]);
+
+    let project = load(&f, "x86_64-linux", &[("CPATH", "/lib-only")]);
+    let graph = Graph::from_project(&project)
+        .unwrap()
+        .select_target(&project, "util")
+        .unwrap();
+    build(&project, &graph, &exec, BuildOptions::default()).unwrap();
+    // the object comes out the same, so the archive is cut off
+    assert_eq!(exec.take(), ["util.c"]);
+
+    let mut compiles: Vec<String> = recorded(&f)
+        .into_iter()
+        .filter(|(kind, ..)| *kind == TaskKind::Compile)
+        .map(|(_, _, vars)| vars.unwrap()[0].1.clone())
+        .collect();
+    compiles.sort();
+    assert_eq!(compiles, ["/all", "/lib-only"]);
 }
