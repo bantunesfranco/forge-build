@@ -775,13 +775,18 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
     let watched: Vec<Vec<(String, String)>> = graph
         .tasks
         .iter()
-        .map(|t| {
-            project.watched_env.for_task(
+        .zip(&specs)
+        .map(|(t, spec)| {
+            let mut vars = project.watched_env.for_task(
                 project.platform.compiler,
                 project.platform.os,
                 t.kind,
                 &project.toolchains.env,
-            )
+            );
+            // Where forge sets one itself, the tool sees forge's value, which
+            // the command hash already covers.
+            vars.retain(|(name, _)| spec.env.iter().all(|(set, _)| set != name));
+            vars
         })
         .collect();
     let hashes: Vec<[u8; 32]> = specs

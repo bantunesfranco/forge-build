@@ -176,6 +176,30 @@ fn a_toolchain_env_name_applies_to_compiles_and_links() {
 }
 
 #[test]
+fn a_variable_forge_sets_for_a_command_is_not_watched_for_it() {
+    let f = clang();
+    f.write(
+        "toolchain.toml",
+        "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\nenv = [\"ZERO_AR_DATE\"]\n",
+    );
+    let env = [("ZERO_AR_DATE", "0")];
+
+    // For a macOS link forge sets it, so the inherited value never reaches the
+    // linker. The compiles do inherit it.
+    assert_eq!(changed_by(&f, "arm64-macos", &env), COMPILES);
+    let (graph, mac) = plan(&load(&f, "arm64-macos", &env));
+    for (id, task) in graph.tasks.iter().enumerate() {
+        let inherited = task.kind == TaskKind::Compile;
+        assert_eq!(mac.watched[id].is_empty(), !inherited, "{:?}", task.kind);
+        let set = mac.specs[id].env.iter().any(|(n, _)| n == "ZERO_AR_DATE");
+        assert_eq!(set, !inherited, "{:?}", task.kind);
+    }
+
+    // elsewhere forge sets nothing, and the link sees the inherited value
+    assert_eq!(changed_by(&f, "x86_64-linux", &env), COMPILES_AND_LINK);
+}
+
+#[test]
 fn printed_commands_do_not_show_the_variables() {
     let f = clang();
     let env = [("CPATH", "/inc"), ("LIBRARY_PATH", "/lib")];

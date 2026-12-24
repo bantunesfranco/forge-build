@@ -658,6 +658,8 @@ env = ["EMCC_CFLAGS", "MY_WRAPPER_MODE"]
 
 They apply to compiles and links. The lists of the `--toolchain` file and the user
 toolchain file are added together. A name that is empty or contains `=` is an error.
+A variable that forge sets for a command itself (`ZERO_AR_DATE` for macOS links) is
+not watched for that command.
 
 `--verbose` and `forge explain` name the variable with its old and new value; if
 several differ, the first by name:
