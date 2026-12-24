@@ -20,6 +20,7 @@
 - System and dependency headers are now tracked for gcc, clang, Apple clang and `clang-cl`, which compile with `-MD` (`/clang:-MD`) instead of `-MMD`. Before, an edit to such a header, including a dependency's header passed with `-isystem` or `/external:I`, rebuilt nothing. Because the command changed, the first build after upgrading rebuilds those compiles once. `cl` already tracked these headers, and its builds rebuild nothing. `dev/test_examples.py` checks a dependency header edit against the real compilers in CI.
 - The `headers:` line of `forge explain` lists only the headers in the project directory or in an include directory of the compile. Standard and system headers are tracked but not listed, and a rebuild reason still names one that changed.
 - `forge.db` is now version 3: it records the watched values, and holds each distinct header state once, in a table that the records share. Versions 1 and 2 still load, and converting them rebuilds nothing by itself. The first build records the current watched values as the baseline, and saves `forge.db` even when nothing ran. A forge older than this one cannot read the new file and rebuilds everything.
+- A build with nothing to do hashes the tracked files in parallel, and checks records with hashed lookups that share one copy of each header path. Tracking every system header keeps a no-op build of a 1,000-compile project as fast as before.
 
 ## 0.3.0
 
