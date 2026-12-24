@@ -1,7 +1,8 @@
 //! Ctrl-C (`docs/superpowers/specs/2026-12-25-ctrl-c-design.md`). The first
 //! press sets a flag that the loops which start work read through an
 //! [`Interrupt`]; a second press kills the registered test process groups and
-//! ends forge with code 130. Nothing changes until [`install`] is called.
+//! ends forge with code 130. Nothing changes until [`install`] is called, nor
+//! then if forge was started with `SIGINT` ignored.
 //!
 //! On Unix the handler runs in signal context, so everything it reaches is
 //! limited to atomics, `kill` and `_exit`: no allocation, lock or output.
@@ -206,8 +207,10 @@ pub fn register_group(pgid: i32) -> GroupGuard {
     }
 }
 
-/// Installs the Ctrl-C handler; calls after the first successful one do
-/// nothing. Unix: `SIGINT`. Windows: Ctrl-C and Ctrl-Break.
+/// Installs the Ctrl-C handler; calling it again changes nothing. Unix:
+/// `SIGINT`, unless it is ignored (as for `cmd &` in a script): then the
+/// ignore is kept, as make does, and the flag is never set. Windows: Ctrl-C
+/// and Ctrl-Break.
 pub fn install() -> io::Result<()> {
     handler::install()
 }
@@ -235,6 +238,17 @@ mod handler {
     pub fn install() -> io::Result<()> {
         // SAFETY: the struct is integers, a signal set and an optional
         // pointer, for all of which zero is valid.
+        let mut current: libc::sigaction = unsafe { mem::zeroed() };
+        // SAFETY: no new action is passed and `current` is ours to write.
+        if unsafe { libc::sigaction(libc::SIGINT, ptr::null(), &mut current) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Whoever ignored it meant this process, and what it starts, not to
+        // be stopped by Ctrl-C.
+        if current.sa_sigaction == libc::SIG_IGN {
+            return Ok(());
+        }
+        // SAFETY: as for `current`.
         let mut action: libc::sigaction = unsafe { mem::zeroed() };
         action.sa_sigaction = on_sigint as extern "C" fn(libc::c_int) as libc::sighandler_t;
         // Interrupted calls are restarted rather than failing with `EINTR`.
