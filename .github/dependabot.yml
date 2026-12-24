@@ -11,3 +11,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+
+  # The actionlint image of the `Workflow lint` job.
+  - package-ecosystem: docker
+    directory: /.github/actionlint
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
