@@ -8,10 +8,16 @@
 - The workflows pin every action to a full commit SHA, and actionlint to an image digest; Dependabot keeps both current.
 - CI checks the licenses and sources of the dependencies with `cargo deny check licenses bans sources` (`deny.toml`).
 - Contributor files: `CONTRIBUTING.md`, `SECURITY.md` (private vulnerability reporting), issue forms, a pull request template and `CODEOWNERS`.
+- **Watched environment variables:** the variables that change what compilers and linkers do are part of each task's fingerprint, so changing one rebuilds the tasks it applies to.
+  - The compiler, the target OS and the kind of task decide which, for example `CPATH` for gcc and clang compiles, `INCLUDE` for `cl` and `clang-cl` compiles and `LIB` for their links. The README lists them all.
+  - `env = ["NAME", ...]` in the `[toolchain]` table of a toolchain file adds names, for compiles and links. The lists of the `--toolchain` file and the user toolchain file are added together.
+  - `--verbose` and `forge explain` name the variable with its old and new value, for example `CPATH changed (was unset, now /opt/include)`. Values longer than 80 characters are shortened in the middle.
+  - `dev/test_examples.py` checks it against the real compilers in CI.
 
 ### Changed
 
 - CI runs everything for macOS in one job, and the release builds both macOS archives in one job, so each needs one macOS runner. A new `CI result` check passes when every job succeeds; a macOS job cancelled because no runner was available only warns, and one that fails fails it. CI also lints the workflow files with actionlint.
+- `forge.db` is now version 2 and records the watched values. Upgrading rebuilds nothing: the first build records the current values as the baseline, and saves `forge.db` even when nothing ran. A forge older than this one cannot read the new file and rebuilds everything.
 
 ## 0.3.0
 

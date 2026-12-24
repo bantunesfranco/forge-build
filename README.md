@@ -109,7 +109,7 @@ Global options:
 | `-p, --profile NAME` | Build profile: `debug` (default), `release`, `relwithdebinfo` or one the manifest declares. |
 | `--opt NAME=VALUE` | Set an option declared in the manifest. Repeatable. The value is saved in `options.toml` in the build directory (`build/options.toml`, or `build/<arch>-<os>/options.toml` with `--target`), so later runs of the same build reuse it (command line, then cache, then the option's default). |
 | `--target ARCH-OS` | Build for another platform, for example `arm64-macos`. Output goes to `build/<arch>-<os>/<profile>`. See Cross builds below. |
-| `--toolchain FILE` | A file with a `[toolchain]` table naming `c`, `cxx` and `ar`, and for cross builds `pkg_config` and `sysroot` (see Cross builds below). Precedence: this file, then `CC`/`CXX`/`AR` from the environment, then the user toolchain file, then the default compilers. |
+| `--toolchain FILE` | A file with a `[toolchain]` table naming `c`, `cxx` and `ar`, for cross builds `pkg_config` and `sysroot` (see Cross builds below), and `env`, further variables to watch (see Environment variables). Precedence: this file, then `CC`/`CXX`/`AR` from the environment, then the user toolchain file, then the default compilers; the `env` lists of this file and the user toolchain file are added together. |
 | `-m, --manifest PATH` | A `project.toml`, or a directory containing one. |
 
 Without `-m`, Forge looks for `project.toml` in the current directory and then in each
@@ -436,7 +436,7 @@ host. `cmake`
 dependencies also get `CMAKE_SYSTEM_NAME` and `CMAKE_SYSTEM_PROCESSOR`, plus
 `CMAKE_<LANG>_COMPILER_TARGET` for clang.
 
-The `[toolchain]` table of a toolchain file takes two more keys, both optional:
+For cross builds the `[toolchain]` table of a toolchain file takes two more keys, both optional:
 `pkg_config` (a program name or path) and `sysroot` (a directory; a relative path is
 taken from the toolchain file's directory). `sysroot` is passed to gcc, clang and
 Apple clang as `--sysroot=<dir>` when compiling and linking, cross build or not; MSVC
@@ -551,6 +551,7 @@ the first reason that applies:
 | --- | --- |
 | `no previous build record` | Never built, or the last attempt left no trustworthy record. |
 | `<path> was rebuilt (skipped if it comes out unchanged)` | An upstream task is running, so this one must too, unless its output turns out identical (see early cutoff). |
+| `<VARIABLE> changed (was <old>, now <new>)` | A watched environment variable differs from what the task ran with (see Environment variables). |
 | `command or compiler changed` | Flags, defines, standard, or the compiler's identity changed (`--version`, or the `cl` banner, which names its host and target architecture). |
 | `output missing: <path>` / `output modified: <path>` | The object, depfile or executable is gone or was tampered with. |
 | `list of inputs changed` | A source was added or removed. |
@@ -590,7 +591,8 @@ and are left to the linker.
 - Only successful tasks are recorded. A failed task never looks up to date.
 - Inputs are hashed before a task launches, so an edit during a compile is seen next time.
 - A source or header modified after a task launched is not recorded, so it is rebuilt.
-- A missing, corrupt or wrong-version database means a full rebuild, with a warning.
+- A missing, corrupt or wrong-version database means a full rebuild, with a warning
+  (a `forge.db` of the previous version is converted instead).
 - The database is written to a temporary file and renamed, so an interrupted write
   cannot corrupt it.
 
@@ -609,7 +611,7 @@ build/<profile>/test/<program>           test programs (`forge test`)
 build/<profile>/lib/lib<target>.a        static library targets
 build/<profile>/lib/lib<target>.so       shared library targets (Linux; `.dylib` on macOS)
 build/<profile>/bin/<target>.dll         shared library targets (Windows), import library in lib/
-build/<profile>/forge.db                 records for this profile
+build/<profile>/forge.db                 records for this profile, with the watched variables
 build/<profile>/deps.db                  cached probes and CMake builds of dependencies
 build/<profile>/logs/<UTC time>/         build.log, timings.tsv, deps/, test.log; newest 5
 build/<profile>/compile_commands.json    compilation database for editors
@@ -622,6 +624,56 @@ build/deps/<name>/                       fetched and built dependencies
 Object and library names follow the platform (`.obj` and `.lib` with MSVC; a static library from `clang` or `gcc` on Windows is still `lib<target>.a`). With
 `--target`, `<profile>` is `<arch>-<os>/<profile>`. Profiles do not share anything,
 so switching between them never rebuilds.
+
+### Environment variables
+
+Compilers and linkers inherit forge's environment, and some variables change what
+they produce. Those below are part of each task's fingerprint: a value that is
+changed, added or removed rebuilds the tasks it applies to (an empty value differs
+from an unset one). The compiler and the target platform, not the host, decide the
+list:
+
+| Compiler | Compiles | Links |
+| --- | --- | --- |
+| `gcc` (MinGW too) | `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `GCC_EXEC_PREFIX`, `COMPILER_PATH`, `SOURCE_DATE_EPOCH` | `LIBRARY_PATH`, `LD_RUN_PATH`, `GCC_EXEC_PREFIX`, `COMPILER_PATH` |
+| `clang`, Apple clang | those of `gcc`, and `CCC_OVERRIDE_OPTIONS` | those of `gcc`, and `CCC_OVERRIDE_OPTIONS` |
+| `clang` targeting Windows | those of `clang`, and `INCLUDE`, `EXTERNAL_INCLUDE` | `LIB`, `LINK`, `_LINK_`, `CCC_OVERRIDE_OPTIONS` |
+| `cl`, `clang-cl` | `INCLUDE`, `EXTERNAL_INCLUDE`, `CL`, `_CL_` | `LIB`, `LINK`, `_LINK_`, `CL`, `_CL_` |
+
+For macOS targets `gcc`, `clang` and Apple clang also watch `SDKROOT` and
+`MACOSX_DEPLOYMENT_TARGET`, for compiles and links. Archives and copies watch none.
+
+`PATH` is not watched: it decides which program runs, which the program name and
+the compiler's identity already cover, and it changes too often (shells, virtual
+environments) to be worth full rebuilds. Neither are locale and output-only
+variables (`LANG`, `LC_*`, `GCC_COLORS`, `TMPDIR`).
+
+For a wrapper or tool that reads variables of its own, name them in a toolchain file:
+
+```toml
+[toolchain]
+env = ["EMCC_CFLAGS", "MY_WRAPPER_MODE"]
+```
+
+They apply to compiles and links. The lists of the `--toolchain` file and the user
+toolchain file are added together. A name that is empty or contains `=` is an error.
+
+`--verbose` and `forge explain` name the variable with its old and new value; if
+several differ, the first by name:
+
+```text
+CPATH changed (was /opt/a/include, now unset)
+```
+
+A value longer than 80 characters is shortened with `…` in the middle, and an empty
+one is shown as `""`.
+
+`forge.db` records the values. One written by an earlier forge is converted, so
+upgrading rebuilds nothing: the first build records the current values.
+
+The lists cover forge's own compiles and links. A change to one of these variables
+does not redo a `system` probe or a `cmake` dependency's build (see Dependency
+cache); `forge clean --all` does.
 
 ## Source map
 
@@ -636,6 +688,7 @@ so switching between them never rebuilds.
 | `graph` | Tasks, edges, topological order, text and DOT output |
 | `planner` | Pure dirty-or-clean decisions with typed reasons |
 | `database`, `fingerprint` | Records and hashing; command and compiler fingerprints |
+| `watched_env` | The environment variables that are part of a task's fingerprint |
 | `headers`, `depfile` | Depfile parsing and path normalization |
 | `compdb` | The JSON compilation database for editors |
 | `init` | `forge init`: a starter project or a manifest for existing sources |
@@ -666,8 +719,6 @@ clang-cl and clang (Windows), and runs the Rust tests of the Windows build under
 
 Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, `clang` or MinGW `gcc`).
 
-- **Environment variables** that change compilation (`CPATH`, `SDKROOT`, ...) are not
-  part of the fingerprint.
 - **System headers** are not listed by `-MMD` (gcc, clang, `clang-cl`), so they are
   covered only through the compiler's identity and a header-only system change goes
   unnoticed. `cl` lists them in its JSON and tracks them.
@@ -681,8 +732,7 @@ Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, 
 
 ## Roadmap
 
-1. Environment variables that change compilation (`CPATH`, `SDKROOT`, ...) in the task fingerprint.
-2. Detect a new header earlier in the include path that shadows the one a compile used.
+1. Detect a new header earlier in the include path that shadows the one a compile used.
 
 ## License
 
