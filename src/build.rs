@@ -490,8 +490,10 @@ pub fn build_logged(
     if dirty.is_empty() {
         opts.progress.line(format_args!("Build is up to date"));
         log.entry("Build is up to date");
-        if adopted {
-            save(&mut db)?;
+        // Nothing but the adopted records would be lost, and the next build
+        // adopts them again, so failing to save them is only worth a warning.
+        if adopted && let Err(e) = save(&mut db) {
+            eprintln!("warning: {e}");
         }
         return Ok(());
     }

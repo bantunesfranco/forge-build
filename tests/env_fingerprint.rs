@@ -13,7 +13,7 @@ use std::{
 
 use common::{Fixture, VersionStub};
 use forge_build::{
-    build::{BuildOptions, BuildPlan, build, db_path, prepare},
+    build::{BuildError, BuildOptions, BuildPlan, build, db_path, prepare},
     compdb,
     configure::model::Invocation,
     database::{Database, RecordEnv},
@@ -255,14 +255,18 @@ impl Executor for Fake {
     }
 }
 
-fn run(f: &Fixture, exec: &Fake, env: &[(&str, &str)]) -> Vec<String> {
+fn try_build(f: &Fixture, exec: &Fake, env: &[(&str, &str)]) -> Result<(), BuildError> {
     let project = load(f, "x86_64-linux", env);
     let graph = Graph::from_project(&project).unwrap();
     let opts = BuildOptions {
         jobs: 1,
         ..BuildOptions::default()
     };
-    build(&project, &graph, exec, opts).unwrap();
+    build(&project, &graph, exec, opts)
+}
+
+fn run(f: &Fixture, exec: &Fake, env: &[(&str, &str)]) -> Vec<String> {
+    try_build(f, exec, env).unwrap();
     let mut ran = exec.take();
     ran.sort();
     ran
@@ -680,4 +684,49 @@ fn explain_names_the_changed_variable() {
             "{text}"
         );
     }
+}
+
+/// The temporary files a save of the database may write to. Their names hold a
+/// count of this process's writes, which stays well below the last one here.
+fn temporary_paths(f: &Fixture) -> impl Iterator<Item = PathBuf> {
+    let db = db_file(f).into_os_string();
+    (0..1000).map(move |n| {
+        let mut tmp = db.clone();
+        tmp.push(format!(".tmp.{}.{n}", std::process::id()));
+        PathBuf::from(tmp)
+    })
+}
+
+/// Makes every save of the database fail, leaving the file itself readable: a
+/// directory takes the place of each temporary file.
+fn block_saves(f: &Fixture) {
+    temporary_paths(f).for_each(|path| fs::create_dir(path).unwrap());
+}
+
+fn unblock_saves(f: &Fixture) {
+    temporary_paths(f).for_each(|path| fs::remove_dir(path).unwrap());
+}
+
+#[test]
+fn failing_to_save_adopted_records_does_not_fail_a_build_with_nothing_to_do() {
+    let (f, exec) = built_with_v1();
+    block_saves(&f);
+    try_build(&f, &exec, &SET).unwrap();
+    assert_eq!(exec.take(), [""; 0]);
+    assert_eq!(db_version(&f), 1);
+
+    // the next build adopts them again
+    unblock_saves(&f);
+    assert_eq!(run(&f, &exec, &SET), [""; 0]);
+    assert_eq!(db_version(&f), 2);
+}
+
+#[test]
+fn failing_to_save_after_tasks_ran_fails_the_build() {
+    let (f, exec) = built_with_v1();
+    f.write("util.c", "int util(void) { return 2; }\n");
+    block_saves(&f);
+    let error = try_build(&f, &exec, &SET).unwrap_err();
+    assert!(matches!(error, BuildError::SaveDb { .. }), "{error}");
+    assert_eq!(exec.take(), ["util.c"]);
 }
