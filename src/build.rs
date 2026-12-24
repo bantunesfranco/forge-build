@@ -151,7 +151,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 if compiler == Compiler::ClangCl {
                     // clang-cl ignores /sourceDependencies; the GNU options
                     // are passed through to the clang driver.
-                    args.extend(["/clang:-MMD".to_string(), format!("/clang:-MF{depfile}")]);
+                    args.extend(["/clang:-MD".to_string(), format!("/clang:-MF{depfile}")]);
                 } else {
                     args.extend(["/sourceDependencies".to_string(), depfile]);
                 }
@@ -170,7 +170,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                     args.push("-mno-incremental-linker-compatible".to_string());
                 }
                 args.extend([
-                    "-MMD".to_string(),
+                    "-MD".to_string(),
                     "-MF".to_string(),
                     depfile,
                     "-c".to_string(),

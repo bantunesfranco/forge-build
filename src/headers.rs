@@ -23,6 +23,24 @@ pub fn normalize(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// The path a depfile entry is recorded as. Inside `root` it is [`normalize`]d.
+/// Outside it the compiler's spelling is kept for the filesystem to resolve:
+/// clang writes system headers as `<gcc dir>/../../include/...`, and `x/..`
+/// cannot be removed lexically when `x` is a symlink.
+fn record_path(root: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    let inside = if p.has_root() {
+        strip_root(p, root).is_some()
+    } else {
+        !clean(p).starts_with("..")
+    };
+    if inside {
+        normalize(root, raw)
+    } else {
+        p.to_path_buf()
+    }
+}
+
 /// `p` relative to `root`, if it lies inside it. On Windows the comparison
 /// ignores case and the `\\?\` prefix: MSVC writes absolute, lowercased paths,
 /// while the root is canonical.
@@ -61,10 +79,10 @@ fn clean(p: &Path) -> PathBuf {
     out
 }
 
-/// What a compiler writes for `-MMD` style header tracking.
+/// What a compiler writes for header tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepFormat {
-    /// A Makefile rule (gcc, clang, clang-cl with `/clang:-MMD`).
+    /// A Makefile rule (gcc, clang, clang-cl with `/clang:-MD`).
     Makefile,
     /// The JSON of MSVC's `/sourceDependencies`.
     MsvcJson,
@@ -89,7 +107,8 @@ impl DepFormat {
 }
 
 /// Every file the compiler listed for one translation unit (the source itself
-/// and the headers it included), normalized and de-duplicated, in order.
+/// and the headers it included), de-duplicated, in order. Paths inside `root`
+/// are normalized; the others stay as the compiler wrote them.
 pub fn read_headers(
     root: &Path,
     depfile: &Path,
@@ -127,7 +146,7 @@ pub fn read_headers(
             .ins
     };
     for raw in &paths {
-        let p = normalize(root, raw);
+        let p = record_path(root, raw);
         if !out.contains(&p) {
             out.push(p);
         }
@@ -241,6 +260,68 @@ mod tests {
                 PathBuf::from("include/hello.hpp")
             ]
         );
+    }
+
+    /// What `read_headers` records for a depfile listing `paths`, as written.
+    fn recorded(root: &str, paths: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let dep = dir.path().join("a.o.d");
+        fs::write(&dep, format!("a.o: {}\n", paths.join(" "))).unwrap();
+        read_headers(Path::new(root), &dep, DepFormat::Makefile)
+            .unwrap()
+            .iter()
+            .map(|p| p.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn read_headers_keeps_the_compilers_spelling_outside_the_root() {
+        let absolute = abs("/usr/lib/gcc/15/../../include/./c++/iostream");
+        let paths = [
+            absolute.as_str(),
+            "../dep/link/../x.h",
+            "src/../../y.h",
+            "./../z.h",
+        ];
+        assert_eq!(recorded(&abs("/proj"), &paths), paths);
+    }
+
+    #[test]
+    fn read_headers_still_cleans_an_absolute_path_inside_the_root() {
+        let inside = abs("/proj/src/../include/a.h");
+        let want = Path::new("include").join("a.h");
+        assert_eq!(
+            recorded(&abs("/proj"), &[&inside]),
+            [want.to_str().unwrap()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dotdot_after_a_symlink_outside_the_root_names_the_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (root, sys) = (top.join("proj"), top.join("sys"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(sys.join("versioned/15")).unwrap();
+        fs::write(sys.join("versioned/x.h"), "").unwrap();
+        std::os::unix::fs::symlink(sys.join("versioned/15"), sys.join("current")).unwrap();
+
+        // Collapsed lexically, both would name `sys/x.h`, which does not exist.
+        let absolute = format!("{}/current/../x.h", sys.display());
+        let got = recorded(
+            root.to_str().unwrap(),
+            &[&absolute, "../sys/current/../x.h"],
+        );
+
+        assert_eq!(got.len(), 2, "{got:?}");
+        for path in got {
+            assert_eq!(
+                root.join(&path).canonicalize().ok(),
+                Some(sys.join("versioned/x.h")),
+                "{path}"
+            );
+        }
     }
 
     #[test]

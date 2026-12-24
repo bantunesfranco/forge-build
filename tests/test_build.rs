@@ -327,7 +327,7 @@ fn a_test_compiles_with_the_library_settings_but_not_its_warnings() {
     assert!(!scoped.contains(&"-Wall".to_string()), "{scoped:?}");
     // The table's shared sources get the very same arguments.
     let flags = |args: Vec<String>| -> Vec<String> {
-        args.into_iter().take_while(|a| a != "-MMD").collect()
+        args.into_iter().take_while(|a| a != "-MD").collect()
     };
     assert_eq!(
         flags(scoped.clone()),

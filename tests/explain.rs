@@ -137,8 +137,13 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
     // a single target shows the headers the compiler reported last time
     let detail =
         slashes(explain(&graph, &plan, Some(Path::new("src/main.cpp")), &root, &root).unwrap());
+    // The line also lists the system headers the compiler read, if any.
+    let headers = detail
+        .lines()
+        .find(|l| l.trim_start().starts_with("headers:"));
     assert!(
-        detail.contains("headers:  include/a.hpp") && detail.contains(&format!("command:  {cxx}")),
+        headers.is_some_and(|l| l.contains("include/a.hpp"))
+            && detail.contains(&format!("command:  {cxx}")),
         "{detail}"
     );
 

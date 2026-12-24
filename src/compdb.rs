@@ -61,7 +61,7 @@ fn without_depfile_args(args: Vec<String>, depfile: &str) -> Vec<String> {
             continue;
         }
         match arg.as_str() {
-            "-MMD" | "/clang:-MMD" => {}
+            "-MD" | "/clang:-MD" => {}
             "-MF" | "/sourceDependencies" => skip_value = true,
             _ if arg == clang_mf => {}
             _ => kept.push(arg),
@@ -156,10 +156,7 @@ mod tests {
     #[test]
     fn every_depfile_spelling_is_dropped() {
         assert_eq!(
-            without_depfile_args(
-                s(&["-O2", "-MMD", "-MF", "d/a.o.d", "-c", "a.c"]),
-                "d/a.o.d"
-            ),
+            without_depfile_args(s(&["-O2", "-MD", "-MF", "d/a.o.d", "-c", "a.c"]), "d/a.o.d"),
             s(&["-O2", "-c", "a.c"])
         );
         assert_eq!(
@@ -177,7 +174,7 @@ mod tests {
         );
         assert_eq!(
             without_depfile_args(
-                s(&["/clang:-MMD", "/clang:-MFd/a.obj.d", "/c", "a.c"]),
+                s(&["/clang:-MD", "/clang:-MFd/a.obj.d", "/c", "a.c"]),
                 "d/a.obj.d"
             ),
             s(&["/c", "a.c"])
