@@ -6,6 +6,7 @@
 
 - Release archives have a build provenance attestation, made by the release workflow. Verify a download with `gh attestation verify <archive> --repo bantunesfranco/forge-build`, next to its `.sha256` file.
 - The workflows pin every action to a full commit SHA, and actionlint to an image digest; Dependabot keeps both current.
+- CI checks the licenses and sources of the dependencies with `cargo deny check licenses bans sources` (`deny.toml`).
 
 ### Changed
 

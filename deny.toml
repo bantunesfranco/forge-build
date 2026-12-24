@@ -1,0 +1,23 @@
+# cargo-deny (https://embarkstudios.github.io/cargo-deny/). CI runs
+# `cargo deny check licenses bans sources`. Advisories are not checked here:
+# .github/workflows/audit.yml runs `cargo audit` for them, so that a new
+# advisory does not block unrelated pull requests.
+
+# The licenses the dependency tree needs today. A crate with a choice of
+# licenses passes with any one of these; add to the list only after checking
+# the new license (see also THIRD-PARTY-NOTICES.md).
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
