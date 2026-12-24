@@ -11,7 +11,7 @@ use crate::{
     config::{key::Visibility, schema::DepSource, types::DepKind},
     configure::{
         merge::Sourced,
-        model::{Configured, TestUnit, Unit, UnitKind},
+        model::{Configured, TestUnit, Unit, UnitKind, effective, test_effective},
         options::OptionSource,
         root_relative,
         system_libs::SystemLib,
@@ -85,8 +85,38 @@ pub fn explain(
     graph: &Graph,
     plan: &BuildPlan,
     target: Option<&Path>,
+    project: &Project,
+    cwd: &Path,
+) -> Result<String, ExplainError> {
+    let dependency_dirs = |target| dependency_includes(project, target);
+    explain_in(graph, plan, target, &project.root, cwd, &dependency_dirs)
+}
+
+/// The dependency include directories (`-isystem`, `/external:I`) that the
+/// sources of the target at this index of `Project::targets` compile with.
+fn dependency_includes(project: &Project, target: usize) -> Vec<PathBuf> {
+    let c = &project.configured;
+    let target = &project.targets[target];
+    let compile = match &target.test {
+        Some(test) => test_effective(c, &c.tests[test.index]).compile,
+        None => effective(c, target.unit).compile,
+    };
+    compile
+        .include
+        .into_iter()
+        .filter(|i| i.system)
+        .map(|i| i.path)
+        .collect()
+}
+
+/// [`explain`], with what it needs from the project.
+fn explain_in(
+    graph: &Graph,
+    plan: &BuildPlan,
+    target: Option<&Path>,
     root: &Path,
     cwd: &Path,
+    dependency_dirs: &dyn Fn(usize) -> Vec<PathBuf>,
 ) -> Result<String, ExplainError> {
     match target {
         None => Ok(summary(graph, plan)),
@@ -101,7 +131,7 @@ pub fn explain(
                         .collect(),
                     units: Vec::new(),
                 })?;
-            Ok(detail(graph, plan, id))
+            Ok(detail(graph, plan, id, root, dependency_dirs))
         }
     }
 }
@@ -143,7 +173,8 @@ pub fn explain_arg(
                 .position(|t| t.outputs[0] == program.output)
                 .expect("the table's graph links every program");
             text.push('\n');
-            text.push_str(&detail(&graph, &plan, id));
+            let dependency_dirs = |target| dependency_includes(project, target);
+            text.push_str(&detail(&graph, &plan, id, &project.root, &dependency_dirs));
         }
         return Ok(text);
     }
@@ -163,7 +194,7 @@ pub fn explain_arg(
         text.push('\n');
     }
     let plan = prepare(&graph, project, exec);
-    match explain(&graph, &plan, path.as_deref(), &project.root, cwd) {
+    match explain(&graph, &plan, path.as_deref(), project, cwd) {
         Ok(detail) => {
             text.push_str(&detail);
             if arg.is_none() {
@@ -659,7 +690,13 @@ fn list(paths: impl Iterator<Item = impl AsRef<Path>>) -> String {
         .join(", ")
 }
 
-fn detail(graph: &Graph, plan: &BuildPlan, id: TaskId) -> String {
+fn detail(
+    graph: &Graph,
+    plan: &BuildPlan,
+    id: TaskId,
+    root: &Path,
+    dependency_dirs: &dyn Fn(usize) -> Vec<PathBuf>,
+) -> String {
     let task = &graph.tasks[id];
     let kind = match task.kind {
         TaskKind::Compile => "compile",
@@ -686,12 +723,15 @@ fn detail(graph: &Graph, plan: &BuildPlan, id: TaskId) -> String {
     if !task.implicit_inputs.is_empty() {
         writeln!(out, "  implicit: {}", list(task.implicit_inputs.iter())).unwrap();
     }
-    // headers found by the compiler last time, if the task has a record
+    // Headers found by the compiler last time, if the task has a record: the
+    // project's and the dependencies'. Standard and system headers are
+    // tracked like them but not listed.
     if let Some(rec) = plan.db.tasks.get(&task.outputs[0]) {
+        let dirs = dependency_dirs(task.target);
         let extra: Vec<&PathBuf> = rec
             .inputs
             .keys()
-            .filter(|p| !rec.declared_inputs.contains(p))
+            .filter(|p| !rec.declared_inputs.contains(p) && headers::lies_within(root, p, &dirs))
             .collect();
         if !extra.is_empty() {
             writeln!(out, "  headers:  {}", list(extra.into_iter())).unwrap();
@@ -764,6 +804,13 @@ mod tests {
         }
     }
 
+    /// `explain` of the graph above, run at `/proj` with no dependencies.
+    fn explained(plan: &BuildPlan, target: Option<&str>) -> Result<String, ExplainError> {
+        let root = Path::new("/proj");
+        let target = target.map(Path::new);
+        explain_in(&graph(), plan, target, root, root, &|_| Vec::new())
+    }
+
     #[test]
     fn target_may_be_given_in_any_form() {
         let g = graph();
@@ -794,15 +841,7 @@ mod tests {
 
     #[test]
     fn unknown_target_lists_the_valid_ones() {
-        let e = explain(
-            &graph(),
-            &plan(&[]),
-            Some(Path::new("nope")),
-            Path::new("/proj"),
-            Path::new("/proj"),
-        )
-        .unwrap_err()
-        .to_string();
+        let e = explained(&plan(&[]), Some("nope")).unwrap_err().to_string();
         assert!(e.contains("nope") && e.contains("build/debug/app"), "{e}");
     }
 
@@ -812,7 +851,7 @@ mod tests {
             (0, DirtyReason::InputChanged(p("include/a.hpp"))),
             (1, DirtyReason::InputRebuilt(p("build/debug/obj/a.o"))),
         ]);
-        let text = explain(&graph(), &pl, None, Path::new("/proj"), Path::new("/proj")).unwrap();
+        let text = explained(&pl, None).unwrap();
         assert!(
             text.contains("build/debug/obj/a.o: rebuild: include/a.hpp changed"),
             "{text}"
@@ -828,14 +867,7 @@ mod tests {
 
     #[test]
     fn clean_summary_says_nothing_to_do() {
-        let text = explain(
-            &graph(),
-            &plan(&[]),
-            None,
-            Path::new("/proj"),
-            Path::new("/proj"),
-        )
-        .unwrap();
+        let text = explained(&plan(&[]), None).unwrap();
         assert!(
             text.contains("build/debug/app: up to date") && text.contains("Nothing to do."),
             "{text}"
@@ -845,14 +877,7 @@ mod tests {
     #[test]
     fn detail_shows_status_inputs_outputs_and_command() {
         let pl = plan(&[(0, DirtyReason::OutputMissing(p("build/debug/obj/a.o")))]);
-        let text = explain(
-            &graph(),
-            &pl,
-            Some(Path::new("build/debug/obj/a.o")),
-            Path::new("/proj"),
-            Path::new("/proj"),
-        )
-        .unwrap();
+        let text = explained(&pl, Some("build/debug/obj/a.o")).unwrap();
         for want in [
             "[compile C++]",
             "status:   rebuild",

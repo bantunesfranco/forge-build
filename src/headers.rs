@@ -60,6 +60,19 @@ fn strip_root(p: &Path, root: &Path) -> Option<PathBuf> {
         .then(|| PathBuf::from(rest.trim_start_matches('\\')))
 }
 
+/// Whether the recorded `path` lies inside `root` or one of `dirs`, which are
+/// root-relative or absolute. The comparison is lexical, so it decides only
+/// what is shown, never what is tracked.
+pub fn lies_within(root: &Path, path: &Path, dirs: &[PathBuf]) -> bool {
+    let base = PathBuf::from(path_arg(root));
+    let full = |p: &Path| clean(&base.join(p));
+    let path = full(path);
+    strip_root(&path, root).is_some()
+        || dirs
+            .iter()
+            .any(|dir| strip_root(&path, &full(dir)).is_some())
+}
+
 fn clean(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -241,6 +254,39 @@ mod tests {
             n(&abs("/proj"), &abs("/../etc/x")),
             PathBuf::from(abs("/etc/x"))
         );
+    }
+
+    #[test]
+    fn lies_within_the_root_or_one_of_the_directories() {
+        let root = abs("/proj");
+        let dirs = [PathBuf::from(abs("/dep/include")), PathBuf::from("../near")];
+        let within = |path: &str| lies_within(Path::new(&root), Path::new(path), &dirs);
+
+        assert!(within("include/a.h"));
+        assert!(within(&abs("/proj/include/a.h")));
+        assert!(within(&abs("/dep/include/sub/d.h")));
+        assert!(within(&abs("/usr/../dep/include/d.h")));
+        assert!(within("../near/n.h"));
+        assert!(within(&abs("/near/n.h")));
+
+        assert!(!within(&abs("/usr/include/stdio.h")));
+        assert!(!within(&abs("/dep/include/../other.h")));
+        assert!(!within(&abs("/dep/include-next/d.h")));
+        assert!(!within("../elsewhere/x.h"));
+    }
+
+    #[test]
+    fn lies_within_ignores_case_and_the_verbatim_prefix_on_windows() {
+        if !cfg!(windows) {
+            return;
+        }
+        let root = Path::new(r"\\?\C:\Users\Me\proj");
+        let dirs = [PathBuf::from("C:/Deps/include")];
+        let within = |path: &str| lies_within(root, Path::new(path), &dirs);
+
+        assert!(within(r"c:\users\me\proj\a.h"));
+        assert!(within(r"c:\deps\include\d.h"));
+        assert!(!within(r"c:\program files\msvc\include\vector"));
     }
 
     #[test]
