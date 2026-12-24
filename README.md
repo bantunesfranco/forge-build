@@ -661,6 +661,11 @@ Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, 
   next build, because its hash will not match the record.
 - **Deferred features** are listed in section 15 of the [manifest specification](docs/manifest-spec.md).
 
+## Roadmap
+
+1. Environment variables that change compilation (`CPATH`, `SDKROOT`, ...) in the task fingerprint.
+2. Detect a new header earlier in the include path that shadows the one a compile used.
+
 ## License
 
 Licensed under either of
