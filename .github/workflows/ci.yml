@@ -85,6 +85,7 @@ jobs:
       # set Path itself (GITHUB_PATH does not reach Git Bash steps).
       - if: runner.os == 'Windows'
         name: Clang matching the MSVC STL
+        shell: pwsh
         run: |
           function Get-ClangMajor($exe) { if (Test-Path $exe) { [int]((& $exe --version | Select-Object -First 1) -replace '.*version (\d+).*','$1') } else { 0 } }
           $vs = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'
@@ -158,6 +159,7 @@ jobs:
       # set Path itself (GITHUB_PATH does not reach Git Bash steps).
       - if: runner.os == 'Windows'
         name: Clang matching the MSVC STL
+        shell: pwsh
         run: |
           function Get-ClangMajor($exe) { if (Test-Path $exe) { [int]((& $exe --version | Select-Object -First 1) -replace '.*version (\d+).*','$1') } else { 0 } }
           $vs = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'
@@ -172,6 +174,7 @@ jobs:
       # links with lld; clang always archives with llvm-ar.
       - if: runner.os == 'Windows' && matrix.compiler != 'msvc'
         name: LLVM tools
+        shell: pwsh
         run: Get-Command clang, clang-cl, llvm-lib, llvm-ar, lld-link | Select-Object Name, Source
 
       - name: Build Forge
