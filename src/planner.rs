@@ -1,11 +1,12 @@
 //! The planner: decides which tasks are out of date, and why.
 //!
 //! It is a pure function of the graph, a snapshot of the files, the saved
-//! records and the current command hashes. It never touches the disk or runs
-//! a process, so it is testable without a compiler. `forge explain` prints its
-//! output without executing anything.
+//! records, the current command hashes and the watched environment. It never
+//! touches the disk or runs a process, so it is testable without a compiler.
+//! `forge explain` prints its output without executing anything.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::PathBuf,
@@ -14,6 +15,7 @@ use std::{
 use crate::{
     database::{Database, FileState, Snapshot, TaskRecord},
     graph::{Graph, Task, TaskId},
+    watched_env,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,13 @@ pub enum DirtyReason {
     /// Never built, or the previous build left no trustworthy record.
     NoRecord,
     CommandChanged,
+    /// A watched environment variable differs from what the task ran with;
+    /// `None` means unset.
+    EnvChanged {
+        name: String,
+        old: Option<String>,
+        new: Option<String>,
+    },
     /// The task's declared inputs differ from last time (a source was added or removed).
     InputListChanged,
     /// A source or header differs from the recorded state.
@@ -36,6 +45,12 @@ impl fmt::Display for DirtyReason {
         match self {
             DirtyReason::NoRecord => write!(f, "no previous build record"),
             DirtyReason::CommandChanged => write!(f, "command or compiler changed"),
+            DirtyReason::EnvChanged { name, old, new } => write!(
+                f,
+                "{name} changed (was {}, now {})",
+                shown(old.as_deref()),
+                shown(new.as_deref())
+            ),
             DirtyReason::InputListChanged => write!(f, "list of inputs changed"),
             DirtyReason::InputChanged(p) => write!(f, "{} changed", p.display()),
             DirtyReason::OutputMissing(p) => write!(f, "output missing: {}", p.display()),
@@ -47,6 +62,58 @@ impl fmt::Display for DirtyReason {
             ),
         }
     }
+}
+
+/// How a reason shows the value of a variable; `None` means unset. One that is
+/// not valid Unicode is marked as such.
+fn shown(value: Option<&str>) -> Cow<'_, str> {
+    let Some(value) = value else {
+        return "unset".into();
+    };
+    match watched_env::lossy(value) {
+        Some(lossy) => format!("{} (not valid Unicode)", shortened(&lossy)).into(),
+        None => shortened(value),
+    }
+}
+
+/// A set value as shown. A long one (Windows `INCLUDE`) keeps only both ends.
+fn shortened(value: &str) -> Cow<'_, str> {
+    /// The longest value shown whole, and how much of each end a longer one keeps.
+    const WHOLE: usize = 80;
+    const END: usize = 38;
+
+    if value.is_empty() {
+        return "\"\"".into();
+    }
+    // counted in characters, so a cut never splits one
+    let length = value.chars().count();
+    if length <= WHOLE {
+        return value.into();
+    }
+    let head: String = value.chars().take(END).collect();
+    let tail: String = value.chars().skip(length - END).collect();
+    format!("{head}…{tail}").into()
+}
+
+/// The first variable, by name, whose value differs between two lists of set
+/// variables, as a reason. `None` if the lists are equal.
+fn env_change(old: &[(String, String)], now: &[(String, String)]) -> Option<DirtyReason> {
+    fn by_name(vars: &[(String, String)]) -> BTreeMap<&str, &str> {
+        vars.iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
+    let (old, now) = (by_name(old), by_name(now));
+    let name = old
+        .keys()
+        .chain(now.keys())
+        .filter(|&name| old.get(name) != now.get(name))
+        .min()?;
+    Some(DirtyReason::EnvChanged {
+        name: name.to_string(),
+        old: old.get(name).map(|value| value.to_string()),
+        new: now.get(name).map(|value| value.to_string()),
+    })
 }
 
 /// Every path the planner needs a current state for.
@@ -64,7 +131,8 @@ pub fn tracked_paths(graph: &Graph, db: &Database) -> BTreeSet<PathBuf> {
 
 /// Returns the dirty tasks with a reason each. Anything not in the map is up to date.
 ///
-/// `commands[i]` is the current command hash of `graph.tasks[i]`. Tasks are
+/// `commands[i]` is the current command hash of `graph.tasks[i]`, and
+/// `watched[i]` the set watched variables it covers, sorted by name. Tasks are
 /// visited dependencies-first, so a task whose upstream is dirty is dirty
 /// too, with no second propagation pass.
 pub fn plan(
@@ -72,10 +140,11 @@ pub fn plan(
     snap: &Snapshot,
     db: &Database,
     commands: &[[u8; 32]],
+    watched: &[Vec<(String, String)>],
 ) -> BTreeMap<TaskId, DirtyReason> {
     let mut dirty = BTreeMap::new();
     for &id in graph.order() {
-        if let Some(reason) = reason_for(graph, id, snap, db, commands, &dirty) {
+        if let Some(reason) = reason_for(graph, id, snap, db, commands, watched, &dirty) {
             dirty.insert(id, reason);
         }
     }
@@ -88,6 +157,7 @@ fn reason_for(
     snap: &Snapshot,
     db: &Database,
     commands: &[[u8; 32]],
+    watched: &[Vec<(String, String)>],
     dirty: &BTreeMap<TaskId, DirtyReason>,
 ) -> Option<DirtyReason> {
     let task = &graph.tasks[id];
@@ -104,7 +174,7 @@ fn reason_for(
         }
     }
 
-    record_reason(task, rec, snap, &commands[id])
+    record_reason(task, rec, snap, &commands[id], db.env_of(rec), &watched[id])
 }
 
 /// Why `task` differs from its own saved `rec`, ignoring upstream tasks.
@@ -114,6 +184,10 @@ fn reason_for(
 /// still matches. It does not look at whether an upstream task is being
 /// rebuilt: the build loop calls this right before launching a task that was
 /// planned only for that reason (early cutoff), with a fresh snapshot.
+///
+/// The command hash covers the watched environment, so a difference there is
+/// named: `old_env` is what the record ran with (`None` if unknown) and `env`
+/// what the task would run with now.
 ///
 /// `snap` must hold a current state for every path in `task.outputs` and
 /// every key of `rec.inputs` (the declared inputs plus the discovered
@@ -127,9 +201,12 @@ pub fn record_reason(
     rec: &TaskRecord,
     snap: &Snapshot,
     command_hash: &[u8; 32],
+    old_env: Option<&[(String, String)]>,
+    env: &[(String, String)],
 ) -> Option<DirtyReason> {
     if rec.command_hash != *command_hash {
-        return Some(DirtyReason::CommandChanged);
+        let named = old_env.and_then(|old| env_change(old, env));
+        return Some(named.unwrap_or(DirtyReason::CommandChanged));
     }
 
     for out in &task.outputs {
@@ -159,7 +236,7 @@ pub fn record_reason(
 mod tests {
     use super::*;
     use crate::{
-        database::TaskRecord,
+        database::{RecordEnv, TaskRecord},
         graph::{Task, TaskKind},
         lang::Lang,
     };
@@ -176,6 +253,7 @@ mod tests {
         db: Database,
         snap: Snapshot,
         cmds: Vec<[u8; 32]>,
+        envs: Vec<Vec<(String, String)>>,
     }
 
     /// a.cpp (+ a.hpp) -> a.o, a.o.d -> app. Task 0 = compile, task 1 = link.
@@ -209,6 +287,7 @@ mod tests {
                 declared_inputs: vec![p("a.cpp")],
                 inputs: Snapshot::from([(p("a.cpp"), h(1)), (p("a.hpp"), h(2))]),
                 outputs: Snapshot::from([(p("a.o"), h(3)), (p("a.o.d"), h(4))]),
+                env: RecordEnv::None,
             },
         );
         db.tasks.insert(
@@ -218,6 +297,7 @@ mod tests {
                 declared_inputs: vec![p("a.o")],
                 inputs: Snapshot::from([(p("a.o"), h(3))]),
                 outputs: Snapshot::from([(p("app"), h(5))]),
+                env: RecordEnv::None,
             },
         );
         let snap = Snapshot::from([
@@ -232,11 +312,12 @@ mod tests {
             db,
             snap,
             cmds: vec![[1; 32], [2; 32]],
+            envs: vec![Vec::new(); 2],
         }
     }
 
     fn run(f: &Fx) -> BTreeMap<TaskId, DirtyReason> {
-        plan(&f.graph, &f.snap, &f.db, &f.cmds)
+        plan(&f.graph, &f.snap, &f.db, &f.cmds, &f.envs)
     }
 
     #[test]
@@ -340,7 +421,9 @@ mod tests {
 
     fn rr(f: &Fx, id: TaskId) -> Option<DirtyReason> {
         let task = &f.graph.tasks[id];
-        record_reason(task, &f.db.tasks[&task.outputs[0]], &f.snap, &f.cmds[id])
+        let rec = &f.db.tasks[&task.outputs[0]];
+        let old_env = f.db.env_of(rec);
+        record_reason(task, rec, &f.snap, &f.cmds[id], old_env, &f.envs[id])
     }
 
     #[test]
@@ -411,6 +494,73 @@ mod tests {
         assert_eq!(
             DirtyReason::InputRebuilt(p("a.o")).to_string(),
             "a.o was rebuilt (skipped if it comes out unchanged)"
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_environment_is_never_blamed() {
+        let mut f = fx();
+        f.db.tasks.get_mut(Path::new("a.o")).unwrap().env = RecordEnv::Unknown;
+        f.envs[0] = vec![("CPATH".to_string(), "/x".to_string())];
+        f.cmds[0] = [9; 32];
+        assert_eq!(run(&f)[&0], DirtyReason::CommandChanged);
+    }
+
+    fn env_reason(old: Option<&str>, new: Option<&str>) -> String {
+        DirtyReason::EnvChanged {
+            name: "CPATH".to_string(),
+            old: old.map(str::to_string),
+            new: new.map(str::to_string),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn env_changed_display_shows_unset_and_empty_values() {
+        assert_eq!(
+            env_reason(Some("/opt/a/include"), Some("/opt/b/include")),
+            "CPATH changed (was /opt/a/include, now /opt/b/include)"
+        );
+        assert_eq!(
+            env_reason(None, Some("/x")),
+            "CPATH changed (was unset, now /x)"
+        );
+        assert_eq!(
+            env_reason(Some(""), None),
+            "CPATH changed (was \"\", now unset)"
+        );
+    }
+
+    // The stored form of a value that is not Unicode: a NUL, then its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn env_changed_display_marks_values_that_are_not_unicode() {
+        assert_eq!(
+            env_reason(Some("\u{0}2f696e63ff"), Some("/inc\u{fffd}")),
+            "CPATH changed (was /inc\u{fffd} (not valid Unicode), now /inc\u{fffd})"
+        );
+        let long = format!("\u{0}{}ff", "61".repeat(100));
+        let short = format!("{}…{}\u{fffd}", "a".repeat(38), "a".repeat(37));
+        assert_eq!(
+            env_reason(None, Some(&long)),
+            format!("CPATH changed (was unset, now {short} (not valid Unicode))")
+        );
+    }
+
+    #[test]
+    fn env_changed_display_shortens_long_values_in_the_middle() {
+        // 80 characters are shown whole, however many bytes they take
+        let whole = "é".repeat(80);
+        assert_eq!(
+            env_reason(Some(&whole), None),
+            format!("CPATH changed (was {whole}, now unset)")
+        );
+        let long = format!("{}-middle-{}", "é".repeat(38), "ü".repeat(38));
+        assert_eq!(long.chars().count(), 84);
+        let short = format!("{}…{}", "é".repeat(38), "ü".repeat(38));
+        assert_eq!(
+            env_reason(None, Some(&long)),
+            format!("CPATH changed (was unset, now {short})")
         );
     }
 }

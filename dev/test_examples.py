@@ -86,11 +86,13 @@ def run(
     *,
     cwd: Path,
     check: bool = True,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a command and capture its output."""
+    """Run a command and capture its output (`env=None` inherits ours)."""
     result = subprocess.run(
         command,
         cwd=cwd,
+        env=env,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -145,6 +147,7 @@ def forge(
     project: Path,
     *arguments: str,
     check: bool = True,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run Forge against a project's manifest."""
     return run(
@@ -156,6 +159,7 @@ def forge(
         ],
         cwd=project,
         check=check,
+        env=env,
     )
 
 
@@ -164,6 +168,7 @@ def build(
     *,
     profile: str | None = None,
     options: tuple[str, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     arguments = ["build", "-v"]
 
@@ -173,7 +178,7 @@ def build(
     for option in options:
         arguments.extend(["--opt", option])
 
-    result = forge(project, *arguments)
+    result = forge(project, *arguments, env=env)
 
     # MSVC must keep its PDBs below build/, never next to the manifest.
     stray = sorted(p.name for p in project.glob("*.pdb"))
@@ -772,10 +777,10 @@ def test_testing(temp_root: Path) -> None:
 
 
 def write_cutoff_project(root: Path) -> Path:
-    """Write a small library and program for the early-cutoff test.
+    """Write a small library and program (three C sources).
 
-    A dedicated project rather than an example: it needs a profile without
-    debug info or LTO, and a comment to rewrite.
+    A dedicated project rather than an example: the early-cutoff test needs a
+    profile without debug info or LTO, and a comment to rewrite.
     """
     project = root / "cutoff"
     (project / "src").mkdir(parents=True)
@@ -889,6 +894,57 @@ def test_early_cutoff(temp_root: Path) -> None:
         )
 
     print("[PASS] early-cutoff")
+
+
+def test_watched_environment(temp_root: Path) -> None:
+    """A changed include-path variable recompiles, and the reason names it."""
+    print("[TEST] watched-environment")
+
+    root = temp_root / "watched-environment"
+    project = write_cutoff_project(root)
+    expected = ["area = 12, perimeter = 14"]
+
+    # `cl` watches INCLUDE, gcc and clang CPATH (some drivers both), and CC and
+    # the toolchain files decide which one forge picks, so change both. An empty
+    # directory finds no other header. INCLUDE keeps its value, which MSVC
+    # needs from its developer prompt.
+    empty = root / "empty-include"
+    empty.mkdir()
+    original = dict(os.environ)
+    changed = dict(original)
+    changed["CPATH"] = str(empty)
+    changed["INCLUDE"] = os.pathsep.join(
+        filter(None, [original.get("INCLUDE"), str(empty)])
+    )
+
+    def expect_recompile(env: dict[str, str], step: str) -> None:
+        output = build(project, env=env).stdout
+        compiled = progress_lines(output, "Compiling")
+        reasons = sum(
+            output.count(f"reason: {name} changed (was ")
+            for name in ("CPATH", "INCLUDE")
+        )
+        if len(compiled) != 3 or reasons != 3:
+            raise IntegrationTestFailure(
+                f"{step}: expected 3 compiles, each because CPATH or INCLUDE changed, "
+                f"got {len(compiled)} compiles and {reasons} such reasons:\n{output}"
+            )
+        run_program(project, "cutoff", "debug", expected)
+
+    def expect_up_to_date(env: dict[str, str], step: str) -> None:
+        output = build(project, env=env).stdout
+        if "Build is up to date" not in output:
+            raise IntegrationTestFailure(f"{step}: not up to date:\n{output}")
+
+    build(project, env=original)
+    run_program(project, "cutoff", "debug", expected)
+    expect_up_to_date(original, "a second build")
+
+    expect_recompile(changed, "a build with CPATH and INCLUDE changed")
+    expect_up_to_date(changed, "a second build with the changed values")
+    expect_recompile(original, "a build with CPATH and INCLUDE restored")
+
+    print("[PASS] watched-environment")
 
 
 def git(directory: Path, *arguments: str) -> None:
@@ -1132,6 +1188,7 @@ def main() -> int:
             test_install(temp_root)
             test_testing(temp_root)
             test_early_cutoff(temp_root)
+            test_watched_environment(temp_root)
             test_dependency_cache_and_logs(temp_root)
 
     except (IntegrationTestFailure, OSError) as error:

@@ -52,7 +52,7 @@ struct Cli {
     #[arg(long = "target", value_name = "ARCH-OS", global = true)]
     platform_target: Option<String>,
 
-    /// A toolchain file (`[toolchain]` with c, cxx, ar, pkg_config, sysroot)
+    /// A toolchain file (`[toolchain]` with c, cxx, ar, pkg_config, sysroot, env)
     #[arg(long, value_name = "FILE", global = true)]
     toolchain: Option<PathBuf>,
 

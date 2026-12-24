@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     config::vocab::{Compiler, Os},
-    database::{self, Database, FileState, Snapshot, TaskRecord},
+    database::{self, Database, FileState, RecordEnv, Snapshot, TaskRecord},
     executor::{CommandSpec, Executor, Outcome, path_arg},
     fingerprint, flags,
     graph::{Graph, Task, TaskId, TaskKind},
@@ -24,6 +24,12 @@ pub struct BuildPlan {
     pub db: Database,
     pub specs: Vec<CommandSpec>,
     pub hashes: Vec<[u8; 32]>,
+    /// The set watched variables each task runs under, sorted by name. They are
+    /// part of its hash.
+    pub watched: Vec<Vec<(String, String)>>,
+    /// Whether a record converted from version 1 took today's environment, so
+    /// `db` has to be saved even if nothing runs.
+    pub adopted: bool,
     pub dirty: BTreeMap<TaskId, DirtyReason>,
 }
 
@@ -285,6 +291,9 @@ pub fn db_path(project: &Project) -> PathBuf {
 /// * Headers are only known from the depfile, so they are hashed now. A source
 ///   or header modified after launch could have been compiled in either
 ///   state, so the record is withheld.
+///
+/// The record's environment is left unknown: the database that will hold the
+/// record is what names it.
 fn make_record(
     root: &Path,
     task: &Task,
@@ -333,6 +342,7 @@ fn make_record(
         declared_inputs: task.all_inputs().cloned().collect(),
         inputs,
         outputs,
+        env: RecordEnv::Unknown,
     })
 }
 
@@ -348,6 +358,7 @@ fn rebuilt_inputs_unchanged(
     task: &Task,
     db: &Database,
     command_hash: &[u8; 32],
+    watched: &[(String, String)],
 ) -> bool {
     let Some(rec) = db.tasks.get(&task.outputs[0]) else {
         return false;
@@ -359,7 +370,7 @@ fn rebuilt_inputs_unchanged(
         .chain(rec.inputs.keys())
         .collect();
     let snap = database::states(root, paths);
-    planner::record_reason(task, rec, &snap, command_hash).is_none()
+    planner::record_reason(task, rec, &snap, command_hash, db.env_of(rec), watched).is_none()
 }
 
 /// What a task is called in `build.log`.
@@ -465,12 +476,25 @@ pub fn build_logged(
         mut db,
         specs,
         hashes,
+        watched,
+        adopted,
         dirty,
     } = prepare(graph, project, exec);
     let db_file = db_path(project);
+    let save = |db: &mut Database| {
+        db.save(&db_file).map_err(|source| BuildError::SaveDb {
+            path: db_file.clone(),
+            source,
+        })
+    };
     if dirty.is_empty() {
         opts.progress.line(format_args!("Build is up to date"));
         log.entry("Build is up to date");
+        // Nothing but the adopted records would be lost, and the next build
+        // adopts them again, so failing to save them is only worth a warning.
+        if adopted && let Err(e) = save(&mut db) {
+            eprintln!("warning: {e}");
+        }
         return Ok(());
     }
 
@@ -487,7 +511,8 @@ pub fn build_logged(
     let mut launched: std::collections::HashMap<TaskId, Launch> = Default::default();
     let mut running = 0usize;
     let mut failed = 0usize;
-    let mut db_changed = false;
+    let mut db_changed = adopted;
+    let mut any_ran = false;
     let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration)>();
 
     thread::scope(|s| {
@@ -504,7 +529,7 @@ pub fn build_logged(
                 // the same, nothing about this one changed. This is decided
                 // before the archive is deleted or anything is printed.
                 let cut_off = matches!(dirty.get(&id), Some(DirtyReason::InputRebuilt(_)))
-                    && rebuilt_inputs_unchanged(root, task, &db, &hashes[id]);
+                    && rebuilt_inputs_unchanged(root, task, &db, &hashes[id], &watched[id]);
                 if cut_off {
                     if opts.verbose {
                         opts.progress.line(format_args!(
@@ -616,6 +641,7 @@ pub fn build_logged(
                     let _ = tx.send((id, result, timer.elapsed()));
                 });
                 running += 1;
+                any_ran = true;
             }
 
             // 2. nothing in flight: either finished or stopped on failure
@@ -665,7 +691,9 @@ pub fn build_logged(
                         project.depfile_format(),
                     ) {
                         Ok(rec) => {
-                            db.tasks.insert(task.outputs[0].clone(), rec);
+                            let env = db.env_entry(&watched[id]);
+                            db.tasks
+                                .insert(task.outputs[0].clone(), TaskRecord { env, ..rec });
                         }
                         Err(why) => {
                             db.tasks.remove(&task.outputs[0]);
@@ -709,11 +737,12 @@ pub fn build_logged(
     });
 
     // save even after a failure, so the tasks that did succeed stay recorded
-    if db_changed {
-        db.save(&db_file).map_err(|source| BuildError::SaveDb {
-            path: db_file.clone(),
-            source,
-        })?;
+    if db_changed && let Err(e) = save(&mut db) {
+        if any_ran {
+            return Err(e);
+        }
+        // As above: with nothing run, only the adopted records are lost.
+        eprintln!("warning: {e}");
     }
     if failed > 0 {
         return Err(BuildError::Failed { count: failed });
@@ -724,7 +753,7 @@ pub fn build_logged(
 pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -> BuildPlan {
     // ---- plan: no process is run for tasks that are up to date ----
     let db_file = db_path(project);
-    let db = Database::load_or_empty(&db_file);
+    let mut db = Database::load_or_empty(&db_file);
 
     // Keep records for tasks outside a selected target's closure. They remain
     // useful if a later invocation builds the full project; stale records are
@@ -742,23 +771,66 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
             .entry(spec.program.as_str())
             .or_insert_with(|| fingerprint::compiler_identity(exec, &spec.program, &project.root));
     }
-    let hashes: Vec<[u8; 32]> = specs
+    let identity = |spec: &CommandSpec| {
+        identities
+            .get(spec.program.as_str())
+            .map_or("", String::as_str)
+    };
+    // Not added to the specs: the tools inherit these variables anyway, and the
+    // printed commands stay as they are.
+    let watched: Vec<Vec<(String, String)>> = graph
+        .tasks
         .iter()
-        .map(|s| {
-            let identity = identities
-                .get(s.program.as_str())
-                .map_or("", String::as_str);
-            fingerprint::command_hash(s, identity)
+        .zip(&specs)
+        .map(|(t, spec)| {
+            let mut vars = project.watched_env.for_task(
+                project.platform.compiler,
+                project.platform.os,
+                t.kind,
+                &project.toolchains.env,
+            );
+            // Where forge sets one itself, the tool sees forge's value, which
+            // the command hash already covers.
+            vars.retain(|(name, _)| spec.env.iter().all(|(set, _)| set != name));
+            vars
         })
         .collect();
+    let hashes: Vec<[u8; 32]> = specs
+        .iter()
+        .zip(&watched)
+        .map(|(s, vars)| fingerprint::command_hash_with_env(s, identity(s), vars))
+        .collect();
+
+    // A record converted from version 1 does not say what it ran with. If its
+    // command is unchanged it takes today's environment as its baseline, so that
+    // upgrading rebuilds nothing. The planner's other checks still apply.
+    let mut adopted = false;
+    for (id, task) in graph.tasks.iter().enumerate() {
+        let out = &task.outputs[0];
+        let unchanged = db.tasks.get(out).is_some_and(|rec| {
+            rec.env == RecordEnv::Unknown
+                && rec.command_hash == fingerprint::command_hash(&specs[id], identity(&specs[id]))
+        });
+        if !unchanged {
+            continue;
+        }
+        let env = db.env_entry(&watched[id]);
+        if let Some(rec) = db.tasks.get_mut(out) {
+            rec.command_hash = hashes[id];
+            rec.env = env;
+            adopted = true;
+        }
+    }
 
     let snapshot = database::states(&project.root, planner::tracked_paths(graph, &db).iter());
-    let dirty = planner::plan(graph, &snapshot, &db, &hashes);
+    let dirty = planner::plan(graph, &snapshot, &db, &hashes, &watched);
 
     BuildPlan {
         db,
         specs,
         hashes,
+        watched,
+        adopted,
         dirty,
     }
 }

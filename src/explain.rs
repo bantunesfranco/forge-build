@@ -749,6 +749,8 @@ mod tests {
             db: Database::new(),
             specs: vec![spec("g++"), spec("g++")],
             hashes: vec![[0; 32]; 2],
+            watched: vec![Vec::new(); 2],
+            adopted: false,
             dirty: dirty.iter().cloned().collect::<BTreeMap<_, _>>(),
         }
     }
