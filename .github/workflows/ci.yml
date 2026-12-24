@@ -327,8 +327,10 @@ jobs:
           while read -r job result; do
             case "$job:$result" in
               *:success) echo "$job: success" ;;
-              macos:cancelled)
-                echo "::warning::the macOS job was cancelled (usually no macOS runner was available); not blocking" ;;
+              # A job that never got a runner is `abandoned` here, though its
+              # page says cancelled.
+              macos:cancelled | macos:abandoned)
+                echo "::warning::the macOS job did not run to the end ($result; usually no macOS runner was available); not blocking" ;;
               *)
                 echo "::error::$job: $result"
                 fail=1 ;;
