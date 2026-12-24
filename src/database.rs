@@ -5,7 +5,8 @@
 //! correctness.
 
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -13,12 +14,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// Bump when the on-disk layout changes. Version 1 is converted on load; a file
-/// of any other version is ignored (full rebuild).
-pub const DB_VERSION: u32 = 2;
+/// Bump when the on-disk layout changes. Versions 1 and 2 are converted on load;
+/// a newer or unknown version is ignored (full rebuild).
+pub const DB_VERSION: u32 = 3;
 
 /// The state of one file: absent, or present with this content hash.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FileState {
     Missing,
     Present([u8; 32]),
@@ -63,6 +64,30 @@ pub struct Database {
     /// share are stored once. Each is a list of set variables sorted by name,
     /// and no two are equal.
     envs: Vec<Vec<(String, String)>>,
+}
+
+/// The layout of `forge.db`: a [`Database`] whose records name their inputs by
+/// index into one table, so that a header many compiles read is written once for
+/// each state it was recorded in. Borrowed when written, owned when read.
+#[derive(Serialize, Deserialize)]
+struct DiskDatabase<'a> {
+    version: u32,
+    /// The distinct input files and states, in the order the records, sorted by
+    /// output, first name them. Only those some record names.
+    files: Vec<(Cow<'a, Path>, FileState)>,
+    tasks: BTreeMap<Cow<'a, Path>, DiskRecord<'a>>,
+    envs: Cow<'a, [Vec<(String, String)>]>,
+}
+
+/// A [`TaskRecord`] as `forge.db` holds it.
+#[derive(Serialize, Deserialize)]
+struct DiskRecord<'a> {
+    command_hash: [u8; 32],
+    declared_inputs: Cow<'a, [PathBuf]>,
+    /// Indexes into [`DiskDatabase::files`].
+    inputs: Vec<u32>,
+    outputs: Cow<'a, Snapshot>,
+    env: RecordEnv,
 }
 
 impl Default for Database {
@@ -140,9 +165,75 @@ impl Database {
         }
     }
 
-    /// Loads the database, converting a version-1 file. Anything wrong with it
-    /// (missing, corrupt, another version) yields an empty database, which
-    /// rebuilds everything.
+    /// Builds the on-disk form, with a table of just the input states the
+    /// records name now.
+    fn to_disk(&self) -> DiskDatabase<'_> {
+        let mut files = Vec::new();
+        // by the path as spelled: `Path` equality would give one record the
+        // spelling of another, such as `a/./b` for `a/b`
+        let mut indexes = HashMap::new();
+        let mut index_of = |path, state| {
+            *indexes
+                .entry((Path::as_os_str(path), state))
+                .or_insert_with(|| {
+                    files.push((Cow::Borrowed(path), state));
+                    u32::try_from(files.len() - 1).expect("fewer than 2^32 input states")
+                })
+        };
+        let tasks = self
+            .tasks
+            .iter()
+            .map(|(out, rec)| {
+                let disk = DiskRecord {
+                    command_hash: rec.command_hash,
+                    declared_inputs: Cow::Borrowed(&rec.declared_inputs),
+                    inputs: rec
+                        .inputs
+                        .iter()
+                        .map(|(path, &state)| index_of(path, state))
+                        .collect(),
+                    outputs: Cow::Borrowed(&rec.outputs),
+                    env: rec.env,
+                };
+                (Cow::Borrowed(out.as_path()), disk)
+            })
+            .collect();
+        DiskDatabase {
+            version: self.version,
+            files,
+            tasks,
+            envs: Cow::Borrowed(&self.envs),
+        }
+    }
+
+    /// The in-memory form of `disk`, or `None` if a record names an input that
+    /// is not in the table.
+    fn from_disk(disk: DiskDatabase) -> Option<Database> {
+        let files = disk.files;
+        let tasks = disk.tasks.into_iter().map(|(out, rec)| {
+            let inputs = rec.inputs.iter().map(|&i| {
+                let (path, state) = files.get(i as usize)?;
+                Some((path.to_path_buf(), *state))
+            });
+            let record = TaskRecord {
+                command_hash: rec.command_hash,
+                declared_inputs: rec.declared_inputs.into_owned(),
+                inputs: inputs.collect::<Option<_>>()?,
+                outputs: rec.outputs.into_owned(),
+                env: rec.env,
+            };
+            Some((out.into_owned(), record))
+        });
+        Some(Database {
+            version: disk.version,
+            tasks: tasks.collect::<Option<_>>()?,
+            envs: disk.envs.into_owned(),
+        })
+    }
+
+    /// Loads the database, converting a version-1 or version-2 file. Anything
+    /// wrong with it (missing, corrupt, another version) yields an empty
+    /// database, which rebuilds everything.
     pub fn load_or_empty(path: &Path) -> Database {
         match fs::read(path) {
             Ok(bytes) => match decode(&bytes) {
@@ -185,7 +276,7 @@ impl Database {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let bytes = postcard::to_allocvec(self)
+        let bytes = postcard::to_allocvec(&self.to_disk())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         write_atomic(path, &bytes)?;
 
@@ -201,13 +292,15 @@ impl Database {
     }
 }
 
-/// Decodes a database file by the version it starts with. Only version 1 has a
-/// layout of its own; anything else is read as the current one, and the caller
-/// checks `version`.
+/// Decodes a database file by the version it starts with. Versions 1 and 2 have
+/// layouts of their own; anything else is read as the current one, and the
+/// caller checks `version`.
 fn decode(bytes: &[u8]) -> postcard::Result<Database> {
     match postcard::take_from_bytes::<u32>(bytes)?.0 {
         1 => postcard::from_bytes::<v1::Database>(bytes).map(Database::from),
-        _ => postcard::from_bytes(bytes),
+        2 => postcard::from_bytes::<v2::Database>(bytes).map(Database::from),
+        _ => Database::from_disk(postcard::from_bytes(bytes)?)
+            .ok_or(postcard::Error::DeserializeBadEncoding),
     }
 }
 
@@ -249,6 +342,52 @@ mod v1 {
                 version: DB_VERSION,
                 tasks: tasks.collect(),
                 envs: Vec::new(),
+            }
+        }
+    }
+}
+
+/// The layout of a version-2 `forge.db`, which held each record's inputs in the
+/// record itself.
+mod v2 {
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{DB_VERSION, RecordEnv, Snapshot};
+
+    #[derive(Serialize, Deserialize)]
+    pub struct TaskRecord {
+        pub command_hash: [u8; 32],
+        pub declared_inputs: Vec<PathBuf>,
+        pub inputs: Snapshot,
+        pub outputs: Snapshot,
+        pub env: RecordEnv,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Database {
+        pub version: u32,
+        pub tasks: BTreeMap<PathBuf, TaskRecord>,
+        pub envs: Vec<Vec<(String, String)>>,
+    }
+
+    impl From<Database> for super::Database {
+        fn from(old: Database) -> Self {
+            let tasks = old.tasks.into_iter().map(|(out, rec)| {
+                let rec = super::TaskRecord {
+                    command_hash: rec.command_hash,
+                    declared_inputs: rec.declared_inputs,
+                    inputs: rec.inputs,
+                    outputs: rec.outputs,
+                    env: rec.env,
+                };
+                (out, rec)
+            });
+            super::Database {
+                version: DB_VERSION,
+                tasks: tasks.collect(),
+                envs: old.envs,
             }
         }
     }
@@ -472,6 +611,191 @@ mod tests {
         let path = dir.path().join("forge.db");
         let mut bytes = v1_file();
         bytes.truncate(bytes.len() - 1);
+        assert!(decode(&bytes).is_err());
+        fs::write(&path, bytes).unwrap();
+        assert!(Database::load_or_empty(&path).tasks.is_empty());
+    }
+
+    #[test]
+    fn a_header_many_records_share_is_stored_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let headers: Snapshot = (0..300)
+            .map(|n| {
+                let header = format!("/usr/include/c++/15/bits/header_{n:03}.h");
+                (PathBuf::from(header), FileState::Present([3; 32]))
+            })
+            .collect();
+        let mut db = Database::new();
+        for n in 0..100 {
+            let mut inputs = headers.clone();
+            inputs.insert(
+                PathBuf::from(format!("src/{n:03}.cpp")),
+                FileState::Present([4; 32]),
+            );
+            db.tasks.insert(
+                PathBuf::from(format!("build/{n:03}.o")),
+                TaskRecord { inputs, ..record() },
+            );
+        }
+        db.save(&path).unwrap();
+
+        // The list once; then for each record at most 2 bytes per input (there
+        // are under 2^14 table entries) and 200 bytes for all the rest,
+        // including the entry for its own source. About 100 kB, where storing
+        // the list in every record takes over 2 MB.
+        let list = postcard::to_allocvec(&headers).unwrap().len();
+        let bound = list + 100 * (301 * 2 + 200);
+        let size = fs::read(&path).unwrap().len();
+        assert!(bound < 100 * list / 10);
+        assert!(size < bound, "{size} bytes, bound {bound}");
+        assert_eq!(Database::load_or_empty(&path).tasks, db.tasks);
+    }
+
+    /// The version-2 `forge.db` for [`v2_record`] at `a.o`, written out by hand
+    /// and checked against the code that wrote version 2, so it does not depend
+    /// on the structs in [`v2`].
+    fn v2_file() -> Vec<u8> {
+        let mut bytes = vec![2, 1, 3, b'a', b'.', b'o'];
+        bytes.extend([7; 32]);
+        bytes.extend([1, 3, b'a', b'.', b'c']);
+        bytes.extend([2, 3, b'a', b'.', b'c', 1]);
+        bytes.extend([1; 32]);
+        bytes.extend([3, b'a', b'.', b'h', 0]);
+        bytes.extend([1, 3, b'a', b'.', b'o', 1]);
+        bytes.extend([2; 32]);
+        bytes.extend([2, 0]);
+        bytes.extend([1, 1, 5]);
+        bytes.extend(*b"CPATH");
+        bytes.extend([2, b'/', b'a']);
+        bytes
+    }
+
+    fn v2_record() -> v2::TaskRecord {
+        let v1 = v1_record();
+        v2::TaskRecord {
+            command_hash: v1.command_hash,
+            declared_inputs: v1.declared_inputs,
+            inputs: v1.inputs,
+            outputs: v1.outputs,
+            env: RecordEnv::Entry(0),
+        }
+    }
+
+    #[test]
+    fn a_version_2_file_is_converted_and_saved_as_version_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let env = vars(&[("CPATH", "/a")]);
+        let old = v2::Database {
+            version: 2,
+            tasks: BTreeMap::from([(PathBuf::from("a.o"), v2_record())]),
+            envs: vec![env.clone()],
+        };
+        assert_eq!(postcard::to_allocvec(&old).unwrap(), v2_file());
+        fs::write(&path, v2_file()).unwrap();
+
+        let mut db = Database::load_or_empty(&path);
+        let rec = v2_record();
+        let converted = TaskRecord {
+            command_hash: rec.command_hash,
+            declared_inputs: rec.declared_inputs,
+            inputs: rec.inputs,
+            outputs: rec.outputs,
+            env: RecordEnv::Entry(0),
+        };
+        assert_eq!(db.version, DB_VERSION);
+        assert_eq!(db.envs, std::slice::from_ref(&env));
+        assert_eq!(
+            db.tasks,
+            BTreeMap::from([(PathBuf::from("a.o"), converted)])
+        );
+
+        db.save(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap()[0], 3);
+        let loaded = Database::load_or_empty(&path);
+        assert_eq!(loaded.tasks, db.tasks);
+        assert_eq!(env_of(&loaded, "a.o"), Some(env.as_slice()));
+    }
+
+    #[test]
+    fn a_cut_off_version_2_file_gives_empty_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let mut bytes = v2_file();
+        bytes.truncate(bytes.len() - 1);
+        assert!(decode(&bytes).is_err());
+        fs::write(&path, bytes).unwrap();
+        assert!(Database::load_or_empty(&path).tasks.is_empty());
+    }
+
+    /// The table of the database file at `path`.
+    fn table(path: &Path) -> Vec<(PathBuf, FileState)> {
+        let bytes = fs::read(path).unwrap();
+        let disk: DiskDatabase = postcard::from_bytes(&bytes).unwrap();
+        disk.files
+            .into_iter()
+            .map(|(file, state)| (file.into_owned(), state))
+            .collect()
+    }
+
+    #[test]
+    fn the_table_holds_each_state_in_use_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let old = (PathBuf::from("a.h"), FileState::Present([1; 32]));
+        let new = (PathBuf::from("a.h"), FileState::Present([2; 32]));
+        let gone = (PathBuf::from("b.h"), FileState::Missing);
+        let with = |inputs: &[&(PathBuf, FileState)]| TaskRecord {
+            inputs: inputs.iter().map(|&file| file.clone()).collect(),
+            ..record()
+        };
+        let mut db = Database::new();
+        // inserted out of order: the table follows the records as they sort
+        db.tasks.insert("c.o".into(), with(&[&old, &gone]));
+        db.tasks.insert("a.o".into(), with(&[&old]));
+        db.tasks.insert("b.o".into(), with(&[&new, &gone]));
+        db.save(&path).unwrap();
+
+        assert_eq!(table(&path), [old.clone(), new.clone(), gone.clone()]);
+        assert_eq!(Database::load_or_empty(&path).tasks, db.tasks);
+
+        // the last records using the old state and the missing header change
+        db.tasks.insert("a.o".into(), with(&[&new]));
+        db.tasks.insert("b.o".into(), with(&[&new]));
+        db.tasks.remove(Path::new("c.o"));
+        db.save(&path).unwrap();
+
+        assert_eq!(table(&path), [new]);
+        assert_eq!(Database::load_or_empty(&path).tasks, db.tasks);
+    }
+
+    #[test]
+    fn an_input_index_outside_the_table_gives_empty_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let file = |inputs| {
+            let rec = record();
+            let disk = DiskDatabase {
+                version: DB_VERSION,
+                files: vec![(Cow::Borrowed(Path::new("a.h")), FileState::Missing)],
+                tasks: BTreeMap::from([(
+                    Cow::Borrowed(Path::new("a.o")),
+                    DiskRecord {
+                        command_hash: rec.command_hash,
+                        declared_inputs: Cow::Owned(rec.declared_inputs),
+                        inputs,
+                        outputs: Cow::Owned(rec.outputs),
+                        env: rec.env,
+                    },
+                )]),
+                envs: Cow::Owned(Vec::new()),
+            };
+            postcard::to_allocvec(&disk).unwrap()
+        };
+        assert!(decode(&file(vec![0])).is_ok());
+
+        let bytes = file(vec![0, 1]);
         assert!(decode(&bytes).is_err());
         fs::write(&path, bytes).unwrap();
         assert!(Database::load_or_empty(&path).tasks.is_empty());
