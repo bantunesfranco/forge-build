@@ -60,7 +60,7 @@ pub struct Stamp {
 }
 
 /// `time` as nanoseconds from the epoch, before it negative.
-fn nanos_since_epoch(time: SystemTime) -> i128 {
+pub(crate) fn nanos_since_epoch(time: SystemTime) -> i128 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(after) => after.as_nanos() as i128,
         Err(before) => -(before.duration().as_nanos() as i128),

@@ -30,6 +30,7 @@ pub mod project;
 pub mod run_log;
 pub mod test_runner;
 pub mod test_select;
+pub mod tool_cache;
 pub mod watched_env;
 
 /// Shared entry point for every binary name.
