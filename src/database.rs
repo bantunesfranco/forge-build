@@ -506,22 +506,39 @@ fn hash_all<P: AsRef<Path> + Sync>(root: &Path, paths: &[P]) -> Vec<FileState> {
     /// would cost about what it saves.
     const SHARED_FROM: usize = 64;
 
-    let hash = |path: &P, state: &mut FileState| {
-        *state = file_state(&root.join(path)).unwrap_or(FileState::Missing);
-    };
-    let mut states = vec![FileState::Missing; paths.len()];
     let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     if threads == 1 || paths.len() < SHARED_FROM {
-        paths.iter().zip(&mut states).for_each(|(p, s)| hash(p, s));
-        return states;
+        return hash_serial(root, paths);
     }
-    let chunk = paths.len().div_ceil(threads);
     std::thread::scope(|scope| {
-        for (paths, states) in paths.chunks(chunk).zip(states.chunks_mut(chunk)) {
-            scope.spawn(move || paths.iter().zip(states).for_each(|(p, s)| hash(p, s)));
-        }
-    });
-    states
+        // Every thread is started before any of them is waited for.
+        let chunks: Vec<_> = paths
+            .chunks(paths.len().div_ceil(threads))
+            .map(|chunk| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || hash_serial(root, chunk))
+                    .map_err(|_| chunk)
+            })
+            .collect();
+        chunks
+            .into_iter()
+            .flat_map(|chunk| match chunk {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                // The OS refused a thread, e.g. at a container's process limit.
+                Err(chunk) => hash_serial(root, chunk),
+            })
+            .collect()
+    })
+}
+
+/// The state of each of `paths`, in their order, hashed on this thread.
+fn hash_serial<P: AsRef<Path>>(root: &Path, paths: &[P]) -> Vec<FileState> {
+    paths
+        .iter()
+        .map(|p| file_state(&root.join(p)).unwrap_or(FileState::Missing))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1034,6 +1051,13 @@ mod tests {
         assert!(file_state(&dir.path().join("f002")).is_err());
         assert_eq!(alone[2], FileState::Missing);
         assert_ne!(alone[0], alone[4]);
+
+        // what a chunk gets when no thread can be started for it
+        let serial: Vec<FileState> = paths
+            .chunks(100)
+            .flat_map(|chunk| hash_serial(dir.path(), chunk))
+            .collect();
+        assert_eq!(serial, alone);
 
         let expected: Snapshot = paths.iter().cloned().zip(alone.clone()).collect();
         assert_eq!(states(dir.path(), &paths), expected);
