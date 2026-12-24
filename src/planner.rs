@@ -128,7 +128,7 @@ pub fn tracked_paths<'a>(graph: &'a Graph, db: &'a Database) -> HashSet<&'a OsSt
         paths.extend(t.all_inputs().map(|p| p.as_os_str()));
         paths.extend(t.outputs.iter().map(|p| p.as_os_str()));
         if let Some(rec) = db.tasks.get(&t.outputs[0]) {
-            paths.extend(rec.inputs.keys().map(|p| p.as_os_str()));
+            paths.extend(rec.inputs.paths().map(|p| p.as_os_str()));
         }
     }
     paths
@@ -195,9 +195,9 @@ fn reason_for(
 /// what the task would run with now.
 ///
 /// `snap` must hold a current state for every path in `task.outputs` and
-/// every key of `rec.inputs` (the declared inputs plus the discovered
+/// every path in `rec.inputs` (the declared inputs plus the discovered
 /// headers). `task.all_inputs()` is covered too, because when the declared
-/// list matches the record those paths are keys of `rec.inputs`. A path
+/// list matches the record those paths are in `rec.inputs`. A path
 /// absent from `snap` is treated as `Missing`, never as unchanged, so a
 /// snapshot that is too small can only make the answer "dirty", not hide a
 /// change. It must be complete for the answer `None` to be trustworthy.
@@ -228,10 +228,10 @@ pub fn record_reason(
         return Some(DirtyReason::InputListChanged);
     }
 
-    for (path, saved) in &rec.inputs {
+    for (path, saved) in rec.inputs.iter() {
         let now = snap.get(path.as_os_str()).unwrap_or(&FileState::Missing);
-        if now != saved {
-            return Some(DirtyReason::InputChanged(path.clone()));
+        if *now != saved {
+            return Some(DirtyReason::InputChanged(path.to_path_buf()));
         }
     }
     None
@@ -293,7 +293,7 @@ mod tests {
             TaskRecord {
                 command_hash: [1; 32],
                 declared_inputs: vec![p("a.cpp")],
-                inputs: Snapshot::from([(p("a.cpp"), h(1)), (p("a.hpp"), h(2))]),
+                inputs: Snapshot::from([(p("a.cpp"), h(1)), (p("a.hpp"), h(2))]).into(),
                 outputs: Snapshot::from([(p("a.o"), h(3)), (p("a.o.d"), h(4))]),
                 env: RecordEnv::None,
             },
@@ -303,7 +303,7 @@ mod tests {
             TaskRecord {
                 command_hash: [2; 32],
                 declared_inputs: vec![p("a.o")],
-                inputs: Snapshot::from([(p("a.o"), h(3))]),
+                inputs: Snapshot::from([(p("a.o"), h(3))]).into(),
                 outputs: Snapshot::from([(p("app"), h(5))]),
                 env: RecordEnv::None,
             },

@@ -734,10 +734,12 @@ fn detail(
     // system headers are tracked like them but not listed.
     if let Some(rec) = plan.db.tasks.get(&task.outputs[0]) {
         let dirs = dirs_of(task.target);
-        let extra: Vec<&PathBuf> = rec
+        let extra: Vec<&Path> = rec
             .inputs
-            .keys()
-            .filter(|p| !rec.declared_inputs.contains(p) && headers::lies_within(root, p, &dirs))
+            .paths()
+            .filter(|&p| {
+                !rec.declared_inputs.iter().any(|d| d == p) && headers::lies_within(root, p, &dirs)
+            })
             .collect();
         if !extra.is_empty() {
             writeln!(out, "  headers:  {}", list(extra.into_iter())).unwrap();

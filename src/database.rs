@@ -10,10 +10,13 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Bump when the on-disk layout changes. Versions 1 and 2 are converted on load;
 /// a newer or unknown version is ignored (full rebuild).
@@ -33,6 +36,43 @@ pub type Snapshot = BTreeMap<PathBuf, FileState>;
 /// planner compares the records with.
 pub type States<'a> = HashMap<&'a OsStr, FileState>;
 
+/// A record's inputs and the state of each, in path order.
+///
+/// Not a [`Snapshot`]: a large project's records name each system header once
+/// per compile, so a loaded database holds each path once and shares it, and
+/// loading compares no paths. It serializes as a [`Snapshot`] does.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Inputs(Vec<(Arc<Path>, FileState)>);
+
+impl Inputs {
+    pub fn iter(&self) -> impl Iterator<Item = (&Path, FileState)> {
+        self.0.iter().map(|(path, state)| (&**path, *state))
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.iter().map(|(path, _)| path)
+    }
+}
+
+impl From<Snapshot> for Inputs {
+    fn from(snapshot: Snapshot) -> Self {
+        let inputs = snapshot.into_iter();
+        Inputs(inputs.map(|(path, state)| (path.into(), state)).collect())
+    }
+}
+
+impl Serialize for Inputs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for Inputs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Snapshot::deserialize(deserializer).map(Inputs::from)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TaskRecord {
     /// Hash of the full command line plus compiler identity.
@@ -41,7 +81,7 @@ pub struct TaskRecord {
     /// or removed) invalidates the task even if every file is unchanged.
     pub declared_inputs: Vec<PathBuf>,
     /// Declared inputs plus discovered headers, as they were when the task launched.
-    pub inputs: Snapshot,
+    pub inputs: Inputs,
     /// All outputs, as they were right after the task finished.
     pub outputs: Snapshot,
     /// The watched environment variables the task ran with; read it with
@@ -194,8 +234,9 @@ impl Database {
                     declared_inputs: Cow::Borrowed(&rec.declared_inputs),
                     inputs: rec
                         .inputs
+                        .0
                         .iter()
-                        .map(|(path, &state)| index_of(path, state))
+                        .map(|(path, state)| index_of(path, *state))
                         .collect(),
                     outputs: Cow::Borrowed(&rec.outputs),
                     env: rec.env,
@@ -214,16 +255,25 @@ impl Database {
     /// The in-memory form of `disk`, or `None` if a record names an input that
     /// is not in the table.
     fn from_disk(disk: DiskDatabase) -> Option<Database> {
-        let files = disk.files;
+        // one allocation for a path, however many of its states the table lists
+        let mut held: HashMap<&OsStr, Arc<Path>> = HashMap::new();
+        let files: Vec<(Arc<Path>, FileState)> = disk
+            .files
+            .iter()
+            .map(|(path, state)| {
+                let path = held
+                    .entry(path.as_os_str())
+                    .or_insert_with(|| Arc::from(&**path));
+                (Arc::clone(path), *state)
+            })
+            .collect();
         let tasks = disk.tasks.into_iter().map(|(out, rec)| {
-            let inputs = rec.inputs.iter().map(|&i| {
-                let (path, state) = files.get(i as usize)?;
-                Some((path.to_path_buf(), *state))
-            });
+            // the indexes were written in path order, so need no sorting
+            let inputs = rec.inputs.iter().map(|&i| files.get(i as usize).cloned());
             let record = TaskRecord {
                 command_hash: rec.command_hash,
                 declared_inputs: rec.declared_inputs.into_owned(),
-                inputs: inputs.collect::<Option<_>>()?,
+                inputs: Inputs(inputs.collect::<Option<_>>()?),
                 outputs: rec.outputs.into_owned(),
                 env: rec.env,
             };
@@ -337,7 +387,7 @@ mod v1 {
                 let rec = super::TaskRecord {
                     command_hash: rec.command_hash,
                     declared_inputs: rec.declared_inputs,
-                    inputs: rec.inputs,
+                    inputs: rec.inputs.into(),
                     outputs: rec.outputs,
                     env: RecordEnv::Unknown,
                 };
@@ -383,7 +433,7 @@ mod v2 {
                 let rec = super::TaskRecord {
                     command_hash: rec.command_hash,
                     declared_inputs: rec.declared_inputs,
-                    inputs: rec.inputs,
+                    inputs: rec.inputs.into(),
                     outputs: rec.outputs,
                     env: rec.env,
                 };
@@ -463,7 +513,7 @@ mod tests {
         TaskRecord {
             command_hash: [7; 32],
             declared_inputs: vec![PathBuf::from("a.cpp")],
-            inputs: Snapshot::from([(PathBuf::from("a.cpp"), FileState::Present([1; 32]))]),
+            inputs: Snapshot::from([(PathBuf::from("a.cpp"), FileState::Present([1; 32]))]).into(),
             outputs: Snapshot::from([(PathBuf::from("a.o"), FileState::Present([2; 32]))]),
             env: RecordEnv::None,
         }
@@ -602,7 +652,7 @@ mod tests {
         let converted = TaskRecord {
             command_hash: rec.command_hash,
             declared_inputs: rec.declared_inputs,
-            inputs: rec.inputs,
+            inputs: rec.inputs.into(),
             outputs: rec.outputs,
             env: RecordEnv::Unknown,
         };
@@ -649,7 +699,10 @@ mod tests {
             );
             db.tasks.insert(
                 PathBuf::from(format!("build/{n:03}.o")),
-                TaskRecord { inputs, ..record() },
+                TaskRecord {
+                    inputs: inputs.into(),
+                    ..record()
+                },
             );
         }
         db.save(&path).unwrap();
@@ -714,7 +767,7 @@ mod tests {
         let converted = TaskRecord {
             command_hash: rec.command_hash,
             declared_inputs: rec.declared_inputs,
-            inputs: rec.inputs,
+            inputs: rec.inputs.into(),
             outputs: rec.outputs,
             env: RecordEnv::Entry(0),
         };
@@ -761,7 +814,12 @@ mod tests {
         let new = (PathBuf::from("a.h"), FileState::Present([2; 32]));
         let gone = (PathBuf::from("b.h"), FileState::Missing);
         let with = |inputs: &[&(PathBuf, FileState)]| TaskRecord {
-            inputs: inputs.iter().map(|&file| file.clone()).collect(),
+            inputs: Inputs::from(
+                inputs
+                    .iter()
+                    .map(|&file| file.clone())
+                    .collect::<Snapshot>(),
+            ),
             ..record()
         };
         let mut db = Database::new();
@@ -782,6 +840,33 @@ mod tests {
 
         assert_eq!(table(&path), [new]);
         assert_eq!(Database::load_or_empty(&path).tasks, db.tasks);
+    }
+
+    #[test]
+    fn a_loaded_path_is_held_once_however_many_records_name_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let with = |name: &str, state: u8| {
+            let inputs = Snapshot::from([(PathBuf::from(name), FileState::Present([state; 32]))]);
+            TaskRecord {
+                inputs: inputs.into(),
+                ..record()
+            }
+        };
+        let mut db = Database::new();
+        db.tasks.insert("a.o".into(), with("sys/a.h", 1));
+        db.tasks.insert("b.o".into(), with("sys/a.h", 1));
+        // another state of it, so another entry in the table
+        db.tasks.insert("c.o".into(), with("sys/a.h", 2));
+        // equal as a `Path`, but each record keeps its own spelling
+        db.tasks.insert("d.o".into(), with("sys/./a.h", 1));
+        db.save(&path).unwrap();
+
+        let loaded = Database::load_or_empty(&path);
+        let held = |out: &str| &loaded.tasks[Path::new(out)].inputs.0[0].0;
+        assert!(Arc::ptr_eq(held("a.o"), held("b.o")));
+        assert!(Arc::ptr_eq(held("a.o"), held("c.o")));
+        assert_eq!(held("d.o").as_os_str(), "sys/./a.h");
     }
 
     #[test]

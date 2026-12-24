@@ -341,7 +341,7 @@ fn make_record(
     Ok(TaskRecord {
         command_hash,
         declared_inputs: task.all_inputs().cloned().collect(),
-        inputs,
+        inputs: inputs.into(),
         outputs,
         env: RecordEnv::Unknown,
     })
@@ -368,7 +368,8 @@ fn rebuilt_inputs_unchanged(
         .outputs
         .iter()
         .chain(task.all_inputs())
-        .chain(rec.inputs.keys())
+        .map(|p| p.as_path())
+        .chain(rec.inputs.paths())
         .map(|p| p.as_os_str())
         .collect();
     let snap = database::current_states(root, paths);
