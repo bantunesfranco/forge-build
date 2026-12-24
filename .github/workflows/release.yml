@@ -142,9 +142,35 @@ jobs:
   # Tags only. It and `publish` are the only jobs that may ask for an OIDC
   # token, and neither runs for pull requests. This one runs in the `release`
   # environment, which the crate's trusted publisher on crates.io can require.
+  # Signs the archives' build provenance, so `gh attestation verify` can
+  # check that this workflow built them. Tags only: no job that builds
+  # pull-request code may hold `id-token`. It runs before anything is
+  # published, so a failure here publishes nothing.
+  attest:
+    name: Attest the archives
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
   crates-io:
     name: Publish to crates.io
-    needs: [build, crate]
+    needs: [build, crate, attest]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     environment: release
@@ -187,15 +213,11 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build, crates-io]
+    needs: [build, attest, crates-io]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      # To sign the build provenance attestation and store it. Tags only: no
-      # job that builds pull-request code may hold these.
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -217,14 +239,6 @@ jobs:
             echo "::error::CHANGELOG.md has no section for $version"
             exit 1
           fi
-
-      # Lets `gh attestation verify` check that this workflow built an archive.
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.zip
 
       - name: Create the release
         env:
