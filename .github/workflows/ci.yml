@@ -288,6 +288,10 @@ jobs:
   coverage:
     name: Rust coverage (Ubuntu)
     runs-on: ubuntu-latest
+    env:
+      # Empty where the repository's secrets are not given: pull requests
+      # from forks and from Dependabot. The SonarQube scan is skipped there.
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -309,7 +313,7 @@ jobs:
         run: cargo llvm-cov --locked --all-targets --lcov --output-path lcov.info
 
       - name: SonarQube Cloud scan
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: env.SONAR_TOKEN != ''
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:
           args: >-
@@ -318,8 +322,6 @@ jobs:
             -Dsonar.sources=src
             -Dsonar.tests=tests
             -Dsonar.rust.lcov.reportPaths=lcov.info
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
       - name: Upload coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
