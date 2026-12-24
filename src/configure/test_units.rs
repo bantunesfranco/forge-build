@@ -956,7 +956,7 @@ defines = ["TESTING"]
         assert!(include.contains(&"engine/src"), "{include:?}");
         assert!(include.contains(&"engine/include"), "{include:?}");
         assert!(include.contains(&"core/include"), "{include:?}");
-        assert!(e.compile.flags.contains(&"-fno-exceptions".to_string()));
+        assert!(e.compile.flags.iter().any(|f| f == "-fno-exceptions"));
         // The warnings of the library stay with the library.
         assert_eq!(t.unit.warnings, None);
         assert!(!t.unit.warnings_as_errors);

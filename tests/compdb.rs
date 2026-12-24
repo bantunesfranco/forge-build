@@ -34,7 +34,7 @@ fn fixture() -> (Fixture, Project, Graph) {
 }
 
 fn is_depfile_arg(arg: &str) -> bool {
-    arg == "-MMD" || arg == "-MF" || arg.starts_with("/clang:") || arg == "/sourceDependencies"
+    arg == "-MD" || arg == "-MF" || arg.starts_with("/clang:") || arg == "/sourceDependencies"
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn arguments_are_the_build_command_without_the_depfile() {
             }
             if a == "-MF" {
                 skip = true;
-            } else if a != "-MMD" {
+            } else if a != "-MD" {
                 expected.push(a.clone());
             }
         }

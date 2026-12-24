@@ -80,11 +80,23 @@ fn msvc_like_compiles_keep_their_pdb_in_the_target_object_dir() {
 }
 
 #[test]
+fn gcc_and_clang_depfiles_list_system_headers_too() {
+    for program in ["gcc", "clang"] {
+        let c = Case::new(program, "debug");
+        let args = c.command(TaskKind::Compile, "main.c").args;
+        // `-MMD` would leave out every header in a system directory.
+        let md = position(&args, "-MD");
+        assert_eq!(args[md + 1], "-MF", "{program}: {args:?}");
+        assert!(!args.iter().any(|a| a == "-MMD"), "{program}: {args:?}");
+    }
+}
+
+#[test]
 fn clang_cl_writes_a_makefile_depfile() {
     let c = Case::new("clang-cl", "debug");
     let args = c.command(TaskKind::Compile, "main.c").args;
     assert!(!args.iter().any(|a| a == "/sourceDependencies"), "{args:?}");
-    assert!(args.contains(&"/clang:-MMD".to_string()), "{args:?}");
+    assert!(args.contains(&"/clang:-MD".to_string()), "{args:?}");
     let mf: Vec<&String> = args
         .iter()
         .filter(|a| a.starts_with("/clang:-MF"))

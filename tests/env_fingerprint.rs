@@ -577,7 +577,7 @@ fn upgrading_from_version_1_rebuilds_nothing_and_records_the_environment() {
 
     // nothing runs, and the database is saved all the same
     assert_eq!(run(&f, &exec, &SET), [""; 0]);
-    assert_eq!(db_version(&f), 2);
+    assert_eq!(db_version(&f), 3);
     for (kind, env, vars) in recorded(&f) {
         let set = match kind {
             TaskKind::Compile => Some(("CPATH", "/inc")),
@@ -657,7 +657,7 @@ fn version_1_records_outside_a_selected_target_stay_unknown() {
     build(&project, &graph, &exec, BuildOptions::default()).unwrap();
     assert_eq!(exec.take(), [""; 0]);
 
-    assert_eq!(db_version(&f), 2);
+    assert_eq!(db_version(&f), 3);
     let mut unknown: Vec<TaskKind> = recorded(&f)
         .into_iter()
         .filter(|(_, env, _)| *env == RecordEnv::Unknown)
@@ -743,7 +743,7 @@ fn failing_to_save_adopted_records_does_not_fail_a_build_with_nothing_to_do() {
     // the next build adopts them again
     unblock_saves(&f);
     assert_eq!(run(&f, &exec, &SET), [""; 0]);
-    assert_eq!(db_version(&f), 2);
+    assert_eq!(db_version(&f), 3);
 }
 
 #[test]

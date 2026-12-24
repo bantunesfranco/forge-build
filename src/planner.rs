@@ -7,13 +7,14 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, HashSet},
+    ffi::OsStr,
     fmt,
     path::PathBuf,
 };
 
 use crate::{
-    database::{Database, FileState, Snapshot, TaskRecord},
+    database::{Database, FileState, States, TaskRecord},
     graph::{Graph, Task, TaskId},
     watched_env,
 };
@@ -116,14 +117,18 @@ fn env_change(old: &[(String, String)], now: &[(String, String)]) -> Option<Dirt
     })
 }
 
-/// Every path the planner needs a current state for.
-pub fn tracked_paths(graph: &Graph, db: &Database) -> BTreeSet<PathBuf> {
-    let mut paths = BTreeSet::new();
+/// Every path the planner needs a current state for, as spelled.
+///
+/// Borrowed and hashed as plain strings: a large project records each system
+/// header once per compile, and cloning or comparing paths component by
+/// component that often costs more than the rest of an up-to-date build.
+pub fn tracked_paths<'a>(graph: &'a Graph, db: &'a Database) -> HashSet<&'a OsStr> {
+    let mut paths = HashSet::new();
     for t in &graph.tasks {
-        paths.extend(t.all_inputs().cloned());
-        paths.extend(t.outputs.iter().cloned());
+        paths.extend(t.all_inputs().map(|p| p.as_os_str()));
+        paths.extend(t.outputs.iter().map(|p| p.as_os_str()));
         if let Some(rec) = db.tasks.get(&t.outputs[0]) {
-            paths.extend(rec.inputs.keys().cloned());
+            paths.extend(rec.inputs.paths().map(|p| p.as_os_str()));
         }
     }
     paths
@@ -137,7 +142,7 @@ pub fn tracked_paths(graph: &Graph, db: &Database) -> BTreeSet<PathBuf> {
 /// too, with no second propagation pass.
 pub fn plan(
     graph: &Graph,
-    snap: &Snapshot,
+    snap: &States,
     db: &Database,
     commands: &[[u8; 32]],
     watched: &[Vec<(String, String)>],
@@ -154,7 +159,7 @@ pub fn plan(
 fn reason_for(
     graph: &Graph,
     id: TaskId,
-    snap: &Snapshot,
+    snap: &States,
     db: &Database,
     commands: &[[u8; 32]],
     watched: &[Vec<(String, String)>],
@@ -190,16 +195,16 @@ fn reason_for(
 /// what the task would run with now.
 ///
 /// `snap` must hold a current state for every path in `task.outputs` and
-/// every key of `rec.inputs` (the declared inputs plus the discovered
+/// every path in `rec.inputs` (the declared inputs plus the discovered
 /// headers). `task.all_inputs()` is covered too, because when the declared
-/// list matches the record those paths are keys of `rec.inputs`. A path
+/// list matches the record those paths are in `rec.inputs`. A path
 /// absent from `snap` is treated as `Missing`, never as unchanged, so a
 /// snapshot that is too small can only make the answer "dirty", not hide a
 /// change. It must be complete for the answer `None` to be trustworthy.
 pub fn record_reason(
     task: &Task,
     rec: &TaskRecord,
-    snap: &Snapshot,
+    snap: &States,
     command_hash: &[u8; 32],
     old_env: Option<&[(String, String)]>,
     env: &[(String, String)],
@@ -210,7 +215,7 @@ pub fn record_reason(
     }
 
     for out in &task.outputs {
-        let now = snap.get(out).unwrap_or(&FileState::Missing);
+        let now = snap.get(out.as_os_str()).unwrap_or(&FileState::Missing);
         if *now == FileState::Missing {
             return Some(DirtyReason::OutputMissing(out.clone()));
         }
@@ -223,10 +228,10 @@ pub fn record_reason(
         return Some(DirtyReason::InputListChanged);
     }
 
-    for (path, saved) in &rec.inputs {
-        let now = snap.get(path).unwrap_or(&FileState::Missing);
-        if now != saved {
-            return Some(DirtyReason::InputChanged(path.clone()));
+    for (path, saved) in rec.inputs.iter() {
+        let now = snap.get(path.as_os_str()).unwrap_or(&FileState::Missing);
+        if *now != saved {
+            return Some(DirtyReason::InputChanged(path.to_path_buf()));
         }
     }
     None
@@ -236,13 +241,16 @@ pub fn record_reason(
 mod tests {
     use super::*;
     use crate::{
-        database::{RecordEnv, TaskRecord},
+        database::{RecordEnv, Snapshot, TaskRecord},
         graph::{Task, TaskKind},
         lang::Lang,
     };
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+    fn os(s: &str) -> &OsStr {
+        OsStr::new(s)
     }
     fn h(b: u8) -> FileState {
         FileState::Present([b; 32])
@@ -251,7 +259,7 @@ mod tests {
     struct Fx {
         graph: Graph,
         db: Database,
-        snap: Snapshot,
+        snap: States<'static>,
         cmds: Vec<[u8; 32]>,
         envs: Vec<Vec<(String, String)>>,
     }
@@ -285,7 +293,7 @@ mod tests {
             TaskRecord {
                 command_hash: [1; 32],
                 declared_inputs: vec![p("a.cpp")],
-                inputs: Snapshot::from([(p("a.cpp"), h(1)), (p("a.hpp"), h(2))]),
+                inputs: Snapshot::from([(p("a.cpp"), h(1)), (p("a.hpp"), h(2))]).into(),
                 outputs: Snapshot::from([(p("a.o"), h(3)), (p("a.o.d"), h(4))]),
                 env: RecordEnv::None,
             },
@@ -295,17 +303,17 @@ mod tests {
             TaskRecord {
                 command_hash: [2; 32],
                 declared_inputs: vec![p("a.o")],
-                inputs: Snapshot::from([(p("a.o"), h(3))]),
+                inputs: Snapshot::from([(p("a.o"), h(3))]).into(),
                 outputs: Snapshot::from([(p("app"), h(5))]),
                 env: RecordEnv::None,
             },
         );
-        let snap = Snapshot::from([
-            (p("a.cpp"), h(1)),
-            (p("a.hpp"), h(2)),
-            (p("a.o"), h(3)),
-            (p("a.o.d"), h(4)),
-            (p("app"), h(5)),
+        let snap = States::from([
+            (os("a.cpp"), h(1)),
+            (os("a.hpp"), h(2)),
+            (os("a.o"), h(3)),
+            (os("a.o.d"), h(4)),
+            (os("app"), h(5)),
         ]);
         Fx {
             graph,
@@ -337,7 +345,7 @@ mod tests {
     #[test]
     fn changed_header_rebuilds_the_unit_and_relinks() {
         let mut f = fx();
-        f.snap.insert(p("a.hpp"), h(9));
+        f.snap.insert(os("a.hpp"), h(9));
         let r = run(&f);
         assert_eq!(r[&0], DirtyReason::InputChanged(p("a.hpp")));
         assert_eq!(r[&1], DirtyReason::InputRebuilt(p("a.o")));
@@ -346,21 +354,21 @@ mod tests {
     #[test]
     fn changed_source_is_reported_by_name() {
         let mut f = fx();
-        f.snap.insert(p("a.cpp"), h(7));
+        f.snap.insert(os("a.cpp"), h(7));
         assert_eq!(run(&f)[&0], DirtyReason::InputChanged(p("a.cpp")));
     }
 
     #[test]
     fn deleted_header_counts_as_changed() {
         let mut f = fx();
-        f.snap.remove(Path::new("a.hpp"));
+        f.snap.remove(os("a.hpp"));
         assert_eq!(run(&f)[&0], DirtyReason::InputChanged(p("a.hpp")));
     }
 
     #[test]
     fn deleted_object_is_recreated_and_relinks() {
         let mut f = fx();
-        f.snap.insert(p("a.o"), FileState::Missing);
+        f.snap.insert(os("a.o"), FileState::Missing);
         let r = run(&f);
         assert_eq!(r[&0], DirtyReason::OutputMissing(p("a.o")));
         assert_eq!(r[&1], DirtyReason::InputRebuilt(p("a.o")));
@@ -369,14 +377,14 @@ mod tests {
     #[test]
     fn missing_depfile_is_an_output_problem_too() {
         let mut f = fx();
-        f.snap.remove(Path::new("a.o.d"));
+        f.snap.remove(os("a.o.d"));
         assert_eq!(run(&f)[&0], DirtyReason::OutputMissing(p("a.o.d")));
     }
 
     #[test]
     fn tampered_output_is_rebuilt() {
         let mut f = fx();
-        f.snap.insert(p("a.o"), h(8));
+        f.snap.insert(os("a.o"), h(8));
         assert_eq!(run(&f)[&0], DirtyReason::OutputModified(p("a.o")));
     }
 
@@ -413,7 +421,7 @@ mod tests {
         let f = fx();
         let paths = tracked_paths(&f.graph, &f.db);
         for want in ["a.cpp", "a.hpp", "a.o", "a.o.d", "app"] {
-            assert!(paths.contains(Path::new(want)), "{want}");
+            assert!(paths.contains(os(want)), "{want}");
         }
     }
 
@@ -443,10 +451,10 @@ mod tests {
     #[test]
     fn record_reason_output_missing_and_modified() {
         let mut f = fx();
-        f.snap.remove(Path::new("a.o.d"));
+        f.snap.remove(os("a.o.d"));
         assert_eq!(rr(&f, 0), Some(DirtyReason::OutputMissing(p("a.o.d"))));
-        f.snap.insert(p("a.o.d"), h(4));
-        f.snap.insert(p("a.o"), h(8));
+        f.snap.insert(os("a.o.d"), h(4));
+        f.snap.insert(os("a.o"), h(8));
         assert_eq!(rr(&f, 0), Some(DirtyReason::OutputModified(p("a.o"))));
     }
 
@@ -463,10 +471,10 @@ mod tests {
     #[test]
     fn record_reason_input_changed_or_absent_from_snapshot() {
         let mut f = fx();
-        f.snap.insert(p("a.hpp"), h(9));
+        f.snap.insert(os("a.hpp"), h(9));
         assert_eq!(rr(&f, 0), Some(DirtyReason::InputChanged(p("a.hpp"))));
         // A path missing from the snapshot is never treated as unchanged.
-        f.snap.remove(Path::new("a.hpp"));
+        f.snap.remove(os("a.hpp"));
         assert_eq!(rr(&f, 0), Some(DirtyReason::InputChanged(p("a.hpp"))));
     }
 
@@ -475,7 +483,7 @@ mod tests {
         // The link is planned only because a.o is rebuilt, but its own inputs
         // match its record (the early-cutoff case): record_reason says clean.
         let mut f = fx();
-        f.snap.insert(p("a.hpp"), h(9));
+        f.snap.insert(os("a.hpp"), h(9));
         let r = run(&f);
         assert_eq!(r[&1], DirtyReason::InputRebuilt(p("a.o")));
         assert_eq!(rr(&f, 1), None);
@@ -485,7 +493,7 @@ mod tests {
     fn record_reason_sees_changed_upstream_output() {
         // Once the compile actually produced a different a.o, the link differs.
         let mut f = fx();
-        f.snap.insert(p("a.o"), h(8));
+        f.snap.insert(os("a.o"), h(8));
         assert_eq!(rr(&f, 1), Some(DirtyReason::InputChanged(p("a.o"))));
     }
 

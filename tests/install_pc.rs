@@ -153,6 +153,72 @@ flags.public = ["-fno-exceptions"]
     );
 }
 
+/// A word of `flags` or `link_flags` may be the value of the one before it, so
+/// none of them is left out; a define or a library named twice is written once.
+#[test]
+fn raw_flags_are_all_written_in_order() {
+    let text = pc(
+        r#"
+[lib.engine]
+kind = "shared"
+sources = ["s.cpp"]
+deps.public = ["vec"]
+defines.public = ["SAME"]
+flags.public = ["-isystem", "/a", "-isystem", "/b"]
+link_flags.public = ["-Xlinker", "-z", "-Xlinker", "now"]
+system.public = ["math"]
+[lib.vec]
+sources = ["s.cpp"]
+defines.public = ["SAME"]
+flags.public = ["-isystem", "/c"]
+"#,
+        "x86_64-linux",
+        "engine",
+    );
+    assert!(
+        text.contains(
+            "Cflags: -I${includedir} -DSAME -DENGINE_SHARED -isystem /a -isystem /b -isystem /c\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Libs: -L${libdir} -lengine -Xlinker -z -Xlinker now -lm\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_list_of_flags_is_written_once_in_a_field() {
+    // Both libraries inside the shared one have the feature's flags, and the
+    // static one has the same link list in `Libs` and nowhere else.
+    let text = pc(
+        r#"
+[feature.f]
+flags.public = ["-include", "f.h"]
+link_flags.public = ["-Xlinker", "f"]
+[lib.engine]
+kind = "shared"
+sources = ["s.cpp"]
+features = ["f"]
+deps.public = ["vec"]
+[lib.vec]
+sources = ["s.cpp"]
+features = ["f"]
+"#,
+        "x86_64-linux",
+        "engine",
+    );
+    assert!(
+        text.contains("Cflags: -I${includedir} -include f.h -DENGINE_SHARED\n")
+            || text.contains("Cflags: -I${includedir} -DENGINE_SHARED -include f.h\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Libs: -L${libdir} -lengine -Xlinker f\n"),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_file_is_named_and_filed_by_the_output_name() {
     let f = fixture(
@@ -448,8 +514,11 @@ fn found(project: &mut Project) {
             system: true,
         });
     public.defines.push("GLEW_STATIC".parse().unwrap());
-    public.flags.push("-fno-common".to_string());
-    public.link_flags.push("-L/opt/glew/lib".to_string());
+    public
+        .flags
+        .add("dependency.glew", "found", vec!["-fno-common".to_string()]);
+    let lib_dir = vec!["-L/opt/glew/lib".to_string()];
+    public.link_flags.add("dependency.glew", "found", lib_dir);
     public.system.push(SystemLib::Lib("GLEW".to_string()));
     let public = &mut project.configured.units[x11].public;
     public
@@ -458,7 +527,8 @@ fn found(project: &mut Project) {
             path: PathBuf::from("/opt/x11/include"),
             system: false,
         });
-    public.link_flags.push("-L/opt/x11/lib".to_string());
+    let lib_dir = vec!["-L/opt/x11/lib".to_string()];
+    public.link_flags.add("dependency.x11", "found", lib_dir);
     public.system.push(SystemLib::Lib("X11".to_string()));
 }
 

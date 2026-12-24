@@ -141,8 +141,22 @@ Inside each layer, keys are resolved in this order:
 
 Then:
 
-- **Lists append** in layer order, then in condition order, with duplicates
-  removed (first occurrence wins).
+- **Lists append** in layer order, then in condition order. Lists that name
+  things (`include`, `defines`, `system`, `deps`, `sources`, ...) drop
+  duplicates (first occurrence wins).
+- **Argument lists** (`flags`, `link_flags`, and a test's `args`) are
+  concatenated in the same order. Their entries are never compared one by one,
+  because a flag may take the next entry as its value (`-isystem`, `dir`): a
+  list is kept whole, repeats included.
+- A command takes each list of `flags` or `link_flags` **once**, however many
+  ways it reaches it. A list is what one key of one table writes (`flags` of
+  `workspace`, `link_flags.linux` of a profile, `flags.public` of a feature or a
+  dependency), or what `pkg-config` or CMake answers for one dependency. So the
+  `link_flags` of `workspace` are on a link line once, not once for every `lib`
+  in it, and the public `flags` of a feature that reach a target directly and
+  through a dependency are there once. Two lists that write the same entries
+  both count. Where a unit's copy of a list has other entries (a `remove.*`, or
+  a lookup that an `alias` renames), it counts as another list.
 - **Scalars** (`warnings`, `opt`, ...): the last matching value wins. Across
   layers this means **target > profile > workspace**. Within a layer, more
   specific conditions beat less specific ones.
@@ -156,7 +170,9 @@ Rare, but needed when inheriting from `workspace` or a profile:
 remove.defines = ["NOMINMAX"]      # same visibility/condition suffixes allowed
 ```
 
-`remove.*` is applied after merging. In a target's own table it may only remove
+`remove.*` is applied after merging. It works entry by entry, and removes a
+value from `flags` or `link_flags` wherever it appears: removing `-isystem`
+removes every `-isystem`. In a target's own table it may only remove
 values that are present, and removing a non-existent value is an error. In
 `workspace` or a profile, a removal applies to every target, so a target that
 does not have the value is skipped instead.
@@ -475,8 +491,8 @@ library itself links, and not the finished archive or shared library. A shared
 library exports only its public symbols, so its internal functions would be out
 of reach through it. The objects are the ones the library is built from, so
 nothing is compiled twice. The library's link inputs and the test's own `deps`
-are merged and deduplicated like a `bin`'s, so a dependency reached both ways
-is linked once.
+are merged like a `bin`'s, so a dependency reached both ways is linked once,
+and each list of `flags` and `link_flags` is taken once (4.3).
 
 - A scoped test that lists its own library in `deps` is an error.
 - If another dependency of the test links the tested library (for example a
@@ -592,7 +608,7 @@ defines.public.macos = ["GL_SILENCE_DEPRECATION"]
 ```
 
 If several targets or dependencies list the same feature, its values are merged
-once (duplicates removed per 4.3).
+once (4.3).
 
 ### 7.3 `when` guards
 

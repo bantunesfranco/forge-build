@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -151,7 +152,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 if compiler == Compiler::ClangCl {
                     // clang-cl ignores /sourceDependencies; the GNU options
                     // are passed through to the clang driver.
-                    args.extend(["/clang:-MMD".to_string(), format!("/clang:-MF{depfile}")]);
+                    args.extend(["/clang:-MD".to_string(), format!("/clang:-MF{depfile}")]);
                 } else {
                     args.extend(["/sourceDependencies".to_string(), depfile]);
                 }
@@ -170,7 +171,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                     args.push("-mno-incremental-linker-compatible".to_string());
                 }
                 args.extend([
-                    "-MMD".to_string(),
+                    "-MD".to_string(),
                     "-MF".to_string(),
                     depfile,
                     "-c".to_string(),
@@ -340,7 +341,7 @@ fn make_record(
     Ok(TaskRecord {
         command_hash,
         declared_inputs: task.all_inputs().cloned().collect(),
-        inputs,
+        inputs: inputs.into(),
         outputs,
         env: RecordEnv::Unknown,
     })
@@ -363,13 +364,15 @@ fn rebuilt_inputs_unchanged(
     let Some(rec) = db.tasks.get(&task.outputs[0]) else {
         return false;
     };
-    let paths: BTreeSet<&PathBuf> = task
+    let paths: HashSet<&OsStr> = task
         .outputs
         .iter()
         .chain(task.all_inputs())
-        .chain(rec.inputs.keys())
+        .map(|p| p.as_path())
+        .chain(rec.inputs.paths())
+        .map(|p| p.as_os_str())
         .collect();
-    let snap = database::states(root, paths);
+    let snap = database::current_states(root, paths);
     planner::record_reason(task, rec, &snap, command_hash, db.env_of(rec), watched).is_none()
 }
 
@@ -822,8 +825,11 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
         }
     }
 
-    let snapshot = database::states(&project.root, planner::tracked_paths(graph, &db).iter());
-    let dirty = planner::plan(graph, &snapshot, &db, &hashes, &watched);
+    let dirty = {
+        let tracked = planner::tracked_paths(graph, &db);
+        let current = database::current_states(&project.root, tracked);
+        planner::plan(graph, &current, &db, &hashes, &watched)
+    };
 
     BuildPlan {
         db,

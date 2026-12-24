@@ -8,7 +8,7 @@ use common::{Fixture, VersionStub, exe, jobs, real_cxx};
 use forge_build::{
     build::{build, prepare},
     configure::model::Invocation,
-    executor::{CommandSpec, Executor, Outcome, ProcessExecutor},
+    executor::{CommandSpec, Executor, Outcome, ProcessExecutor, path_arg},
     explain::{explain, explain_arg, explain_config},
     graph::Graph,
     project::Project,
@@ -83,13 +83,13 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
     let app_graph = graph.select_target(&project, "app").unwrap();
     assert_eq!(app_graph.tasks.len(), 2);
     let app_plan = prepare(&app_graph, &project, &exec);
-    let app_text = slashes(explain(&app_graph, &app_plan, None, &root, &root).unwrap());
+    let app_text = slashes(explain(&app_graph, &app_plan, None, &project, &root).unwrap());
     assert!(app_text.contains("2 of 2 tasks need to run."), "{app_text}");
     assert!(!app_text.contains("bin/other"), "{app_text}");
 
     // before the first full build: everything is out of date
     let plan = prepare(&graph, &project, &exec);
-    let text = slashes(explain(&graph, &plan, None, &root, &root).unwrap());
+    let text = slashes(explain(&graph, &plan, None, &project, &root).unwrap());
     assert!(
         text.contains("no previous build record") && text.contains("4 of 4"),
         "{text}"
@@ -100,7 +100,7 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
     // after: clean, and explain launches no compile or link command
     exec.clear();
     let plan = prepare(&graph, &project, &exec);
-    let text = explain(&graph, &plan, None, &root, &root).unwrap();
+    let text = explain(&graph, &plan, None, &project, &root).unwrap();
     assert!(text.contains("Nothing to do."), "{text}");
     assert!(
         exec.0
@@ -114,7 +114,7 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
     // edit the header: explain names it, and build then runs exactly that
     f.write("include/a.hpp", "inline int a() { return 0; } // edited\n");
     let plan = prepare(&graph, &project, &exec);
-    let text = slashes(explain(&graph, &plan, None, &root, &root).unwrap());
+    let text = slashes(explain(&graph, &plan, None, &project, &root).unwrap());
     let object_path = project.target_object_path("app", Path::new("src/main.cpp"));
     let object_before = std::fs::read(root.join(&object_path)).unwrap();
     let object = slashes(object_path.display().to_string());
@@ -135,10 +135,20 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
     );
 
     // a single target shows the headers the compiler reported last time
-    let detail =
-        slashes(explain(&graph, &plan, Some(Path::new("src/main.cpp")), &root, &root).unwrap());
+    let detail = slashes(
+        explain(
+            &graph,
+            &plan,
+            Some(Path::new("src/main.cpp")),
+            &project,
+            &root,
+        )
+        .unwrap(),
+    );
+    // The compiler also read system headers; they are not listed.
     assert!(
-        detail.contains("headers:  include/a.hpp") && detail.contains(&format!("command:  {cxx}")),
+        detail.lines().any(|l| l == "  headers:  include/a.hpp")
+            && detail.contains(&format!("command:  {cxx}")),
         "{detail}"
     );
 
@@ -153,6 +163,266 @@ fn explain_matches_what_build_then_does_and_runs_nothing() {
         if changed { 2 } else { 1 },
         "one compile, and the link iff the object changed"
     );
+}
+
+// ---- the `headers:` line: project and dependency headers only ----
+
+/// A clang that compiles nothing: each depfile lists the source and the
+/// headers given for it, and every other output is a placeholder.
+struct ListingClang(Vec<(&'static str, Vec<String>)>);
+
+impl Executor for ListingClang {
+    fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+        let after = |flag: &str| {
+            let i = spec.args.iter().position(|a| a == flag)?;
+            Some(spec.args[i + 1].clone())
+        };
+        if spec.args.iter().any(|a| a == "--version") {
+            return VersionStub.run(spec);
+        }
+        if let Some(source) = after("-c") {
+            let headers = &self.0.iter().find(|(s, _)| *s == source).unwrap().1;
+            let mut rule = format!("{}: {source}", after("-o").unwrap());
+            for header in headers {
+                rule.push(' ');
+                rule.push_str(&header.replace(' ', "\\ "));
+            }
+            std::fs::write(spec.cwd.join(after("-MF").unwrap()), rule + "\n")?;
+        }
+        std::fs::write(spec.cwd.join(after("-o").unwrap()), "output")?;
+        Ok(Outcome {
+            code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn explain_lists_project_and_dependency_headers_only() {
+    let outside = tempfile::tempdir().unwrap();
+    let top = outside.path().canonicalize().unwrap();
+    let out = slashes(path_arg(&top));
+    let write = |rel: &str| {
+        let path = top.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    };
+    for rel in [
+        "dep/include/d.h",
+        "dep/include/e.h",
+        "own/o.h",
+        "sys/s.h",
+        "sys/t.h",
+    ] {
+        write(rel);
+    }
+    std::fs::create_dir_all(top.join("dep/include/sub")).unwrap();
+
+    let f = Fixture::new(&format!(
+        r#"
+[workspace]
+name = "t"
+version = "0.1.0"
+cxx = "20"
+
+[dependency.d]
+path = "{out}/dep"
+kind = "header-only"
+include.public = ["include"]
+
+[bin.app]
+sources = ["src/main.cpp"]
+include = ["include", "{out}/own"]
+deps = ["d"]
+
+[bin.tool]
+sources = ["src/tool.cpp"]
+
+[test.unit]
+sources = ["tests/unit.cpp"]
+deps = ["d"]
+"#
+    ));
+    f.write("include/a.h", "");
+    for source in ["src/main.cpp", "src/tool.cpp", "tests/unit.cpp"] {
+        f.touch(source);
+    }
+
+    let dep = format!("{out}/dep/include/d.h");
+    // A `..` is resolved before the path is compared, either way.
+    let dep_dotdot = format!("{out}/dep/include/sub/../e.h");
+    let escapes = format!("{out}/dep/include/../../sys/t.h");
+    let system = format!("{out}/sys/s.h");
+    // Outside the root and passed with `-I`: not a system header either.
+    let own = format!("{out}/own/o.h");
+    let exec = ListingClang(vec![
+        (
+            "src/main.cpp",
+            vec![
+                "include/a.h".to_string(),
+                dep.clone(),
+                dep_dotdot.clone(),
+                escapes,
+                own.clone(),
+                system.clone(),
+            ],
+        ),
+        // `tool` does not depend on `d`, so to it that header is not one.
+        ("src/tool.cpp", vec![dep.clone(), system.clone()]),
+        ("tests/unit.cpp", vec![dep.clone(), system.clone()]),
+    ]);
+    let inv = Invocation {
+        target: Some("x86_64-linux".to_string()),
+        ..f.invocation()
+    };
+    let project = f.load_with(&inv, &exec).unwrap();
+    let graph = Graph::with_tests(&project).unwrap();
+    build(&project, &graph, &exec, jobs(1)).unwrap();
+
+    let detail = |source: &str| {
+        slashes(explain_arg(&project, Some(Path::new(source)), &f.root, &exec).unwrap())
+    };
+    let headers = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with("  headers:"))
+            .map(str::to_string)
+    };
+    let listed = format!("  headers:  {dep}, {dep_dotdot}, {own}, include/a.h");
+
+    let app = detail("src/main.cpp");
+    assert!(app.contains("status:   up to date"), "{app}");
+    assert_eq!(headers(&app), Some(listed.clone()), "{app}");
+    let tool = detail("src/tool.cpp");
+    assert_eq!(headers(&tool), None, "{tool}");
+    let unit = detail("tests/unit.cpp");
+    assert_eq!(headers(&unit), Some(format!("  headers:  {dep}")), "{unit}");
+
+    // A header that is not listed is still named when it causes a rebuild.
+    std::fs::write(top.join("sys/s.h"), "// edited\n").unwrap();
+    let app = detail("src/main.cpp");
+    assert!(
+        app.contains(&format!("  reason:   {system} changed\n")),
+        "{app}"
+    );
+    assert_eq!(headers(&app), Some(listed), "{app}");
+}
+
+#[test]
+fn explain_lists_headers_from_include_directories_in_raw_flags() {
+    let outside = tempfile::tempdir().unwrap();
+    let top = outside.path().canonicalize().unwrap();
+    let out = slashes(path_arg(&top));
+    // The project and `top` are both in the temporary directory.
+    let near = format!("../{}", top.file_name().unwrap().to_str().unwrap());
+    let dirs = ["joined", "apart", "quoted", "after", "test", "again", "sys"];
+    let [joined, apart, quoted, after, test, again, system] = dirs.map(|dir| {
+        std::fs::create_dir_all(top.join(dir)).unwrap();
+        std::fs::write(top.join(dir).join("h.h"), "").unwrap();
+        format!("{out}/{dir}/h.h")
+    });
+
+    let f = Fixture::new(&format!(
+        r#"
+[workspace]
+name = "t"
+version = "0.1.0"
+cxx = "20"
+
+[bin.app]
+sources = ["src/main.cpp"]
+flags = ["-I{near}/joined", "-isystem", "{out}/apart", "-iquote{near}/quoted", "-idirafter", "{out}/after", "-isystem", "{out}/again"]
+
+[test.unit]
+sources = ["tests/unit.cpp"]
+flags = ["-I", "{near}/test", "-isystem{out}/apart"]
+"#
+    ));
+    for source in ["src/main.cpp", "tests/unit.cpp"] {
+        f.touch(source);
+    }
+    let all = vec![
+        joined.clone(),
+        apart.clone(),
+        quoted.clone(),
+        after.clone(),
+        test.clone(),
+        again.clone(),
+        system,
+    ];
+    let exec = ListingClang(vec![("src/main.cpp", all.clone()), ("tests/unit.cpp", all)]);
+    let inv = Invocation {
+        target: Some("x86_64-linux".to_string()),
+        ..f.invocation()
+    };
+    let project = f.load_with(&inv, &exec).unwrap();
+    let graph = Graph::with_tests(&project).unwrap();
+    build(&project, &graph, &exec, jobs(1)).unwrap();
+
+    let headers = |source: &str| {
+        let text = explain_arg(&project, Some(Path::new(source)), &f.root, &exec).unwrap();
+        let text = slashes(text);
+        text.lines()
+            .find_map(|l| l.strip_prefix("  headers:  "))
+            .unwrap_or_else(|| panic!("no headers line: {text}"))
+            .to_string()
+    };
+    let listed = |mut paths: Vec<String>| {
+        paths.sort();
+        paths.join(", ")
+    };
+    assert_eq!(
+        headers("src/main.cpp"),
+        listed(vec![joined, apart.clone(), quoted, after, again])
+    );
+    assert_eq!(headers("tests/unit.cpp"), listed(vec![apart, test]));
+}
+
+/// gcc writes the resolved path of a header it finds through a symlinked
+/// system include directory, when that is shorter.
+#[cfg(unix)]
+#[test]
+fn explain_lists_a_header_recorded_through_a_symlinked_include_directory() {
+    let outside = tempfile::tempdir().unwrap();
+    let top = outside.path().canonicalize().unwrap();
+    let out = slashes(path_arg(&top));
+    std::fs::create_dir_all(top.join("real")).unwrap();
+    std::fs::create_dir_all(top.join("dep")).unwrap();
+    std::fs::write(top.join("real/r.h"), "").unwrap();
+    std::os::unix::fs::symlink(top.join("real"), top.join("dep/include")).unwrap();
+
+    let f = Fixture::new(&format!(
+        r#"
+[workspace]
+name = "t"
+version = "0.1.0"
+cxx = "20"
+
+[dependency.d]
+path = "{out}/dep"
+kind = "header-only"
+include.public = ["include"]
+
+[bin.app]
+sources = ["src/main.cpp"]
+deps = ["d"]
+"#
+    ));
+    f.touch("src/main.cpp");
+    let resolved = format!("{out}/real/r.h");
+    let exec = ListingClang(vec![("src/main.cpp", vec![resolved.clone()])]);
+    let inv = Invocation {
+        target: Some("x86_64-linux".to_string()),
+        ..f.invocation()
+    };
+    let project = f.load_with(&inv, &exec).unwrap();
+    let graph = Graph::from_project(&project).unwrap();
+    build(&project, &graph, &exec, jobs(1)).unwrap();
+
+    let source = Some(Path::new("src/main.cpp"));
+    let text = explain_arg(&project, source, &f.root, &exec).unwrap();
+    let listed = format!("  headers:  {resolved}");
+    assert!(text.lines().any(|l| l == listed), "{text}");
 }
 
 // ---- explain <unit>: the merged configuration with value origins ----

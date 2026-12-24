@@ -27,8 +27,8 @@ use features::{ActiveFeature, select_features};
 use lookup::{Alias, LookupCtx, expand, uses_platform_lookup};
 use merge::{Layer, Merged, Removals, Sourced, merge, merge_with};
 use model::{
-    Configured, DepDetails, IncludeDir, Invocation, ProfileScalars, Settings, Unit, UnitKind,
-    compare_versions, duplicate_static_links,
+    Configured, DepDetails, IncludeDir, Invocation, ProfileScalars, RawArgs, Settings, Unit,
+    UnitKind, compare_versions, duplicate_static_links,
 };
 use options::resolve_options;
 use system_libs::{LOGICAL, SystemLib, resolve_logical};
@@ -312,13 +312,17 @@ fn typed_defines(list: &[Sourced]) -> Result<Vec<Define>, ConfigError> {
 
 /// Raw flags are checked after lookups were expanded, so a lookup that
 /// produces a bad flag is reported with the key it came from.
-fn typed_flags(list: &[Sourced]) -> Result<Vec<String>, ConfigError> {
-    let mut out = Vec::new();
-    for s in list {
-        let flag = want_str(s)?;
-        check_flag(&format!("{}.{}", s.origin, s.raw_key), flag)
-            .map_err(|e| e.in_key(&s.origin, &s.raw_key))?;
-        push_unique(&mut out, flag.to_string());
+fn typed_flags(list: &[Sourced]) -> Result<RawArgs, ConfigError> {
+    let mut out = RawArgs::default();
+    for written in list.chunk_by(Sourced::same_list) {
+        let mut args = Vec::new();
+        for s in written {
+            let flag = want_str(s)?;
+            check_flag(&format!("{}.{}", s.origin, s.raw_key), flag)
+                .map_err(|e| e.in_key(&s.origin, &s.raw_key))?;
+            args.push(flag.to_string());
+        }
+        out.add(&written[0].origin, &written[0].raw_key, args);
     }
     Ok(out)
 }
@@ -567,9 +571,8 @@ pub fn configure(
         for d in typed_defines(profile_merged.list("defines", vis))? {
             push_unique(&mut profile_settings.defines, d);
         }
-        for f in typed_flags(profile_merged.list("flags", vis))? {
-            push_unique(&mut profile_settings.flags, f);
-        }
+        let flags = typed_flags(profile_merged.list("flags", vis))?;
+        profile_settings.flags.append(&flags);
     }
 
     let mut units = Vec::new();
@@ -1009,8 +1012,11 @@ fn dependency_unit(
 /// Warns about private settings that change type layout or code generation.
 fn warn_abi(name: &str, origin: &str, private: &Settings, diags: &mut Diagnostics) {
     let hint = "make it public so consumers compile identically";
-    for f in &private.flags {
-        if ABI_FLAG_PREFIXES.iter().any(|p| f.starts_with(p))
+    let flags = private.flags.to_vec();
+    for (i, f) in flags.iter().enumerate() {
+        // Repeats are kept for the compiler; one warning each is enough.
+        if !flags[..i].contains(f)
+            && ABI_FLAG_PREFIXES.iter().any(|p| f.starts_with(p))
             && !NON_ABI_FLAGS.iter().any(|p| f.starts_with(p))
         {
             diags.warn_at(

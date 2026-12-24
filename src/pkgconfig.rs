@@ -25,7 +25,9 @@
 //! Everything is spelled GNU style (`-I`, `-D`, `-l`, `-framework`), as that is
 //! what `pkg-config` consumers expect, also when the build used an MSVC-like
 //! compiler (`/D`, `x.lib`): `pkg-config` on Windows is an accepted limitation.
-//! Flags and link flags are written as they are in the manifest.
+//! Flags and link flags are written as they are in the manifest. A field has
+//! each list of them once, whole (spec 4.3), and each directory, define and
+//! library once.
 
 use std::{collections::HashSet, path::PathBuf};
 
@@ -36,7 +38,7 @@ use crate::{
         vocab::Os,
     },
     configure::{
-        model::{Configured, Settings, UnitKind, edges, name_index},
+        model::{ArgList, Configured, RawArgs, Settings, UnitKind, edges, name_index},
         system_libs::SystemLib,
     },
     executor::path_arg,
@@ -80,12 +82,12 @@ pub fn pc_file(
     }
 
     // `-I${includedir}` is not escaped: it is the one place a variable is used.
-    let mut cflags: Vec<String> = vec!["-I${includedir}".to_string()];
-    let mut libs: Vec<String> = Vec::new();
-    let mut libs_private: Vec<String> = Vec::new();
+    let mut cflags = vec![Item::Named("-I${includedir}".to_string())];
+    let mut libs: Vec<Item> = Vec::new();
+    let mut libs_private: Vec<Item> = Vec::new();
     if lib.kind != LibraryKind::HeaderOnly {
-        libs.push("-L${libdir}".to_string());
-        libs.push(format!("-l{}", escape(&lib.output)));
+        libs.push(Item::Named("-L${libdir}".to_string()));
+        libs.push(Item::Named(format!("-l{}", escape(&lib.output))));
     }
 
     // Static and header-only libraries are linked into their consumers, so what
@@ -172,9 +174,9 @@ pub fn pc_file(
     out.push_str(&format!("Version: {}\n", c.workspace_version));
     field(&mut out, "Requires", &requires_public.join(", "));
     field(&mut out, "Requires.private", &requires_private.join(", "));
-    field(&mut out, "Cflags", &cflags.join(" "));
-    field(&mut out, "Libs", &libs.join(" "));
-    field(&mut out, "Libs.private", &libs_private.join(" "));
+    field(&mut out, "Cflags", &joined(&cflags));
+    field(&mut out, "Libs", &joined(&libs));
+    field(&mut out, "Libs.private", &joined(&libs_private));
     Ok(out)
 }
 
@@ -184,9 +186,29 @@ fn field(out: &mut String, name: &str, value: &str) {
     }
 }
 
-fn dedup(list: &mut Vec<String>) {
+/// What a field is made of. Each is written once in it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Item<'a> {
+    /// A directory, define or library, escaped.
+    Named(String),
+    /// A list of `flags` or `link_flags`, written whole.
+    Written(&'a ArgList),
+}
+
+fn dedup(list: &mut Vec<Item>) {
     let mut seen = HashSet::new();
     list.retain(|item| seen.insert(item.clone()));
+}
+
+fn joined(list: &[Item]) -> String {
+    let mut words = Vec::new();
+    for item in list {
+        match item {
+            Item::Named(word) => words.push(word.clone()),
+            Item::Written(written) => words.extend(written.args.iter().map(|a| escape(a))),
+        }
+    }
+    words.join(" ")
 }
 
 /// The prefix as the variable's value: the real prefix, with `/` as the
@@ -230,21 +252,26 @@ fn define_text(d: &Define) -> String {
 
 /// The compile words: `include` (already spelled), then the defines, then the
 /// flags.
-fn push_compile(into: &mut Vec<String>, defines: &[Define], flags: &[String], include: &[String]) {
-    into.extend(include.iter().cloned());
-    into.extend(defines.iter().map(define_text));
-    into.extend(flags.iter().map(|f| escape(f)));
+fn push_compile<'a>(
+    into: &mut Vec<Item<'a>>,
+    defines: &[Define],
+    flags: &'a RawArgs,
+    include: &[String],
+) {
+    into.extend(include.iter().cloned().map(Item::Named));
+    into.extend(defines.iter().map(|d| Item::Named(define_text(d))));
+    into.extend(flags.lists().iter().map(Item::Written));
 }
 
 /// The link words of one side: `link_flags` as written, then the system
 /// libraries.
-fn push_link(into: &mut Vec<String>, side: &Settings) {
-    into.extend(side.link_flags.iter().map(|f| escape(f)));
+fn push_link<'a>(into: &mut Vec<Item<'a>>, side: &'a Settings) {
+    into.extend(side.link_flags.lists().iter().map(Item::Written));
     for lib in &side.system {
-        into.push(match lib {
+        into.push(Item::Named(match lib {
             SystemLib::Lib(name) => format!("-l{}", escape(name)),
             SystemLib::Framework(name) => format!("-framework {}", escape(name)),
-        });
+        }));
     }
 }
 

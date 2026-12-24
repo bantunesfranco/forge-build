@@ -23,6 +23,46 @@ pub fn normalize(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// The path a depfile entry is recorded as. Inside `root` it is [`normalize`]d.
+/// Outside it the compiler's spelling is kept for the filesystem to resolve:
+/// clang writes system headers as `<gcc dir>/../../include/...`, and `x/..`
+/// cannot be removed lexically when `x` is a symlink.
+fn record_path(root: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    let rel = if p.has_root() {
+        strip_root(p, root)
+    } else {
+        Some(p.to_path_buf())
+    };
+    // `<root>/../x` starts with the root and leads out of it.
+    let inside = rel
+        .as_deref()
+        .is_some_and(|rel| !clean(rel).starts_with("..") && !symlink_before_dotdot(root, rel));
+    if inside {
+        normalize(root, raw)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Whether some `x/..` in `rel`, a path under `root`, has a symlink as `x`, so
+/// removing it lexically could name another file (`sdk/current/../x.h` with
+/// `sdk/current` pointing elsewhere). Only paths with a `..` touch the disk.
+fn symlink_before_dotdot(root: &Path, rel: &Path) -> bool {
+    let mut prefix = root.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(component) = components.next() {
+        prefix.push(component);
+        if matches!(component, Component::Normal(_))
+            && components.peek() == Some(&Component::ParentDir)
+            && fs::symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// `p` relative to `root`, if it lies inside it. On Windows the comparison
 /// ignores case and the `\\?\` prefix: MSVC writes absolute, lowercased paths,
 /// while the root is canonical.
@@ -40,6 +80,19 @@ fn strip_root(p: &Path, root: &Path) -> Option<PathBuf> {
     let rest = p.get(root.len()..)?;
     (head.eq_ignore_ascii_case(root) && rest.starts_with('\\'))
         .then(|| PathBuf::from(rest.trim_start_matches('\\')))
+}
+
+/// Whether the recorded `path` lies inside `root` or one of `dirs`, which are
+/// root-relative or absolute. The comparison is lexical, so it decides only
+/// what is shown, never what is tracked.
+pub fn lies_within(root: &Path, path: &Path, dirs: &[PathBuf]) -> bool {
+    let base = PathBuf::from(path_arg(root));
+    let full = |p: &Path| clean(&base.join(p));
+    let path = full(path);
+    strip_root(&path, root).is_some()
+        || dirs
+            .iter()
+            .any(|dir| strip_root(&path, &full(dir)).is_some())
 }
 
 fn clean(p: &Path) -> PathBuf {
@@ -61,10 +114,10 @@ fn clean(p: &Path) -> PathBuf {
     out
 }
 
-/// What a compiler writes for `-MMD` style header tracking.
+/// What a compiler writes for header tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepFormat {
-    /// A Makefile rule (gcc, clang, clang-cl with `/clang:-MMD`).
+    /// A Makefile rule (gcc, clang, clang-cl with `/clang:-MD`).
     Makefile,
     /// The JSON of MSVC's `/sourceDependencies`.
     MsvcJson,
@@ -89,7 +142,8 @@ impl DepFormat {
 }
 
 /// Every file the compiler listed for one translation unit (the source itself
-/// and the headers it included), normalized and de-duplicated, in order.
+/// and the headers it included), de-duplicated, in order. Paths inside `root`
+/// are normalized; the others stay as the compiler wrote them.
 pub fn read_headers(
     root: &Path,
     depfile: &Path,
@@ -127,7 +181,7 @@ pub fn read_headers(
             .ins
     };
     for raw in &paths {
-        let p = normalize(root, raw);
+        let p = record_path(root, raw);
         if !out.contains(&p) {
             out.push(p);
         }
@@ -225,6 +279,39 @@ mod tests {
     }
 
     #[test]
+    fn lies_within_the_root_or_one_of_the_directories() {
+        let root = abs("/proj");
+        let dirs = [PathBuf::from(abs("/dep/include")), PathBuf::from("../near")];
+        let within = |path: &str| lies_within(Path::new(&root), Path::new(path), &dirs);
+
+        assert!(within("include/a.h"));
+        assert!(within(&abs("/proj/include/a.h")));
+        assert!(within(&abs("/dep/include/sub/d.h")));
+        assert!(within(&abs("/usr/../dep/include/d.h")));
+        assert!(within("../near/n.h"));
+        assert!(within(&abs("/near/n.h")));
+
+        assert!(!within(&abs("/usr/include/stdio.h")));
+        assert!(!within(&abs("/dep/include/../other.h")));
+        assert!(!within(&abs("/dep/include-next/d.h")));
+        assert!(!within("../elsewhere/x.h"));
+    }
+
+    #[test]
+    fn lies_within_ignores_case_and_the_verbatim_prefix_on_windows() {
+        if !cfg!(windows) {
+            return;
+        }
+        let root = Path::new(r"\\?\C:\Users\Me\proj");
+        let dirs = [PathBuf::from("C:/Deps/include")];
+        let within = |path: &str| lies_within(root, Path::new(path), &dirs);
+
+        assert!(within(r"c:\users\me\proj\a.h"));
+        assert!(within(r"c:\deps\include\d.h"));
+        assert!(!within(r"c:\program files\msvc\include\vector"));
+    }
+
+    #[test]
     fn read_headers_normalizes_and_dedupes() {
         let dir = tempfile::tempdir().unwrap();
         let dep = dir.path().join("main.cpp.o.d");
@@ -241,6 +328,103 @@ mod tests {
                 PathBuf::from("include/hello.hpp")
             ]
         );
+    }
+
+    /// What `read_headers` records for a depfile listing `paths`, as written.
+    fn recorded(root: &str, paths: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let dep = dir.path().join("a.o.d");
+        fs::write(&dep, format!("a.o: {}\n", paths.join(" "))).unwrap();
+        read_headers(Path::new(root), &dep, DepFormat::Makefile)
+            .unwrap()
+            .iter()
+            .map(|p| p.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn read_headers_keeps_the_compilers_spelling_outside_the_root() {
+        let absolute = abs("/usr/lib/gcc/15/../../include/./c++/iostream");
+        // starts like a path inside the root, and leaves it
+        let leaves = abs("/proj/../sys/current/../x.h");
+        let paths = [
+            absolute.as_str(),
+            leaves.as_str(),
+            "../dep/link/../x.h",
+            "src/../../y.h",
+            "./../z.h",
+        ];
+        assert_eq!(recorded(&abs("/proj"), &paths), paths);
+    }
+
+    #[test]
+    fn read_headers_still_cleans_an_absolute_path_inside_the_root() {
+        let inside = abs("/proj/src/../include/a.h");
+        let want = Path::new("include").join("a.h");
+        assert_eq!(
+            recorded(&abs("/proj"), &[&inside]),
+            [want.to_str().unwrap()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dotdot_after_a_symlink_outside_the_root_names_the_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (root, sys) = (top.join("proj"), top.join("sys"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(sys.join("versioned/15")).unwrap();
+        fs::write(sys.join("versioned/x.h"), "").unwrap();
+        std::os::unix::fs::symlink(sys.join("versioned/15"), sys.join("current")).unwrap();
+
+        // Collapsed lexically, both would name `sys/x.h`, which does not exist.
+        let absolute = format!("{}/current/../x.h", sys.display());
+        let through_root = format!("{}/../sys/current/../x.h", root.display());
+        let got = recorded(
+            root.to_str().unwrap(),
+            &[&absolute, "../sys/current/../x.h", &through_root],
+        );
+
+        assert_eq!(got.len(), 3, "{got:?}");
+        for path in got {
+            assert_eq!(
+                root.join(&path).canonicalize().ok(),
+                Some(sys.join("versioned/x.h")),
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dotdot_after_a_symlink_inside_the_root_keeps_the_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (root, sys) = (top.join("proj"), top.join("sys"));
+        fs::create_dir_all(root.join("sdk")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(sys.join("versioned/15")).unwrap();
+        fs::write(sys.join("versioned/x.h"), "").unwrap();
+        std::os::unix::fs::symlink(sys.join("versioned/15"), root.join("sdk/current")).unwrap();
+
+        // Collapsed lexically, both would name `sdk/x.h`, which does not exist.
+        let absolute = format!("{}/sdk/current/../x.h", root.display());
+        let got = recorded(
+            root.to_str().unwrap(),
+            &[&absolute, "sdk/current/../x.h", "src/../sdk/y.h"],
+        );
+
+        assert_eq!(got[..2], [absolute.as_str(), "sdk/current/../x.h"]);
+        for path in &got[..2] {
+            assert_eq!(
+                root.join(path).canonicalize().ok(),
+                Some(sys.join("versioned/x.h")),
+                "{path}"
+            );
+        }
+        // a real directory before `..` is still cleaned
+        assert_eq!(got[2], Path::new("sdk").join("y.h").to_str().unwrap());
     }
 
     #[test]

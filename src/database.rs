@@ -5,20 +5,26 @@
 //! correctness.
 
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    ffi::OsStr,
     fs, io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Bump when the on-disk layout changes. Version 1 is converted on load; a file
-/// of any other version is ignored (full rebuild).
-pub const DB_VERSION: u32 = 2;
+/// Bump when the on-disk layout changes. Versions 1 and 2 are converted on load;
+/// a newer or unknown version is ignored (full rebuild).
+pub const DB_VERSION: u32 = 3;
 
 /// The state of one file: absent, or present with this content hash.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FileState {
     Missing,
     Present([u8; 32]),
@@ -26,6 +32,47 @@ pub enum FileState {
 
 /// File states keyed by path (project-root-relative, or absolute for external files).
 pub type Snapshot = BTreeMap<PathBuf, FileState>;
+
+/// The current state of each of a set of files, by path as spelled: what the
+/// planner compares the records with.
+pub type States<'a> = HashMap<&'a OsStr, FileState>;
+
+/// A record's inputs and the state of each, in path order.
+///
+/// Not a [`Snapshot`]: a large project's records name each system header once
+/// per compile, so a loaded database holds each path once and shares it, and
+/// loading compares no paths. It serializes as a [`Snapshot`] does.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Inputs(Vec<(Arc<Path>, FileState)>);
+
+impl Inputs {
+    pub fn iter(&self) -> impl Iterator<Item = (&Path, FileState)> {
+        self.0.iter().map(|(path, state)| (&**path, *state))
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.iter().map(|(path, _)| path)
+    }
+}
+
+impl From<Snapshot> for Inputs {
+    fn from(snapshot: Snapshot) -> Self {
+        let inputs = snapshot.into_iter();
+        Inputs(inputs.map(|(path, state)| (path.into(), state)).collect())
+    }
+}
+
+impl Serialize for Inputs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for Inputs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Snapshot::deserialize(deserializer).map(Inputs::from)
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TaskRecord {
@@ -35,7 +82,7 @@ pub struct TaskRecord {
     /// or removed) invalidates the task even if every file is unchanged.
     pub declared_inputs: Vec<PathBuf>,
     /// Declared inputs plus discovered headers, as they were when the task launched.
-    pub inputs: Snapshot,
+    pub inputs: Inputs,
     /// All outputs, as they were right after the task finished.
     pub outputs: Snapshot,
     /// The watched environment variables the task ran with; read it with
@@ -63,6 +110,30 @@ pub struct Database {
     /// share are stored once. Each is a list of set variables sorted by name,
     /// and no two are equal.
     envs: Vec<Vec<(String, String)>>,
+}
+
+/// The layout of `forge.db`: a [`Database`] whose records name their inputs by
+/// index into one table, so that a header many compiles read is written once for
+/// each state it was recorded in. Borrowed when written, owned when read.
+#[derive(Serialize, Deserialize)]
+struct DiskDatabase<'a> {
+    version: u32,
+    /// The distinct input files and states, in the order the records, sorted by
+    /// output, first name them. Only those some record names.
+    files: Vec<(Cow<'a, Path>, FileState)>,
+    tasks: BTreeMap<Cow<'a, Path>, DiskRecord<'a>>,
+    envs: Cow<'a, [Vec<(String, String)>]>,
+}
+
+/// A [`TaskRecord`] as `forge.db` holds it.
+#[derive(Serialize, Deserialize)]
+struct DiskRecord<'a> {
+    command_hash: [u8; 32],
+    declared_inputs: Cow<'a, [PathBuf]>,
+    /// Indexes into [`DiskDatabase::files`].
+    inputs: Vec<u32>,
+    outputs: Cow<'a, Snapshot>,
+    env: RecordEnv,
 }
 
 impl Default for Database {
@@ -140,9 +211,85 @@ impl Database {
         }
     }
 
-    /// Loads the database, converting a version-1 file. Anything wrong with it
-    /// (missing, corrupt, another version) yields an empty database, which
-    /// rebuilds everything.
+    /// Builds the on-disk form, with a table of just the input states the
+    /// records name now.
+    fn to_disk(&self) -> DiskDatabase<'_> {
+        let mut files = Vec::new();
+        // by the path as spelled: `Path` equality would give one record the
+        // spelling of another, such as `a/./b` for `a/b`
+        let mut indexes = HashMap::new();
+        let mut index_of = |path, state| {
+            *indexes
+                .entry((Path::as_os_str(path), state))
+                .or_insert_with(|| {
+                    files.push((Cow::Borrowed(path), state));
+                    u32::try_from(files.len() - 1).expect("fewer than 2^32 input states")
+                })
+        };
+        let tasks = self
+            .tasks
+            .iter()
+            .map(|(out, rec)| {
+                let disk = DiskRecord {
+                    command_hash: rec.command_hash,
+                    declared_inputs: Cow::Borrowed(&rec.declared_inputs),
+                    inputs: rec
+                        .inputs
+                        .0
+                        .iter()
+                        .map(|(path, state)| index_of(path, *state))
+                        .collect(),
+                    outputs: Cow::Borrowed(&rec.outputs),
+                    env: rec.env,
+                };
+                (Cow::Borrowed(out.as_path()), disk)
+            })
+            .collect();
+        DiskDatabase {
+            version: self.version,
+            files,
+            tasks,
+            envs: Cow::Borrowed(&self.envs),
+        }
+    }
+
+    /// The in-memory form of `disk`, or `None` if a record names an input that
+    /// is not in the table.
+    fn from_disk(disk: DiskDatabase) -> Option<Database> {
+        // one allocation for a path, however many of its states the table lists
+        let mut held: HashMap<&OsStr, Arc<Path>> = HashMap::new();
+        let files: Vec<(Arc<Path>, FileState)> = disk
+            .files
+            .iter()
+            .map(|(path, state)| {
+                let path = held
+                    .entry(path.as_os_str())
+                    .or_insert_with(|| Arc::from(&**path));
+                (Arc::clone(path), *state)
+            })
+            .collect();
+        let tasks = disk.tasks.into_iter().map(|(out, rec)| {
+            // the indexes were written in path order, so need no sorting
+            let inputs = rec.inputs.iter().map(|&i| files.get(i as usize).cloned());
+            let record = TaskRecord {
+                command_hash: rec.command_hash,
+                declared_inputs: rec.declared_inputs.into_owned(),
+                inputs: Inputs(inputs.collect::<Option<_>>()?),
+                outputs: rec.outputs.into_owned(),
+                env: rec.env,
+            };
+            Some((out.into_owned(), record))
+        });
+        Some(Database {
+            version: disk.version,
+            tasks: tasks.collect::<Option<_>>()?,
+            envs: disk.envs.into_owned(),
+        })
+    }
+
+    /// Loads the database, converting a version-1 or version-2 file. Anything
+    /// wrong with it (missing, corrupt, another version) yields an empty
+    /// database, which rebuilds everything.
     pub fn load_or_empty(path: &Path) -> Database {
         match fs::read(path) {
             Ok(bytes) => match decode(&bytes) {
@@ -185,7 +332,7 @@ impl Database {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let bytes = postcard::to_allocvec(self)
+        let bytes = postcard::to_allocvec(&self.to_disk())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         write_atomic(path, &bytes)?;
 
@@ -201,13 +348,15 @@ impl Database {
     }
 }
 
-/// Decodes a database file by the version it starts with. Only version 1 has a
-/// layout of its own; anything else is read as the current one, and the caller
-/// checks `version`.
+/// Decodes a database file by the version it starts with. Versions 1 and 2 have
+/// layouts of their own; anything else is read as the current one, and the
+/// caller checks `version`.
 fn decode(bytes: &[u8]) -> postcard::Result<Database> {
     match postcard::take_from_bytes::<u32>(bytes)?.0 {
         1 => postcard::from_bytes::<v1::Database>(bytes).map(Database::from),
-        _ => postcard::from_bytes(bytes),
+        2 => postcard::from_bytes::<v2::Database>(bytes).map(Database::from),
+        _ => Database::from_disk(postcard::from_bytes(bytes)?)
+            .ok_or(postcard::Error::DeserializeBadEncoding),
     }
 }
 
@@ -239,7 +388,7 @@ mod v1 {
                 let rec = super::TaskRecord {
                     command_hash: rec.command_hash,
                     declared_inputs: rec.declared_inputs,
-                    inputs: rec.inputs,
+                    inputs: rec.inputs.into(),
                     outputs: rec.outputs,
                     env: RecordEnv::Unknown,
                 };
@@ -249,6 +398,52 @@ mod v1 {
                 version: DB_VERSION,
                 tasks: tasks.collect(),
                 envs: Vec::new(),
+            }
+        }
+    }
+}
+
+/// The layout of a version-2 `forge.db`, which held each record's inputs in the
+/// record itself.
+mod v2 {
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{DB_VERSION, RecordEnv, Snapshot};
+
+    #[derive(Serialize, Deserialize)]
+    pub struct TaskRecord {
+        pub command_hash: [u8; 32],
+        pub declared_inputs: Vec<PathBuf>,
+        pub inputs: Snapshot,
+        pub outputs: Snapshot,
+        pub env: RecordEnv,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Database {
+        pub version: u32,
+        pub tasks: BTreeMap<PathBuf, TaskRecord>,
+        pub envs: Vec<Vec<(String, String)>>,
+    }
+
+    impl From<Database> for super::Database {
+        fn from(old: Database) -> Self {
+            let tasks = old.tasks.into_iter().map(|(out, rec)| {
+                let rec = super::TaskRecord {
+                    command_hash: rec.command_hash,
+                    declared_inputs: rec.declared_inputs,
+                    inputs: rec.inputs.into(),
+                    outputs: rec.outputs,
+                    env: rec.env,
+                };
+                (out, rec)
+            });
+            super::Database {
+                version: DB_VERSION,
+                tasks: tasks.collect(),
+                envs: old.envs,
             }
         }
     }
@@ -293,12 +488,56 @@ pub fn file_state(path: &Path) -> io::Result<FileState> {
 /// A file that cannot be read for any reason other than absence counts as
 /// `Missing`: it will not match any recorded state, so the task rebuilds.
 pub fn states<'a>(root: &Path, paths: impl IntoIterator<Item = &'a PathBuf>) -> Snapshot {
+    let paths: Vec<&PathBuf> = paths.into_iter().collect();
+    let states = hash_all(root, &paths);
+    paths.into_iter().cloned().zip(states).collect()
+}
+
+/// Like [`states`], keyed as the planner looks files up.
+pub fn current_states<'a>(root: &Path, paths: impl IntoIterator<Item = &'a OsStr>) -> States<'a> {
+    let paths: Vec<&OsStr> = paths.into_iter().collect();
+    let states = hash_all(root, &paths);
+    paths.into_iter().zip(states).collect()
+}
+
+/// The state of each of `paths`, in their order, hashed on every core.
+fn hash_all<P: AsRef<Path> + Sync>(root: &Path, paths: &[P]) -> Vec<FileState> {
+    /// Fewer files than this are hashed on this thread alone: starting others
+    /// would cost about what it saves.
+    const SHARED_FROM: usize = 64;
+
+    let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    if threads == 1 || paths.len() < SHARED_FROM {
+        return hash_serial(root, paths);
+    }
+    std::thread::scope(|scope| {
+        // Every thread is started before any of them is waited for.
+        let chunks: Vec<_> = paths
+            .chunks(paths.len().div_ceil(threads))
+            .map(|chunk| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || hash_serial(root, chunk))
+                    .map_err(|_| chunk)
+            })
+            .collect();
+        chunks
+            .into_iter()
+            .flat_map(|chunk| match chunk {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                // The OS refused a thread, e.g. at a container's process limit.
+                Err(chunk) => hash_serial(root, chunk),
+            })
+            .collect()
+    })
+}
+
+/// The state of each of `paths`, in their order, hashed on this thread.
+fn hash_serial<P: AsRef<Path>>(root: &Path, paths: &[P]) -> Vec<FileState> {
     paths
-        .into_iter()
-        .map(|p| {
-            let state = file_state(&root.join(p)).unwrap_or(FileState::Missing);
-            (p.clone(), state)
-        })
+        .iter()
+        .map(|p| file_state(&root.join(p)).unwrap_or(FileState::Missing))
         .collect()
 }
 
@@ -310,7 +549,7 @@ mod tests {
         TaskRecord {
             command_hash: [7; 32],
             declared_inputs: vec![PathBuf::from("a.cpp")],
-            inputs: Snapshot::from([(PathBuf::from("a.cpp"), FileState::Present([1; 32]))]),
+            inputs: Snapshot::from([(PathBuf::from("a.cpp"), FileState::Present([1; 32]))]).into(),
             outputs: Snapshot::from([(PathBuf::from("a.o"), FileState::Present([2; 32]))]),
             env: RecordEnv::None,
         }
@@ -449,7 +688,7 @@ mod tests {
         let converted = TaskRecord {
             command_hash: rec.command_hash,
             declared_inputs: rec.declared_inputs,
-            inputs: rec.inputs,
+            inputs: rec.inputs.into(),
             outputs: rec.outputs,
             env: RecordEnv::Unknown,
         };
@@ -472,6 +711,226 @@ mod tests {
         let path = dir.path().join("forge.db");
         let mut bytes = v1_file();
         bytes.truncate(bytes.len() - 1);
+        assert!(decode(&bytes).is_err());
+        fs::write(&path, bytes).unwrap();
+        assert!(Database::load_or_empty(&path).tasks.is_empty());
+    }
+
+    #[test]
+    fn a_header_many_records_share_is_stored_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let headers: Snapshot = (0..300)
+            .map(|n| {
+                let header = format!("/usr/include/c++/15/bits/header_{n:03}.h");
+                (PathBuf::from(header), FileState::Present([3; 32]))
+            })
+            .collect();
+        let mut db = Database::new();
+        for n in 0..100 {
+            let mut inputs = headers.clone();
+            inputs.insert(
+                PathBuf::from(format!("src/{n:03}.cpp")),
+                FileState::Present([4; 32]),
+            );
+            db.tasks.insert(
+                PathBuf::from(format!("build/{n:03}.o")),
+                TaskRecord {
+                    inputs: inputs.into(),
+                    ..record()
+                },
+            );
+        }
+        db.save(&path).unwrap();
+
+        // The list once; then for each record at most 2 bytes per input (there
+        // are under 2^14 table entries) and 200 bytes for all the rest,
+        // including the entry for its own source. About 100 kB, where storing
+        // the list in every record takes over 2 MB.
+        let list = postcard::to_allocvec(&headers).unwrap().len();
+        let bound = list + 100 * (301 * 2 + 200);
+        let size = fs::read(&path).unwrap().len();
+        assert!(bound < 100 * list / 10);
+        assert!(size < bound, "{size} bytes, bound {bound}");
+        assert_eq!(Database::load_or_empty(&path).tasks, db.tasks);
+    }
+
+    /// The version-2 `forge.db` for [`v2_record`] at `a.o`, written out by hand
+    /// and checked against the code that wrote version 2, so it does not depend
+    /// on the structs in [`v2`].
+    fn v2_file() -> Vec<u8> {
+        let mut bytes = vec![2, 1, 3, b'a', b'.', b'o'];
+        bytes.extend([7; 32]);
+        bytes.extend([1, 3, b'a', b'.', b'c']);
+        bytes.extend([2, 3, b'a', b'.', b'c', 1]);
+        bytes.extend([1; 32]);
+        bytes.extend([3, b'a', b'.', b'h', 0]);
+        bytes.extend([1, 3, b'a', b'.', b'o', 1]);
+        bytes.extend([2; 32]);
+        bytes.extend([2, 0]);
+        bytes.extend([1, 1, 5]);
+        bytes.extend(*b"CPATH");
+        bytes.extend([2, b'/', b'a']);
+        bytes
+    }
+
+    fn v2_record() -> v2::TaskRecord {
+        let v1 = v1_record();
+        v2::TaskRecord {
+            command_hash: v1.command_hash,
+            declared_inputs: v1.declared_inputs,
+            inputs: v1.inputs,
+            outputs: v1.outputs,
+            env: RecordEnv::Entry(0),
+        }
+    }
+
+    #[test]
+    fn a_version_2_file_is_converted_and_saved_as_version_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let env = vars(&[("CPATH", "/a")]);
+        let old = v2::Database {
+            version: 2,
+            tasks: BTreeMap::from([(PathBuf::from("a.o"), v2_record())]),
+            envs: vec![env.clone()],
+        };
+        assert_eq!(postcard::to_allocvec(&old).unwrap(), v2_file());
+        fs::write(&path, v2_file()).unwrap();
+
+        let mut db = Database::load_or_empty(&path);
+        let rec = v2_record();
+        let converted = TaskRecord {
+            command_hash: rec.command_hash,
+            declared_inputs: rec.declared_inputs,
+            inputs: rec.inputs.into(),
+            outputs: rec.outputs,
+            env: RecordEnv::Entry(0),
+        };
+        assert_eq!(db.version, DB_VERSION);
+        assert_eq!(db.envs, std::slice::from_ref(&env));
+        assert_eq!(
+            db.tasks,
+            BTreeMap::from([(PathBuf::from("a.o"), converted)])
+        );
+
+        db.save(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap()[0], 3);
+        let loaded = Database::load_or_empty(&path);
+        assert_eq!(loaded.tasks, db.tasks);
+        assert_eq!(env_of(&loaded, "a.o"), Some(env.as_slice()));
+    }
+
+    #[test]
+    fn a_cut_off_version_2_file_gives_empty_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let mut bytes = v2_file();
+        bytes.truncate(bytes.len() - 1);
+        assert!(decode(&bytes).is_err());
+        fs::write(&path, bytes).unwrap();
+        assert!(Database::load_or_empty(&path).tasks.is_empty());
+    }
+
+    /// The table of the database file at `path`.
+    fn table(path: &Path) -> Vec<(PathBuf, FileState)> {
+        let bytes = fs::read(path).unwrap();
+        let disk: DiskDatabase = postcard::from_bytes(&bytes).unwrap();
+        disk.files
+            .into_iter()
+            .map(|(file, state)| (file.into_owned(), state))
+            .collect()
+    }
+
+    #[test]
+    fn the_table_holds_each_state_in_use_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let old = (PathBuf::from("a.h"), FileState::Present([1; 32]));
+        let new = (PathBuf::from("a.h"), FileState::Present([2; 32]));
+        let gone = (PathBuf::from("b.h"), FileState::Missing);
+        let with = |inputs: &[&(PathBuf, FileState)]| TaskRecord {
+            inputs: Inputs::from(
+                inputs
+                    .iter()
+                    .map(|&file| file.clone())
+                    .collect::<Snapshot>(),
+            ),
+            ..record()
+        };
+        let mut db = Database::new();
+        // inserted out of order: the table follows the records as they sort
+        db.tasks.insert("c.o".into(), with(&[&old, &gone]));
+        db.tasks.insert("a.o".into(), with(&[&old]));
+        db.tasks.insert("b.o".into(), with(&[&new, &gone]));
+        db.save(&path).unwrap();
+
+        assert_eq!(table(&path), [old.clone(), new.clone(), gone.clone()]);
+        assert_eq!(Database::load_or_empty(&path).tasks, db.tasks);
+
+        // the last records using the old state and the missing header change
+        db.tasks.insert("a.o".into(), with(&[&new]));
+        db.tasks.insert("b.o".into(), with(&[&new]));
+        db.tasks.remove(Path::new("c.o"));
+        db.save(&path).unwrap();
+
+        assert_eq!(table(&path), [new]);
+        assert_eq!(Database::load_or_empty(&path).tasks, db.tasks);
+    }
+
+    #[test]
+    fn a_loaded_path_is_held_once_however_many_records_name_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let with = |name: &str, state: u8| {
+            let inputs = Snapshot::from([(PathBuf::from(name), FileState::Present([state; 32]))]);
+            TaskRecord {
+                inputs: inputs.into(),
+                ..record()
+            }
+        };
+        let mut db = Database::new();
+        db.tasks.insert("a.o".into(), with("sys/a.h", 1));
+        db.tasks.insert("b.o".into(), with("sys/a.h", 1));
+        // another state of it, so another entry in the table
+        db.tasks.insert("c.o".into(), with("sys/a.h", 2));
+        // equal as a `Path`, but each record keeps its own spelling
+        db.tasks.insert("d.o".into(), with("sys/./a.h", 1));
+        db.save(&path).unwrap();
+
+        let loaded = Database::load_or_empty(&path);
+        let held = |out: &str| &loaded.tasks[Path::new(out)].inputs.0[0].0;
+        assert!(Arc::ptr_eq(held("a.o"), held("b.o")));
+        assert!(Arc::ptr_eq(held("a.o"), held("c.o")));
+        assert_eq!(held("d.o").as_os_str(), "sys/./a.h");
+    }
+
+    #[test]
+    fn an_input_index_outside_the_table_gives_empty_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        let file = |inputs| {
+            let rec = record();
+            let disk = DiskDatabase {
+                version: DB_VERSION,
+                files: vec![(Cow::Borrowed(Path::new("a.h")), FileState::Missing)],
+                tasks: BTreeMap::from([(
+                    Cow::Borrowed(Path::new("a.o")),
+                    DiskRecord {
+                        command_hash: rec.command_hash,
+                        declared_inputs: Cow::Owned(rec.declared_inputs),
+                        inputs,
+                        outputs: Cow::Owned(rec.outputs),
+                        env: rec.env,
+                    },
+                )]),
+                envs: Cow::Owned(Vec::new()),
+            };
+            postcard::to_allocvec(&disk).unwrap()
+        };
+        assert!(decode(&file(vec![0])).is_ok());
+
+        let bytes = file(vec![0, 1]);
         assert!(decode(&bytes).is_err());
         fs::write(&path, bytes).unwrap();
         assert!(Database::load_or_empty(&path).tasks.is_empty());
@@ -565,6 +1024,49 @@ mod tests {
         // warned about by its version, not as unreadable
         let decoded = decode(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(decoded.version, DB_VERSION + 1);
+    }
+
+    #[test]
+    fn hashing_many_files_gives_what_hashing_each_alone_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        // enough to be shared out among threads, and not a multiple of their count
+        let paths: Vec<PathBuf> = (0..501)
+            .map(|n| {
+                let path = PathBuf::from(format!("f{n:03}"));
+                let file = dir.path().join(&path);
+                match n % 4 {
+                    0 => fs::write(&file, format!("contents {n}")).unwrap(),
+                    1 => fs::write(&file, b"").unwrap(),
+                    // a directory: there, but it cannot be read as a file
+                    2 => fs::create_dir(&file).unwrap(),
+                    _ => {} // absent
+                }
+                path
+            })
+            .collect();
+        let alone: Vec<FileState> = paths
+            .iter()
+            .map(|p| file_state(&dir.path().join(p)).unwrap_or(FileState::Missing))
+            .collect();
+        assert!(file_state(&dir.path().join("f002")).is_err());
+        assert_eq!(alone[2], FileState::Missing);
+        assert_ne!(alone[0], alone[4]);
+
+        // what a chunk gets when no thread can be started for it
+        let serial: Vec<FileState> = paths
+            .chunks(100)
+            .flat_map(|chunk| hash_serial(dir.path(), chunk))
+            .collect();
+        assert_eq!(serial, alone);
+
+        let expected: Snapshot = paths.iter().cloned().zip(alone.clone()).collect();
+        assert_eq!(states(dir.path(), &paths), expected);
+
+        let current = current_states(dir.path(), paths.iter().map(|p| p.as_os_str()));
+        assert_eq!(current.len(), paths.len());
+        for (path, state) in paths.iter().zip(alone) {
+            assert_eq!(current[path.as_os_str()], state, "{}", path.display());
+        }
     }
 
     #[test]

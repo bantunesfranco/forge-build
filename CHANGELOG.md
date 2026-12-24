@@ -17,7 +17,14 @@
 ### Changed
 
 - CI runs everything for macOS in one job, and the release builds both macOS archives in one job, so each needs one macOS runner. A new `CI result` check passes when every job succeeds; a macOS job cancelled because no runner was available only warns, and one that fails fails it. CI also lints the workflow files with actionlint.
-- `forge.db` is now version 2 and records the watched values. Upgrading rebuilds nothing: the first build records the current values as the baseline, and saves `forge.db` even when nothing ran. A forge older than this one cannot read the new file and rebuilds everything.
+- System and dependency headers are now tracked for gcc, clang, Apple clang and `clang-cl`, which compile with `-MD` (`/clang:-MD`) instead of `-MMD`. Before, an edit to such a header, including a dependency's header passed with `-isystem` or `/external:I`, rebuilt nothing. Because the command changed, the first build after upgrading rebuilds those compiles once. `cl` already tracked these headers, and its builds rebuild nothing. `dev/test_examples.py` checks a dependency header edit against the real compilers in CI.
+- The `headers:` line of `forge explain` lists only the headers in the project directory or in an include directory of the compile. Standard and system headers are tracked but not listed, and a rebuild reason still names one that changed.
+- `forge.db` is now version 3: it records the watched values, and holds each distinct header state once, in a table that the records share. Versions 1 and 2 still load, and converting them rebuilds nothing by itself. The first build records the current watched values as the baseline, and saves `forge.db` even when nothing ran. A forge older than this one cannot read the new file and rebuilds everything.
+- A build with nothing to do hashes the tracked files in parallel, and checks records with hashed lookups that share one copy of each header path. Tracking every system header keeps a no-op build of a 1,000-compile project as fast as before.
+
+### Fixed
+
+- Repeated entries in `flags` and `link_flags` are no longer dropped one by one, which split value-taking flags like `-isystem /a -isystem /b` into `-isystem /a /b`. Each list, as one key of one table writes it or as `pkg-config` or CMake answers for a dependency, is now kept whole, and a command takes it once however many ways it reaches it: the `link_flags` of `[workspace]` are on a link line once, not once per lib. Two lists with the same entries both count. This also applies to the `.pc` files of `forge install` and to `forge explain`. `remove.flags` and `remove.link_flags` still remove a value wherever it appears. A command that changes because of this runs again on the first build after upgrading.
 
 ## 0.3.0
 

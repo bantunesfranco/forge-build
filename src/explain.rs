@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -11,13 +12,14 @@ use crate::{
     config::{key::Visibility, schema::DepSource, types::DepKind},
     configure::{
         merge::Sourced,
-        model::{Configured, TestUnit, Unit, UnitKind},
+        model::{Configured, TestUnit, Unit, UnitKind, effective, test_effective},
         options::OptionSource,
         root_relative,
         system_libs::SystemLib,
     },
     deps::local::alias_note,
     executor::Executor,
+    flags::raw_flags,
     graph::{Graph, GraphError, TaskId, TaskKind},
     headers,
     project::{BuildTargetKind, Project},
@@ -85,8 +87,78 @@ pub fn explain(
     graph: &Graph,
     plan: &BuildPlan,
     target: Option<&Path>,
+    project: &Project,
+    cwd: &Path,
+) -> Result<String, ExplainError> {
+    let dirs_of = |target| include_dirs(project, target);
+    explain_in(graph, plan, target, &project.root, cwd, &dirs_of)
+}
+
+/// Every include directory that the sources of the target at this index of
+/// `Project::targets` compile with: those of `include`, and those that raw
+/// `flags` name (see [`flag_include_dirs`]). Each is also given as the filesystem resolves it, because gcc writes the
+/// resolved path of a header found through a symlinked system directory when
+/// that is shorter.
+fn include_dirs(project: &Project, target: usize) -> Vec<PathBuf> {
+    let c = &project.configured;
+    let target = &project.targets[target];
+    let (compile, own) = match &target.test {
+        Some(test) => (test_effective(c, &c.tests[test.index]).compile, true),
+        None => {
+            let own = !matches!(c.units[target.unit].kind, UnitKind::Dep(_));
+            (effective(c, target.unit).compile, own)
+        }
+    };
+    let flags = raw_flags(c, &compile, own);
+    let written = compile
+        .include
+        .into_iter()
+        .map(|include| include.path)
+        .chain(flag_include_dirs(&flags, project.uses_msvc()));
+    let mut dirs = Vec::new();
+    for dir in written {
+        if let Ok(resolved) = fs::canonicalize(project.root.join(&dir)) {
+            dirs.push(resolved);
+        }
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// The directories that raw compile flags add to the header search path, as
+/// written: joined to the option (`-Idir`) or as the next flag (`-I`, `dir`).
+/// `msvc` selects the options of `cl` and `clang-cl`.
+fn flag_include_dirs(flags: &[String], msvc: bool) -> Vec<PathBuf> {
+    let options: &[&str] = if msvc {
+        // `cl` takes `-` for `/`; `/imsvc` is clang-cl's.
+        &["/I", "-I", "/external:I", "-external:I", "/imsvc", "-imsvc"]
+    } else {
+        &["-I", "-isystem", "-iquote", "-idirafter"]
+    };
+    let mut dirs = Vec::new();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let Some(joined) = options.iter().find_map(|o| flag.strip_prefix(o)) else {
+            continue;
+        };
+        let dir = if joined.is_empty() {
+            flags.next().map(String::as_str)
+        } else {
+            Some(joined)
+        };
+        dirs.extend(dir.map(PathBuf::from));
+    }
+    dirs
+}
+
+/// [`explain`], with what it needs from the project.
+fn explain_in(
+    graph: &Graph,
+    plan: &BuildPlan,
+    target: Option<&Path>,
     root: &Path,
     cwd: &Path,
+    dirs_of: &dyn Fn(usize) -> Vec<PathBuf>,
 ) -> Result<String, ExplainError> {
     match target {
         None => Ok(summary(graph, plan)),
@@ -101,7 +173,7 @@ pub fn explain(
                         .collect(),
                     units: Vec::new(),
                 })?;
-            Ok(detail(graph, plan, id))
+            Ok(detail(graph, plan, id, root, dirs_of))
         }
     }
 }
@@ -143,7 +215,8 @@ pub fn explain_arg(
                 .position(|t| t.outputs[0] == program.output)
                 .expect("the table's graph links every program");
             text.push('\n');
-            text.push_str(&detail(&graph, &plan, id));
+            let dirs_of = |target| include_dirs(project, target);
+            text.push_str(&detail(&graph, &plan, id, &project.root, &dirs_of));
         }
         return Ok(text);
     }
@@ -163,7 +236,7 @@ pub fn explain_arg(
         text.push('\n');
     }
     let plan = prepare(&graph, project, exec);
-    match explain(&graph, &plan, path.as_deref(), &project.root, cwd) {
+    match explain(&graph, &plan, path.as_deref(), project, cwd) {
         Ok(detail) => {
             text.push_str(&detail);
             if arg.is_none() {
@@ -598,14 +671,28 @@ fn from_exports(out: &mut String, project: &Project, exported: Vec<usize>) {
     let c = &project.configured;
     let mut lines: Vec<String> = Vec::new();
     let mut seen: HashSet<(&str, String)> = HashSet::new();
+    // A list of `flags` reaches the command once, so it is shown once.
+    let mut lists: HashSet<(&str, &str, Vec<String>)> = HashSet::new();
     for dep_index in exported {
         let dep = &c.units[dep_index];
         for key in ["defines", "include", "flags"] {
-            for item in dep.merged.list(key, Visibility::Public) {
-                let text = item_text(project, dep, key, item);
-                if seen.insert((key, text.clone())) {
-                    let label = format!("{}: {text}", dep.name);
-                    lines.push(origin_line(&label, item));
+            let items = dep.merged.list(key, Visibility::Public);
+            for written in items.chunk_by(Sourced::same_list) {
+                let texts: Vec<String> = written
+                    .iter()
+                    .map(|item| item_text(project, dep, key, item))
+                    .collect();
+                if key == "flags"
+                    && !lists.insert((&written[0].origin, &written[0].raw_key, texts.clone()))
+                {
+                    continue;
+                }
+                for (item, text) in written.iter().zip(texts) {
+                    // A define or directory is named once.
+                    if key == "flags" || seen.insert((key, text.clone())) {
+                        let label = format!("{}: {text}", dep.name);
+                        lines.push(origin_line(&label, item));
+                    }
                 }
             }
         }
@@ -618,7 +705,7 @@ fn from_exports(out: &mut String, project: &Project, exported: Vec<usize>) {
                 .chain(p.extra.defines.iter().map(|d| ("defines", d.to_string())))
                 .chain(p.extra.flags.iter().map(|f| ("flags", f.clone())));
             for (key, text) in found {
-                if seen.insert((key, text.clone())) {
+                if key == "flags" || seen.insert((key, text.clone())) {
                     let label = format!("{}: {text}", dep.name);
                     lines.push(format!("{label:<24} found ({key})"));
                 }
@@ -659,7 +746,13 @@ fn list(paths: impl Iterator<Item = impl AsRef<Path>>) -> String {
         .join(", ")
 }
 
-fn detail(graph: &Graph, plan: &BuildPlan, id: TaskId) -> String {
+fn detail(
+    graph: &Graph,
+    plan: &BuildPlan,
+    id: TaskId,
+    root: &Path,
+    dirs_of: &dyn Fn(usize) -> Vec<PathBuf>,
+) -> String {
     let task = &graph.tasks[id];
     let kind = match task.kind {
         TaskKind::Compile => "compile",
@@ -686,12 +779,17 @@ fn detail(graph: &Graph, plan: &BuildPlan, id: TaskId) -> String {
     if !task.implicit_inputs.is_empty() {
         writeln!(out, "  implicit: {}", list(task.implicit_inputs.iter())).unwrap();
     }
-    // headers found by the compiler last time, if the task has a record
+    // Headers found by the compiler last time, if the task has a record: those
+    // in the project or in an include directory of the compile. Standard and
+    // system headers are tracked like them but not listed.
     if let Some(rec) = plan.db.tasks.get(&task.outputs[0]) {
-        let extra: Vec<&PathBuf> = rec
+        let dirs = dirs_of(task.target);
+        let extra: Vec<&Path> = rec
             .inputs
-            .keys()
-            .filter(|p| !rec.declared_inputs.contains(p))
+            .paths()
+            .filter(|&p| {
+                !rec.declared_inputs.iter().any(|d| d == p) && headers::lies_within(root, p, &dirs)
+            })
             .collect();
         if !extra.is_empty() {
             writeln!(out, "  headers:  {}", list(extra.into_iter())).unwrap();
@@ -764,6 +862,41 @@ mod tests {
         }
     }
 
+    /// `explain` of the graph above, run at `/proj` with no include directories.
+    fn explained(plan: &BuildPlan, target: Option<&str>) -> Result<String, ExplainError> {
+        let root = Path::new("/proj");
+        let target = target.map(Path::new);
+        explain_in(&graph(), plan, target, root, root, &|_| Vec::new())
+    }
+
+    #[test]
+    fn raw_flags_name_include_directories_joined_or_apart() {
+        let dirs = |flags: &str, msvc| {
+            let flags: Vec<String> = flags.split(' ').map(str::to_string).collect();
+            flag_include_dirs(&flags, msvc)
+        };
+        let want = |list: &str| list.split(' ').map(p).collect::<Vec<_>>();
+
+        assert_eq!(
+            dirs(
+                "-Ia -I b -isystem c -isystemd -iquote e -iquotef -idirafter g -idirafterh",
+                false
+            ),
+            want("a b c d e f g h")
+        );
+        assert_eq!(
+            dirs(
+                "/Ia /I b -Ic -I d /external:Ie /external:I f -external:Ig /imsvch /imsvc i -imsvcj",
+                true
+            ),
+            want("a b c d e f g h i j")
+        );
+        // Each family has its own spellings; other flags, and an option with
+        // nothing after it, name no directory.
+        assert!(dirs("/Ia /external:Ib -O2 -include x.h -DI -I", false).is_empty());
+        assert!(dirs("-isystem a /external:W0 /Zi /DI /I", true).is_empty());
+    }
+
     #[test]
     fn target_may_be_given_in_any_form() {
         let g = graph();
@@ -794,15 +927,7 @@ mod tests {
 
     #[test]
     fn unknown_target_lists_the_valid_ones() {
-        let e = explain(
-            &graph(),
-            &plan(&[]),
-            Some(Path::new("nope")),
-            Path::new("/proj"),
-            Path::new("/proj"),
-        )
-        .unwrap_err()
-        .to_string();
+        let e = explained(&plan(&[]), Some("nope")).unwrap_err().to_string();
         assert!(e.contains("nope") && e.contains("build/debug/app"), "{e}");
     }
 
@@ -812,7 +937,7 @@ mod tests {
             (0, DirtyReason::InputChanged(p("include/a.hpp"))),
             (1, DirtyReason::InputRebuilt(p("build/debug/obj/a.o"))),
         ]);
-        let text = explain(&graph(), &pl, None, Path::new("/proj"), Path::new("/proj")).unwrap();
+        let text = explained(&pl, None).unwrap();
         assert!(
             text.contains("build/debug/obj/a.o: rebuild: include/a.hpp changed"),
             "{text}"
@@ -828,14 +953,7 @@ mod tests {
 
     #[test]
     fn clean_summary_says_nothing_to_do() {
-        let text = explain(
-            &graph(),
-            &plan(&[]),
-            None,
-            Path::new("/proj"),
-            Path::new("/proj"),
-        )
-        .unwrap();
+        let text = explained(&plan(&[]), None).unwrap();
         assert!(
             text.contains("build/debug/app: up to date") && text.contains("Nothing to do."),
             "{text}"
@@ -845,14 +963,7 @@ mod tests {
     #[test]
     fn detail_shows_status_inputs_outputs_and_command() {
         let pl = plan(&[(0, DirtyReason::OutputMissing(p("build/debug/obj/a.o")))]);
-        let text = explain(
-            &graph(),
-            &pl,
-            Some(Path::new("build/debug/obj/a.o")),
-            Path::new("/proj"),
-            Path::new("/proj"),
-        )
-        .unwrap();
+        let text = explained(&pl, Some("build/debug/obj/a.o")).unwrap();
         for want in [
             "[compile C++]",
             "status:   rebuild",
