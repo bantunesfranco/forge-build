@@ -318,7 +318,7 @@ fn typed_flags(list: &[Sourced]) -> Result<Vec<String>, ConfigError> {
         let flag = want_str(s)?;
         check_flag(&format!("{}.{}", s.origin, s.raw_key), flag)
             .map_err(|e| e.in_key(&s.origin, &s.raw_key))?;
-        push_unique(&mut out, flag.to_string());
+        out.push(flag.to_string());
     }
     Ok(out)
 }
@@ -567,9 +567,8 @@ pub fn configure(
         for d in typed_defines(profile_merged.list("defines", vis))? {
             push_unique(&mut profile_settings.defines, d);
         }
-        for f in typed_flags(profile_merged.list("flags", vis))? {
-            push_unique(&mut profile_settings.flags, f);
-        }
+        let flags = typed_flags(profile_merged.list("flags", vis))?;
+        profile_settings.flags.extend(flags);
     }
 
     let mut units = Vec::new();
@@ -1009,8 +1008,10 @@ fn dependency_unit(
 /// Warns about private settings that change type layout or code generation.
 fn warn_abi(name: &str, origin: &str, private: &Settings, diags: &mut Diagnostics) {
     let hint = "make it public so consumers compile identically";
-    for f in &private.flags {
-        if ABI_FLAG_PREFIXES.iter().any(|p| f.starts_with(p))
+    for (i, f) in private.flags.iter().enumerate() {
+        // Repeats are kept for the compiler; one warning each is enough.
+        if !private.flags[..i].contains(f)
+            && ABI_FLAG_PREFIXES.iter().any(|p| f.starts_with(p))
             && !NON_ABI_FLAGS.iter().any(|p| f.starts_with(p))
         {
             diags.warn_at(

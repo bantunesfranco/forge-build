@@ -311,7 +311,7 @@ pub fn raw_flags(c: &Configured, compile: &Settings, own: bool) -> Vec<String> {
     } else {
         c.profile_settings.flags.clone()
     };
-    push_unique(&mut flags, compile.flags.iter().cloned());
+    flags.extend_from_slice(&compile.flags);
     flags
 }
 
@@ -578,9 +578,7 @@ pub fn profile_args(c: &Configured, _lang: Lang) -> Vec<String> {
     let mut defines = Vec::new();
     push_unique(&mut defines, profile_defines(c));
     args.extend(defines.iter().map(|d| define_arg(msvc, d)));
-    let mut flags = Vec::new();
-    push_unique(&mut flags, c.profile_settings.flags.iter().cloned());
-    args.extend(flags);
+    args.extend(c.profile_settings.flags.iter().cloned());
     args
 }
 

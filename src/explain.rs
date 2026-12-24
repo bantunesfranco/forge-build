@@ -676,7 +676,8 @@ fn from_exports(out: &mut String, project: &Project, exported: Vec<usize>) {
         for key in ["defines", "include", "flags"] {
             for item in dep.merged.list(key, Visibility::Public) {
                 let text = item_text(project, dep, key, item);
-                if seen.insert((key, text.clone())) {
+                // Every flag is passed on; a define or directory is named once.
+                if key == "flags" || seen.insert((key, text.clone())) {
                     let label = format!("{}: {text}", dep.name);
                     lines.push(origin_line(&label, item));
                 }
@@ -691,7 +692,7 @@ fn from_exports(out: &mut String, project: &Project, exported: Vec<usize>) {
                 .chain(p.extra.defines.iter().map(|d| ("defines", d.to_string())))
                 .chain(p.extra.flags.iter().map(|f| ("flags", f.clone())));
             for (key, text) in found {
-                if seen.insert((key, text.clone())) {
+                if key == "flags" || seen.insert((key, text.clone())) {
                     let label = format!("{}: {text}", dep.name);
                     lines.push(format!("{label:<24} found ({key})"));
                 }

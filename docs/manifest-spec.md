@@ -141,8 +141,16 @@ Inside each layer, keys are resolved in this order:
 
 Then:
 
-- **Lists append** in layer order, then in condition order, with duplicates
-  removed (first occurrence wins).
+- **Lists append** in layer order, then in condition order. Lists that name
+  things (`include`, `defines`, `system`, `deps`, `sources`, ...) drop
+  duplicates (first occurrence wins).
+- **Argument lists** (`flags`, `link_flags`, and a test's `args`) are
+  concatenated in the same order and keep every entry, repeats included, because
+  a flag may take the next entry as its value (`-isystem`, `dir`). The same
+  holds where the public `flags` and `link_flags` of dependencies are added:
+  each dependency contributes its list once, whole. The `link_flags` of
+  `workspace` and of a profile are part of every `lib` and `bin`, so a link line
+  has them once for each of these that it takes in.
 - **Scalars** (`warnings`, `opt`, ...): the last matching value wins. Across
   layers this means **target > profile > workspace**. Within a layer, more
   specific conditions beat less specific ones.
@@ -156,7 +164,9 @@ Rare, but needed when inheriting from `workspace` or a profile:
 remove.defines = ["NOMINMAX"]      # same visibility/condition suffixes allowed
 ```
 
-`remove.*` is applied after merging. In a target's own table it may only remove
+`remove.*` is applied after merging. It works entry by entry, and removes a
+value from `flags` or `link_flags` wherever it appears: removing `-isystem`
+removes every `-isystem`. In a target's own table it may only remove
 values that are present, and removing a non-existent value is an error. In
 `workspace` or a profile, a removal applies to every target, so a target that
 does not have the value is skipped instead.
@@ -475,8 +485,8 @@ library itself links, and not the finished archive or shared library. A shared
 library exports only its public symbols, so its internal functions would be out
 of reach through it. The objects are the ones the library is built from, so
 nothing is compiled twice. The library's link inputs and the test's own `deps`
-are merged and deduplicated like a `bin`'s, so a dependency reached both ways
-is linked once.
+are merged like a `bin`'s, so a dependency reached both ways is linked once
+(`link_flags` are combined as in 4.3).
 
 - A scoped test that lists its own library in `deps` is an error.
 - If another dependency of the test links the tested library (for example a
@@ -591,8 +601,9 @@ A feature with no matching option is an always-on bundle:
 defines.public.macos = ["GL_SILENCE_DEPRECATION"]
 ```
 
-If several targets or dependencies list the same feature, its values are merged
-once (duplicates removed per 4.3).
+A target or dependency takes the values of a feature it lists once. Where the
+same feature also reaches a target through a dependency that lists it, the lists
+are combined as in 4.3, so its `flags` and `link_flags` appear once from each.
 
 ### 7.3 `when` guards
 

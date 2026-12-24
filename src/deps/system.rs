@@ -460,9 +460,7 @@ pub fn to_prepared(
     for define in &found.defines {
         push_unique(&mut prepared.extra.defines, define.clone());
     }
-    for flag in &found.cflags {
-        push_unique(&mut prepared.extra.flags, flag.clone());
-    }
+    prepared.extra.flags.extend_from_slice(&found.cflags);
     for lib in &found.libs {
         push_unique(&mut prepared.libs, lib.clone());
         push_unique(&mut prepared.extra.system, SystemLib::Lib(lib.clone()));
@@ -492,7 +490,7 @@ pub fn to_prepared(
                 &mut prepared.extra.system,
                 SystemLib::Framework(name.clone()),
             ),
-            None => push_unique(&mut prepared.extra.link_flags, flag.clone()),
+            None => prepared.extra.link_flags.push(flag.clone()),
         }
     }
     prepared
@@ -668,12 +666,10 @@ pub fn prepare_system_with(
     for define in &prepared.extra.defines {
         push_unique(&mut public.defines, define.clone());
     }
-    for flag in &prepared.extra.flags {
-        push_unique(&mut public.flags, flag.clone());
-    }
-    for flag in &prepared.extra.link_flags {
-        push_unique(&mut public.link_flags, flag.clone());
-    }
+    public.flags.extend_from_slice(&prepared.extra.flags);
+    public
+        .link_flags
+        .extend_from_slice(&prepared.extra.link_flags);
     for lib in &prepared.extra.system {
         push_unique(&mut public.system, lib.clone());
     }
@@ -1308,6 +1304,27 @@ mod tests {
         assert_eq!(msvc.extra.link_flags, ["/LIBPATH:/opt/lib"]);
         assert_eq!(diags.items.len(), 3);
         assert!(diags.items.iter().all(|(_, m)| m.contains("`dep`")));
+    }
+
+    #[test]
+    fn every_option_a_probe_answers_is_kept_in_order() {
+        let found = split_flags(
+            "-fx -fy -fx -Wl,-weak_library -Wl,a -Wl,-weak_library -Wl,b -L/opt/lib -L/opt/lib",
+        );
+        let mut diags = Diagnostics::default();
+        let p = to_prepared(&found, false, false, "dep", &mut diags);
+        assert_eq!(p.extra.flags, ["-fx", "-fy", "-fx"]);
+        // A library directory is a place, so it is named once.
+        assert_eq!(
+            p.extra.link_flags,
+            [
+                "-L/opt/lib",
+                "-Wl,-weak_library",
+                "-Wl,a",
+                "-Wl,-weak_library",
+                "-Wl,b"
+            ]
+        );
     }
 
     #[test]

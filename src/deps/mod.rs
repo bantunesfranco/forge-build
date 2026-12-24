@@ -356,11 +356,9 @@ fn prepare_cmake(
             public.include.push(dir.clone());
         }
     }
-    for flag in &prepared.extra.link_flags {
-        if !public.link_flags.contains(flag) {
-            public.link_flags.push(flag.clone());
-        }
-    }
+    public
+        .link_flags
+        .extend_from_slice(&prepared.extra.link_flags);
     for lib in &prepared.extra.system {
         if !public.system.contains(lib) {
             public.system.push(lib.clone());

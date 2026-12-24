@@ -22,6 +22,10 @@
 - `forge.db` is now version 3: it records the watched values, and holds each distinct header state once, in a table that the records share. Versions 1 and 2 still load, and converting them rebuilds nothing by itself. The first build records the current watched values as the baseline, and saves `forge.db` even when nothing ran. A forge older than this one cannot read the new file and rebuilds everything.
 - A build with nothing to do hashes the tracked files in parallel, and checks records with hashed lookups that share one copy of each header path. Tracking every system header keeps a no-op build of a 1,000-compile project as fast as before.
 
+### Fixed
+
+- Repeated entries in `flags` and `link_flags` are no longer dropped, which split value-taking flags like `-isystem /a -isystem /b` into `-isystem /a /b`. The lists are now concatenated in merge order with every entry kept, also in the flags found for `system` and `cmake` dependencies, in the `.pc` files of `forge install` and in `forge explain`. `remove.flags` and `remove.link_flags` still remove a value wherever it appears. A command that now keeps a repeat differs from before, so the first build after upgrading runs it again. The `link_flags` of `[workspace]` and of a profile reach a link line once for each lib and bin in it.
+
 ## 0.3.0
 
 Third test release. Adds `forge test`, `forge install`, early cutoff, a dependency cache and build logs. Manifests written for 0.2.0 keep working, except that `test` is now reserved in `lib` tables (see Changed).

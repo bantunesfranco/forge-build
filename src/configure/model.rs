@@ -296,7 +296,8 @@ fn push_unique<T: PartialEq + Clone>(into: &mut Vec<T>, items: &[T]) {
     }
 }
 
-/// Appends the compile side of `from` to `into`, first occurrence winning.
+/// Appends the compile side of `from` to `into`. A define or include directory
+/// already there is skipped; raw `flags` are all kept, in order.
 fn append_compile(into: &mut Settings, from: &Settings) {
     push_unique(&mut into.defines, &from.defines);
     for inc in &from.include {
@@ -304,7 +305,7 @@ fn append_compile(into: &mut Settings, from: &Settings) {
             into.include.push(inc.clone());
         }
     }
-    push_unique(&mut into.flags, &from.flags);
+    into.flags.extend_from_slice(&from.flags);
 }
 
 /// Adds the public interface of `unit` and of its public dependencies, transitively.
@@ -461,7 +462,7 @@ pub fn effective(c: &Configured, unit: usize) -> Effective {
         }
         for side in [&reached.private, &reached.public] {
             push_unique(&mut link_system, &side.system);
-            push_unique(&mut link_flags, &side.link_flags);
+            link_flags.extend_from_slice(&side.link_flags);
         }
     }
 
@@ -544,7 +545,7 @@ pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
     let mut link_flags = Vec::new();
     for side in &sides {
         push_unique(&mut link_system, &side.system);
-        push_unique(&mut link_flags, &side.link_flags);
+        link_flags.extend_from_slice(&side.link_flags);
     }
     for &u in &reach {
         let reached = &c.units[u];
@@ -553,7 +554,7 @@ pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
         }
         for side in [&reached.private, &reached.public] {
             push_unique(&mut link_system, &side.system);
-            push_unique(&mut link_flags, &side.link_flags);
+            link_flags.extend_from_slice(&side.link_flags);
         }
     }
 

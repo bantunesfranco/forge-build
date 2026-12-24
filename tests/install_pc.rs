@@ -153,6 +153,40 @@ flags.public = ["-fno-exceptions"]
     );
 }
 
+/// A word of `flags` or `link_flags` may be the value of the one before it, so
+/// none of them is left out; a define or a library named twice is written once.
+#[test]
+fn raw_flags_are_all_written_in_order() {
+    let text = pc(
+        r#"
+[lib.engine]
+kind = "shared"
+sources = ["s.cpp"]
+deps.public = ["vec"]
+defines.public = ["SAME"]
+flags.public = ["-isystem", "/a", "-isystem", "/b"]
+link_flags.public = ["-Xlinker", "-z", "-Xlinker", "now"]
+system.public = ["math"]
+[lib.vec]
+sources = ["s.cpp"]
+defines.public = ["SAME"]
+flags.public = ["-isystem", "/c"]
+"#,
+        "x86_64-linux",
+        "engine",
+    );
+    assert!(
+        text.contains(
+            "Cflags: -I${includedir} -DSAME -DENGINE_SHARED -isystem /a -isystem /b -isystem /c\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Libs: -L${libdir} -lengine -Xlinker -z -Xlinker now -lm\n"),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_file_is_named_and_filed_by_the_output_name() {
     let f = fixture(

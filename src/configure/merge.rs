@@ -15,6 +15,11 @@ use crate::config::{
 };
 use crate::configure::lookup::{Alias, LookupCtx, expand};
 
+/// The lists whose entries are arguments handed to a program as written. Each
+/// entry counts, in merge order, repeats included: a flag may take the next
+/// entry as its value (`-isystem`, `dir`). Every other list is a set.
+const ARGUMENT_LISTS: [&str; 3] = ["args", "flags", "link_flags"];
+
 /// One table taking part in the merge, with the alias that applies to it.
 pub struct Layer<'a> {
     pub table: &'a Table,
@@ -156,8 +161,9 @@ fn add_list(
         .or_default();
     for item in items {
         let sourced = sourced(table, entry, item, ctx)?;
-        // A repeated argument is meant (`--data x --other x`); every other list is a set.
-        if entry.key.name == "args" || !list.iter().any(|s| s.value == sourced.value) {
+        if ARGUMENT_LISTS.contains(&entry.key.name.as_str())
+            || !list.iter().any(|s| s.value == sourced.value)
+        {
             list.push(sourced);
         }
     }
@@ -209,20 +215,26 @@ fn apply_remove(
             other => other.to_string(),
         };
         let list = merged.lists.entry((name.clone(), vis)).or_default();
-        let at = list.iter().position(|s| s.value == want);
-        if let Some(at) = at {
-            list.remove(at);
+        let before = list.len();
+        // A test's `args` loses one occurrence; a flag goes wherever it is.
+        if name == "args" {
+            if let Some(at) = list.iter().position(|s| s.value == want) {
+                list.remove(at);
+            }
+        } else {
+            list.retain(|s| s.value != want);
         }
+        let found = list.len() < before;
         if shared {
             merged.shared_removals.push(SharedRemoval {
                 origin: table.origin.clone(),
                 raw_key: entry.raw_key.clone(),
                 value: shown,
-                removed: at.is_some(),
+                removed: found,
             });
             continue;
         }
-        if at.is_none() {
+        if !found {
             return Err(ConfigError::at_key(
                 &table.origin,
                 &entry.raw_key,
@@ -462,6 +474,17 @@ mod tests {
         let m = merged_on(&[&lib], linux_clang());
         assert_eq!(strs(m.list("defines", Private)), ["A"]);
         assert_eq!(strs(m.list("defines", Public)), ["A"]);
+    }
+
+    #[test]
+    fn raw_flags_keep_every_entry() {
+        let ws = table("workspace", &[("flags", r#"["-Wall", "-I", "a"]"#)]);
+        let lib = table("lib.a", &[("flags", r#"["-I", "b", "-Wall"]"#)]);
+        let m = merged_on(&[&ws, &lib], linux_clang());
+        assert_eq!(
+            strs(m.list("flags", Private)),
+            ["-Wall", "-I", "a", "-I", "b", "-Wall"]
+        );
     }
 
     #[test]
