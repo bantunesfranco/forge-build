@@ -7,6 +7,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -27,6 +28,10 @@ pub enum FileState {
 
 /// File states keyed by path (project-root-relative, or absolute for external files).
 pub type Snapshot = BTreeMap<PathBuf, FileState>;
+
+/// The current state of each of a set of files, by path as spelled: what the
+/// planner compares the records with.
+pub type States<'a> = HashMap<&'a OsStr, FileState>;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TaskRecord {
@@ -434,11 +439,20 @@ pub fn file_state(path: &Path) -> io::Result<FileState> {
 pub fn states<'a>(root: &Path, paths: impl IntoIterator<Item = &'a PathBuf>) -> Snapshot {
     paths
         .into_iter()
-        .map(|p| {
-            let state = file_state(&root.join(p)).unwrap_or(FileState::Missing);
-            (p.clone(), state)
-        })
+        .map(|p| (p.clone(), state_or_missing(root, p.as_os_str())))
         .collect()
+}
+
+/// Like [`states`], keyed as the planner looks files up.
+pub fn current_states<'a>(root: &Path, paths: impl IntoIterator<Item = &'a OsStr>) -> States<'a> {
+    paths
+        .into_iter()
+        .map(|p| (p, state_or_missing(root, p)))
+        .collect()
+}
+
+fn state_or_missing(root: &Path, path: &OsStr) -> FileState {
+    file_state(&root.join(path)).unwrap_or(FileState::Missing)
 }
 
 #[cfg(test)]

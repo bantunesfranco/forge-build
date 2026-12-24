@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -363,13 +364,14 @@ fn rebuilt_inputs_unchanged(
     let Some(rec) = db.tasks.get(&task.outputs[0]) else {
         return false;
     };
-    let paths: BTreeSet<&PathBuf> = task
+    let paths: HashSet<&OsStr> = task
         .outputs
         .iter()
         .chain(task.all_inputs())
         .chain(rec.inputs.keys())
+        .map(|p| p.as_os_str())
         .collect();
-    let snap = database::states(root, paths);
+    let snap = database::current_states(root, paths);
     planner::record_reason(task, rec, &snap, command_hash, db.env_of(rec), watched).is_none()
 }
 
@@ -822,8 +824,11 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
         }
     }
 
-    let snapshot = database::states(&project.root, planner::tracked_paths(graph, &db).iter());
-    let dirty = planner::plan(graph, &snapshot, &db, &hashes, &watched);
+    let dirty = {
+        let tracked = planner::tracked_paths(graph, &db);
+        let current = database::current_states(&project.root, tracked);
+        planner::plan(graph, &current, &db, &hashes, &watched)
+    };
 
     BuildPlan {
         db,
