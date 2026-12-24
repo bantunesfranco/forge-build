@@ -1,9 +1,9 @@
 name: Release
 
 # A `v*` tag builds Forge for every platform, publishes the crate to
-# crates.io, then publishes a GitHub Release with the archives attached. A tag
-# with a pre-release suffix (`v0.2.0-rc.1`) and every 0.x version are
-# GitHub pre-releases.
+# crates.io, then publishes a GitHub Release with the archives attached and a
+# build provenance attestation for each of them. A tag with a pre-release
+# suffix (`v0.2.0-rc.1`) and every 0.x version are GitHub pre-releases.
 #
 # crates.io accepts this workflow through Trusted Publishing: the tag-only
 # `crates-io` job trades GitHub's OIDC token for a short-lived crates.io
@@ -139,9 +139,9 @@ jobs:
       - name: Check the package
         run: cargo publish --locked --dry-run
 
-  # Tags only, and the only job that may ask for an OIDC token. It runs in the
-  # `release` environment, which the crate's trusted publisher on crates.io
-  # can require.
+  # Tags only. It and `publish` are the only jobs that may ask for an OIDC
+  # token, and neither runs for pull requests. This one runs in the `release`
+  # environment, which the crate's trusted publisher on crates.io can require.
   crates-io:
     name: Publish to crates.io
     needs: [build, crate]
@@ -192,6 +192,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # To sign the build provenance attestation and store it. Tags only: no
+      # job that builds pull-request code may hold these.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
 
@@ -213,6 +217,14 @@ jobs:
             echo "::error::CHANGELOG.md has no section for $version"
             exit 1
           fi
+
+      # Lets `gh attestation verify` check that this workflow built an archive.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
 
       - name: Create the release
         env:

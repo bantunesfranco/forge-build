@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Release archives have a build provenance attestation, made by the release workflow. Verify a download with `gh attestation verify <archive> --repo bantunesfranco/forge-build`, next to its `.sha256` file.
+
 ### Changed
 
 - CI runs everything for macOS in one job, and the release builds both macOS archives in one job, so each needs one macOS runner. A new `CI result` check passes when every job succeeds; a macOS job cancelled because no runner was available only warns, and one that fails fails it. CI also lints the workflow files with actionlint.
