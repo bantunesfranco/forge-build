@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -88,25 +89,30 @@ pub fn explain(
     project: &Project,
     cwd: &Path,
 ) -> Result<String, ExplainError> {
-    let dependency_dirs = |target| dependency_includes(project, target);
-    explain_in(graph, plan, target, &project.root, cwd, &dependency_dirs)
+    let dirs_of = |target| include_dirs(project, target);
+    explain_in(graph, plan, target, &project.root, cwd, &dirs_of)
 }
 
-/// The dependency include directories (`-isystem`, `/external:I`) that the
-/// sources of the target at this index of `Project::targets` compile with.
-fn dependency_includes(project: &Project, target: usize) -> Vec<PathBuf> {
+/// Every include directory (`-I` and `-isystem`, `/I` and `/external:I`) that
+/// the sources of the target at this index of `Project::targets` compile with.
+/// Each is also given as the filesystem resolves it, because gcc writes the
+/// resolved path of a header found through a symlinked system directory when
+/// that is shorter.
+fn include_dirs(project: &Project, target: usize) -> Vec<PathBuf> {
     let c = &project.configured;
     let target = &project.targets[target];
     let compile = match &target.test {
         Some(test) => test_effective(c, &c.tests[test.index]).compile,
         None => effective(c, target.unit).compile,
     };
-    compile
-        .include
-        .into_iter()
-        .filter(|i| i.system)
-        .map(|i| i.path)
-        .collect()
+    let mut dirs = Vec::new();
+    for include in compile.include {
+        if let Ok(resolved) = fs::canonicalize(project.root.join(&include.path)) {
+            dirs.push(resolved);
+        }
+        dirs.push(include.path);
+    }
+    dirs
 }
 
 /// [`explain`], with what it needs from the project.
@@ -116,7 +122,7 @@ fn explain_in(
     target: Option<&Path>,
     root: &Path,
     cwd: &Path,
-    dependency_dirs: &dyn Fn(usize) -> Vec<PathBuf>,
+    dirs_of: &dyn Fn(usize) -> Vec<PathBuf>,
 ) -> Result<String, ExplainError> {
     match target {
         None => Ok(summary(graph, plan)),
@@ -131,7 +137,7 @@ fn explain_in(
                         .collect(),
                     units: Vec::new(),
                 })?;
-            Ok(detail(graph, plan, id, root, dependency_dirs))
+            Ok(detail(graph, plan, id, root, dirs_of))
         }
     }
 }
@@ -173,8 +179,8 @@ pub fn explain_arg(
                 .position(|t| t.outputs[0] == program.output)
                 .expect("the table's graph links every program");
             text.push('\n');
-            let dependency_dirs = |target| dependency_includes(project, target);
-            text.push_str(&detail(&graph, &plan, id, &project.root, &dependency_dirs));
+            let dirs_of = |target| include_dirs(project, target);
+            text.push_str(&detail(&graph, &plan, id, &project.root, &dirs_of));
         }
         return Ok(text);
     }
@@ -695,7 +701,7 @@ fn detail(
     plan: &BuildPlan,
     id: TaskId,
     root: &Path,
-    dependency_dirs: &dyn Fn(usize) -> Vec<PathBuf>,
+    dirs_of: &dyn Fn(usize) -> Vec<PathBuf>,
 ) -> String {
     let task = &graph.tasks[id];
     let kind = match task.kind {
@@ -723,11 +729,11 @@ fn detail(
     if !task.implicit_inputs.is_empty() {
         writeln!(out, "  implicit: {}", list(task.implicit_inputs.iter())).unwrap();
     }
-    // Headers found by the compiler last time, if the task has a record: the
-    // project's and the dependencies'. Standard and system headers are
-    // tracked like them but not listed.
+    // Headers found by the compiler last time, if the task has a record: those
+    // in the project or in an include directory of the compile. Standard and
+    // system headers are tracked like them but not listed.
     if let Some(rec) = plan.db.tasks.get(&task.outputs[0]) {
-        let dirs = dependency_dirs(task.target);
+        let dirs = dirs_of(task.target);
         let extra: Vec<&PathBuf> = rec
             .inputs
             .keys()
@@ -804,7 +810,7 @@ mod tests {
         }
     }
 
-    /// `explain` of the graph above, run at `/proj` with no dependencies.
+    /// `explain` of the graph above, run at `/proj` with no include directories.
     fn explained(plan: &BuildPlan, target: Option<&str>) -> Result<String, ExplainError> {
         let root = Path::new("/proj");
         let target = target.map(Path::new);

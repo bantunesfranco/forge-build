@@ -208,7 +208,13 @@ fn explain_lists_project_and_dependency_headers_only() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "").unwrap();
     };
-    for rel in ["dep/include/d.h", "dep/include/e.h", "sys/s.h", "sys/t.h"] {
+    for rel in [
+        "dep/include/d.h",
+        "dep/include/e.h",
+        "own/o.h",
+        "sys/s.h",
+        "sys/t.h",
+    ] {
         write(rel);
     }
     std::fs::create_dir_all(top.join("dep/include/sub")).unwrap();
@@ -227,7 +233,7 @@ include.public = ["include"]
 
 [bin.app]
 sources = ["src/main.cpp"]
-include = ["include"]
+include = ["include", "{out}/own"]
 deps = ["d"]
 
 [bin.tool]
@@ -248,6 +254,8 @@ deps = ["d"]
     let dep_dotdot = format!("{out}/dep/include/sub/../e.h");
     let escapes = format!("{out}/dep/include/../../sys/t.h");
     let system = format!("{out}/sys/s.h");
+    // Outside the root and passed with `-I`: not a system header either.
+    let own = format!("{out}/own/o.h");
     let exec = ListingClang(vec![
         (
             "src/main.cpp",
@@ -256,6 +264,7 @@ deps = ["d"]
                 dep.clone(),
                 dep_dotdot.clone(),
                 escapes,
+                own.clone(),
                 system.clone(),
             ],
         ),
@@ -279,7 +288,7 @@ deps = ["d"]
             .find(|l| l.starts_with("  headers:"))
             .map(str::to_string)
     };
-    let listed = format!("  headers:  {dep}, {dep_dotdot}, include/a.h");
+    let listed = format!("  headers:  {dep}, {dep_dotdot}, {own}, include/a.h");
 
     let app = detail("src/main.cpp");
     assert!(app.contains("status:   up to date"), "{app}");
@@ -297,6 +306,53 @@ deps = ["d"]
         "{app}"
     );
     assert_eq!(headers(&app), Some(listed), "{app}");
+}
+
+/// gcc writes the resolved path of a header it finds through a symlinked
+/// system include directory, when that is shorter.
+#[cfg(unix)]
+#[test]
+fn explain_lists_a_header_recorded_through_a_symlinked_include_directory() {
+    let outside = tempfile::tempdir().unwrap();
+    let top = outside.path().canonicalize().unwrap();
+    let out = slashes(path_arg(&top));
+    std::fs::create_dir_all(top.join("real")).unwrap();
+    std::fs::create_dir_all(top.join("dep")).unwrap();
+    std::fs::write(top.join("real/r.h"), "").unwrap();
+    std::os::unix::fs::symlink(top.join("real"), top.join("dep/include")).unwrap();
+
+    let f = Fixture::new(&format!(
+        r#"
+[workspace]
+name = "t"
+version = "0.1.0"
+cxx = "20"
+
+[dependency.d]
+path = "{out}/dep"
+kind = "header-only"
+include.public = ["include"]
+
+[bin.app]
+sources = ["src/main.cpp"]
+deps = ["d"]
+"#
+    ));
+    f.touch("src/main.cpp");
+    let resolved = format!("{out}/real/r.h");
+    let exec = ListingClang(vec![("src/main.cpp", vec![resolved.clone()])]);
+    let inv = Invocation {
+        target: Some("x86_64-linux".to_string()),
+        ..f.invocation()
+    };
+    let project = f.load_with(&inv, &exec).unwrap();
+    let graph = Graph::from_project(&project).unwrap();
+    build(&project, &graph, &exec, jobs(1)).unwrap();
+
+    let source = Some(Path::new("src/main.cpp"));
+    let text = explain_arg(&project, source, &f.root, &exec).unwrap();
+    let listed = format!("  headers:  {resolved}");
+    assert!(text.lines().any(|l| l == listed), "{text}");
 }
 
 // ---- explain <unit>: the merged configuration with value origins ----
