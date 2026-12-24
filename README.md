@@ -558,15 +558,16 @@ the first reason that applies:
 | `<path> changed` | A source, a header, or a linked library differs from what was recorded. |
 
 **Compiler identity.** Forge asks each compiler and the archiver what it is
-(`--version`, or `cl /Bv`) and keeps the answer in `build/tools.db`, so a build with
-nothing to do starts none of them. It asks again when the program that the name
-resolves to changes (another file, size or modification time), when a clang
-configuration file changes, or, on macOS, when the selected Xcode, `DEVELOPER_DIR` or
-`TOOLCHAINS` changes. `forge clean --all` (or deleting `build/tools.db`) forces a
-re-check; `forge clean` without `--all` keeps the file. Some changes are not seen and
-need that re-check: a `gcc` upgraded behind a launcher that stays the same (a `ccache`
-link, a shell script), and a new clang configuration file in a system or user
-configuration directory.
+(`--version`, or `cl /Bv`) and keeps the answer in `build/tools.db`, so that a build
+with nothing to do need not start them. It asks again when the program that the name
+resolves to changes (another file, size or modification time), when the programs of
+that name further along `PATH` change, when a clang configuration file changes, or, on
+macOS, when the selected Xcode, `DEVELOPER_DIR` or `TOOLCHAINS` changes. Scripts
+(`#!`) and `ccache`, `sccache`, `distcc`, `icecc` and `buildcache` can run another
+compiler unseen, so they are asked on every build. `forge clean --all` (or deleting
+`build/tools.db`) forces a re-check; `forge clean` without `--all` keeps the file. A
+new clang configuration file in a system or user configuration directory is not
+noticed until then.
 
 **Content, not timestamps.** Files are compared by BLAKE3 hash of their bytes, so
 touching a file does nothing and a restored older file is noticed.
