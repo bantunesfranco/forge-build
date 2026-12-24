@@ -557,6 +557,17 @@ the first reason that applies:
 | `list of inputs changed` | A source was added or removed. |
 | `<path> changed` | A source, a header, or a linked library differs from what was recorded. |
 
+**Compiler identity.** Forge asks each compiler and the archiver what it is
+(`--version`, or `cl /Bv`) and keeps the answer in `build/tools.db`, so a build with
+nothing to do starts none of them. It asks again when the program that the name
+resolves to changes (another file, size or modification time), when a clang
+configuration file changes, or, on macOS, when the selected Xcode, `DEVELOPER_DIR` or
+`TOOLCHAINS` changes. `forge clean --all` (or deleting `build/tools.db`) forces a
+re-check; `forge clean` without `--all` keeps the file. Some changes are not seen and
+need that re-check: a `gcc` upgraded behind a launcher that stays the same (a `ccache`
+link, a shell script), and a new clang configuration file in a system or user
+configuration directory.
+
 **Content, not timestamps.** Files are compared by BLAKE3 hash of their bytes, so
 touching a file does nothing and a restored older file is noticed.
 
@@ -617,6 +628,7 @@ build/<profile>/forge.db                 records, header states and watched vari
 build/<profile>/deps.db                  cached probes and CMake builds of dependencies
 build/<profile>/logs/<UTC time>/         build.log, timings.tsv, deps/, test.log; newest 5
 build/<profile>/compile_commands.json    compilation database for editors
+build/tools.db                           cached compiler and archiver versions
 build/compile_commands.json              copy of the one written last
 build/options.toml                       cached --opt values (host builds)
 build/<arch>-<os>/options.toml           cached --opt values (--target builds)
