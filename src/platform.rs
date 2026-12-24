@@ -1,9 +1,12 @@
 //! Host detection, `--target` parsing, concrete compiler classification,
 //! impossible-combination checks and toolchain-program loading (spec 4.2, 11.1).
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 
 use crate::{
     config::{
@@ -215,6 +218,23 @@ pub struct UserToolchain {
     /// the `pkg-config` of a cross build looks for packages. A relative path is
     /// taken from the directory of the file that names it.
     pub sysroot: Option<PathBuf>,
+    /// Further environment variables that change what the tools do.
+    #[serde(deserialize_with = "variable_names")]
+    pub env: Option<Vec<String>>,
+}
+
+fn variable_names<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Vec<String>>, D::Error> {
+    let names = Vec::<String>::deserialize(de)?;
+    if let Some(bad) = names
+        .iter()
+        .find(|n| n.is_empty() || n.contains(['=', '\0']))
+    {
+        return Err(D::Error::custom(format!(
+            "toolchain.env: `{}` is not a variable name (it must not be empty or contain `=` or NUL)",
+            bad.escape_debug()
+        )));
+    }
+    Ok(Some(names))
 }
 
 impl UserToolchain {
@@ -268,6 +288,8 @@ pub struct Toolchains {
     pub pkg_config: Option<String>,
     /// Absolute.
     pub sysroot: Option<PathBuf>,
+    /// The `env` names of both toolchain files, sorted, each once.
+    pub env: Vec<String>,
 }
 
 impl Toolchains {
@@ -303,6 +325,7 @@ pub fn cross_compile_warning(
 }
 
 /// Precedence per field: explicit file > environment > user file > default.
+/// The `env` lists of the two files are added together.
 fn pick_toolchains(
     explicit: Option<UserToolchain>,
     env: &dyn Fn(&str) -> Option<String>,
@@ -325,6 +348,14 @@ fn pick_toolchains(
         ar: explicit.ar.or_else(|| env("AR")).or(user.ar),
         pkg_config: explicit.pkg_config.or(user.pkg_config),
         sysroot: explicit.sysroot.or(user.sysroot),
+        env: explicit
+            .env
+            .into_iter()
+            .chain(user.env)
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -596,6 +627,66 @@ mod tests {
         std::fs::write(&path, "[toolchain]\nlinker = \"x\"\n").unwrap();
         let err = read_toolchain_file(&path).unwrap_err().to_string();
         assert!(err.contains("bad.toml") && err.contains("linker"), "{err}");
+    }
+
+    #[test]
+    fn toolchain_env_names_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("toolchain.toml");
+        std::fs::write(
+            &path,
+            "[toolchain]\nenv = [\"EMCC_CFLAGS\", \"MY_WRAPPER_MODE\"]\n",
+        )
+        .unwrap();
+        let t = read_toolchain_file(&path).unwrap();
+        assert_eq!(
+            t.env,
+            Some(vec![
+                "EMCC_CFLAGS".to_string(),
+                "MY_WRAPPER_MODE".to_string()
+            ])
+        );
+        std::fs::write(&path, "[toolchain]\nc = \"cc\"\n").unwrap();
+        assert_eq!(read_toolchain_file(&path).unwrap().env, None);
+    }
+
+    #[test]
+    fn env_is_the_union_of_the_file_and_the_user_file() {
+        let with = |env: &[&str]| UserToolchain {
+            env: Some(env.iter().map(|n| n.to_string()).collect()),
+            ..UserToolchain::default()
+        };
+        let t = pick_toolchains(Some(with(&["B", "A", "B"])), &|_| None, with(&["C", "A"]));
+        assert_eq!(t.env, ["A", "B", "C"]);
+        let t = pick_toolchains(None, &|_| None, with(&["Z", "Y"]));
+        assert_eq!(t.env, ["Y", "Z"]);
+        let t = pick_toolchains(None, &|_| None, UserToolchain::default());
+        assert!(t.env.is_empty());
+    }
+
+    #[test]
+    fn env_entries_that_are_not_variable_names_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("toolchain.toml");
+        for (written, named) in [
+            ("\"\"", "``"),
+            ("\"A=B\"", "`A=B`"),
+            ("\"A\\u0000B\"", "`A\\0B`"),
+        ] {
+            let text = format!("[toolchain]\nenv = [\"OK\", {written}]\n");
+            std::fs::write(&path, text).unwrap();
+            let err = read_toolchain_file(&path).unwrap_err().to_string();
+            assert!(
+                err.contains("toolchain.toml")
+                    && err.contains("line 2")
+                    && err.contains("toolchain.env")
+                    && err.contains(named),
+                "{written}: {err}"
+            );
+        }
+        std::fs::write(&path, "[toolchain]\nenv = \"CPATH\"\n").unwrap();
+        let err = read_toolchain_file(&path).unwrap_err().to_string();
+        assert!(err.contains("env = \"CPATH\""), "{err}");
     }
 
     struct Fake(io::Result<(i32, &'static str, &'static str)>);
