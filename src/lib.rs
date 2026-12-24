@@ -22,6 +22,7 @@ pub mod graph;
 pub mod headers;
 pub mod init;
 pub mod install;
+pub mod interrupt;
 pub mod lang;
 pub mod pkgconfig;
 pub mod planner;
