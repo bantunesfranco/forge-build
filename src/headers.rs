@@ -30,7 +30,8 @@ pub fn normalize(root: &Path, raw: &str) -> PathBuf {
 fn record_path(root: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     let inside = if p.has_root() {
-        strip_root(p, root).is_some()
+        // `<root>/../x` starts with the root and leads out of it.
+        strip_root(p, root).is_some_and(|rel| !clean(&rel).starts_with(".."))
     } else {
         !clean(p).starts_with("..")
     };
@@ -323,8 +324,11 @@ mod tests {
     #[test]
     fn read_headers_keeps_the_compilers_spelling_outside_the_root() {
         let absolute = abs("/usr/lib/gcc/15/../../include/./c++/iostream");
+        // starts like a path inside the root, and leaves it
+        let leaves = abs("/proj/../sys/current/../x.h");
         let paths = [
             absolute.as_str(),
+            leaves.as_str(),
             "../dep/link/../x.h",
             "src/../../y.h",
             "./../z.h",
@@ -355,12 +359,13 @@ mod tests {
 
         // Collapsed lexically, both would name `sys/x.h`, which does not exist.
         let absolute = format!("{}/current/../x.h", sys.display());
+        let through_root = format!("{}/../sys/current/../x.h", root.display());
         let got = recorded(
             root.to_str().unwrap(),
-            &[&absolute, "../sys/current/../x.h"],
+            &[&absolute, "../sys/current/../x.h", &through_root],
         );
 
-        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got.len(), 3, "{got:?}");
         for path in got {
             assert_eq!(
                 root.join(&path).canonicalize().ok(),
