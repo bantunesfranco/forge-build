@@ -299,14 +299,20 @@ fn compile_args_for(
         }
     }
 
+    args.extend(raw_flags(c, compile, own));
+    Ok(args)
+}
+
+/// The manifest's `flags` as a compile gets them. A dependency (`own` is false)
+/// does not have the profile's among its settings, so they are added here.
+pub fn raw_flags(c: &Configured, compile: &Settings, own: bool) -> Vec<String> {
     let mut flags: Vec<String> = if own {
         Vec::new()
     } else {
         c.profile_settings.flags.clone()
     };
     push_unique(&mut flags, compile.flags.iter().cloned());
-    args.extend(flags);
-    Ok(args)
+    flags
 }
 
 /// Whether the unit's objects are compiled `-fPIC`: everything linked into a

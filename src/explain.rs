@@ -19,6 +19,7 @@ use crate::{
     },
     deps::local::alias_note,
     executor::Executor,
+    flags::raw_flags,
     graph::{Graph, GraphError, TaskId, TaskKind},
     headers,
     project::{BuildTargetKind, Project},
@@ -93,24 +94,59 @@ pub fn explain(
     explain_in(graph, plan, target, &project.root, cwd, &dirs_of)
 }
 
-/// Every include directory (`-I` and `-isystem`, `/I` and `/external:I`) that
-/// the sources of the target at this index of `Project::targets` compile with.
-/// Each is also given as the filesystem resolves it, because gcc writes the
+/// Every include directory that the sources of the target at this index of
+/// `Project::targets` compile with: those of `include`, and those that raw
+/// `flags` name (see [`flag_include_dirs`]). Each is also given as the filesystem resolves it, because gcc writes the
 /// resolved path of a header found through a symlinked system directory when
 /// that is shorter.
 fn include_dirs(project: &Project, target: usize) -> Vec<PathBuf> {
     let c = &project.configured;
     let target = &project.targets[target];
-    let compile = match &target.test {
-        Some(test) => test_effective(c, &c.tests[test.index]).compile,
-        None => effective(c, target.unit).compile,
+    let (compile, own) = match &target.test {
+        Some(test) => (test_effective(c, &c.tests[test.index]).compile, true),
+        None => {
+            let own = !matches!(c.units[target.unit].kind, UnitKind::Dep(_));
+            (effective(c, target.unit).compile, own)
+        }
     };
+    let flags = raw_flags(c, &compile, own);
+    let written = compile
+        .include
+        .into_iter()
+        .map(|include| include.path)
+        .chain(flag_include_dirs(&flags, project.uses_msvc()));
     let mut dirs = Vec::new();
-    for include in compile.include {
-        if let Ok(resolved) = fs::canonicalize(project.root.join(&include.path)) {
+    for dir in written {
+        if let Ok(resolved) = fs::canonicalize(project.root.join(&dir)) {
             dirs.push(resolved);
         }
-        dirs.push(include.path);
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// The directories that raw compile flags add to the header search path, as
+/// written: joined to the option (`-Idir`) or as the next flag (`-I`, `dir`).
+/// `msvc` selects the options of `cl` and `clang-cl`.
+fn flag_include_dirs(flags: &[String], msvc: bool) -> Vec<PathBuf> {
+    let options: &[&str] = if msvc {
+        // `cl` takes `-` for `/`; `/imsvc` is clang-cl's.
+        &["/I", "-I", "/external:I", "-external:I", "/imsvc", "-imsvc"]
+    } else {
+        &["-I", "-isystem", "-iquote", "-idirafter"]
+    };
+    let mut dirs = Vec::new();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let Some(joined) = options.iter().find_map(|o| flag.strip_prefix(o)) else {
+            continue;
+        };
+        let dir = if joined.is_empty() {
+            flags.next().map(String::as_str)
+        } else {
+            Some(joined)
+        };
+        dirs.extend(dir.map(PathBuf::from));
     }
     dirs
 }
@@ -817,6 +853,34 @@ mod tests {
         let root = Path::new("/proj");
         let target = target.map(Path::new);
         explain_in(&graph(), plan, target, root, root, &|_| Vec::new())
+    }
+
+    #[test]
+    fn raw_flags_name_include_directories_joined_or_apart() {
+        let dirs = |flags: &str, msvc| {
+            let flags: Vec<String> = flags.split(' ').map(str::to_string).collect();
+            flag_include_dirs(&flags, msvc)
+        };
+        let want = |list: &str| list.split(' ').map(p).collect::<Vec<_>>();
+
+        assert_eq!(
+            dirs(
+                "-Ia -I b -isystem c -isystemd -iquote e -iquotef -idirafter g -idirafterh",
+                false
+            ),
+            want("a b c d e f g h")
+        );
+        assert_eq!(
+            dirs(
+                "/Ia /I b -Ic -I d /external:Ie /external:I f -external:Ig /imsvch /imsvc i -imsvcj",
+                true
+            ),
+            want("a b c d e f g h i j")
+        );
+        // Each family has its own spellings; other flags, and an option with
+        // nothing after it, name no directory.
+        assert!(dirs("/Ia /external:Ib -O2 -include x.h -DI -I", false).is_empty());
+        assert!(dirs("-isystem a /external:W0 /Zi /DI /I", true).is_empty());
     }
 
     #[test]

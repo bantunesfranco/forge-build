@@ -308,6 +308,75 @@ deps = ["d"]
     assert_eq!(headers(&app), Some(listed), "{app}");
 }
 
+#[test]
+fn explain_lists_headers_from_include_directories_in_raw_flags() {
+    let outside = tempfile::tempdir().unwrap();
+    let top = outside.path().canonicalize().unwrap();
+    let out = slashes(path_arg(&top));
+    // The project and `top` are both in the temporary directory.
+    let near = format!("../{}", top.file_name().unwrap().to_str().unwrap());
+    let dirs = ["joined", "apart", "quoted", "after", "test", "sys"];
+    let [joined, apart, quoted, after, test, system] = dirs.map(|dir| {
+        std::fs::create_dir_all(top.join(dir)).unwrap();
+        std::fs::write(top.join(dir).join("h.h"), "").unwrap();
+        format!("{out}/{dir}/h.h")
+    });
+
+    let f = Fixture::new(&format!(
+        r#"
+[workspace]
+name = "t"
+version = "0.1.0"
+cxx = "20"
+
+[bin.app]
+sources = ["src/main.cpp"]
+flags = ["-I{near}/joined", "-isystem", "{out}/apart", "-iquote{near}/quoted", "-idirafter", "{out}/after"]
+
+[test.unit]
+sources = ["tests/unit.cpp"]
+flags = ["-I", "{near}/test", "-isystem{out}/apart"]
+"#
+    ));
+    for source in ["src/main.cpp", "tests/unit.cpp"] {
+        f.touch(source);
+    }
+    let all = vec![
+        joined.clone(),
+        apart.clone(),
+        quoted.clone(),
+        after.clone(),
+        test.clone(),
+        system,
+    ];
+    let exec = ListingClang(vec![("src/main.cpp", all.clone()), ("tests/unit.cpp", all)]);
+    let inv = Invocation {
+        target: Some("x86_64-linux".to_string()),
+        ..f.invocation()
+    };
+    let project = f.load_with(&inv, &exec).unwrap();
+    let graph = Graph::with_tests(&project).unwrap();
+    build(&project, &graph, &exec, jobs(1)).unwrap();
+
+    let headers = |source: &str| {
+        let text = explain_arg(&project, Some(Path::new(source)), &f.root, &exec).unwrap();
+        let text = slashes(text);
+        text.lines()
+            .find_map(|l| l.strip_prefix("  headers:  "))
+            .unwrap_or_else(|| panic!("no headers line: {text}"))
+            .to_string()
+    };
+    let listed = |mut paths: Vec<String>| {
+        paths.sort();
+        paths.join(", ")
+    };
+    assert_eq!(
+        headers("src/main.cpp"),
+        listed(vec![joined, apart.clone(), quoted, after])
+    );
+    assert_eq!(headers("tests/unit.cpp"), listed(vec![apart, test]));
+}
+
 /// gcc writes the resolved path of a header it finds through a symlinked
 /// system include directory, when that is shorter.
 #[cfg(unix)]
