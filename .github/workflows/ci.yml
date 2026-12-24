@@ -40,6 +40,19 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # The workflow files themselves: expressions, job graph, action inputs, and
+  # the shell of `run` steps (actionlint runs ShellCheck on them).
+  actionlint:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: actionlint
+        uses: docker://rhysd/actionlint:latest
+        with:
+          args: -color
+
   # Clippy and the Rust tests on Linux and Windows (macOS is the `macos` job).
   # Platform code differs per OS (`cfg(windows)`, path handling), and the
   # tests that drive a real compiler, CMake or git run against the default
@@ -299,7 +312,7 @@ jobs:
   # available) only warns. A macOS job that ran and failed fails this one.
   result:
     name: CI result
-    needs: [lint, rust, macos, examples, wine, coverage]
+    needs: [lint, actionlint, rust, macos, examples, wine, coverage]
     if: always()
     runs-on: ubuntu-latest
     steps:
