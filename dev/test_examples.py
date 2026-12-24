@@ -904,29 +904,29 @@ def test_watched_environment(temp_root: Path) -> None:
     project = write_cutoff_project(root)
     expected = ["area = 12, perimeter = 14"]
 
-    # `cl` and `clang-cl` read INCLUDE, every other compiler CPATH. Without CC,
-    # forge uses `cl` on Windows.
-    compiler = os.environ.get("CC") or ("cl" if sys.platform == "win32" else "cc")
-    msvc_like = Path(compiler).stem.lower() in ("cl", "clang-cl")
-    variable = "INCLUDE" if msvc_like else "CPATH"
-
-    # Add an empty directory to whatever the variable holds: the headers found
-    # stay the same (MSVC needs the INCLUDE of its developer prompt).
+    # `cl` watches INCLUDE, gcc and clang CPATH (some drivers both), and CC and
+    # the toolchain files decide which one forge picks, so change both. An empty
+    # directory finds no other header. INCLUDE keeps its value, which MSVC
+    # needs from its developer prompt.
     empty = root / "empty-include"
     empty.mkdir()
     original = dict(os.environ)
     changed = dict(original)
-    changed[variable] = os.pathsep.join(
-        filter(None, [original.get(variable), str(empty)])
+    changed["CPATH"] = str(empty)
+    changed["INCLUDE"] = os.pathsep.join(
+        filter(None, [original.get("INCLUDE"), str(empty)])
     )
 
     def expect_recompile(env: dict[str, str], step: str) -> None:
         output = build(project, env=env).stdout
         compiled = progress_lines(output, "Compiling")
-        reasons = output.count(f"reason: {variable} changed (was ")
+        reasons = sum(
+            output.count(f"reason: {name} changed (was ")
+            for name in ("CPATH", "INCLUDE")
+        )
         if len(compiled) != 3 or reasons != 3:
             raise IntegrationTestFailure(
-                f"{step}: expected 3 compiles, each because {variable} changed, "
+                f"{step}: expected 3 compiles, each because CPATH or INCLUDE changed, "
                 f"got {len(compiled)} compiles and {reasons} such reasons:\n{output}"
             )
         run_program(project, "cutoff", "debug", expected)
@@ -940,9 +940,9 @@ def test_watched_environment(temp_root: Path) -> None:
     run_program(project, "cutoff", "debug", expected)
     expect_up_to_date(original, "a second build")
 
-    expect_recompile(changed, f"a build with {variable} changed")
-    expect_up_to_date(changed, f"a second build with the changed {variable}")
-    expect_recompile(original, f"a build with {variable} restored")
+    expect_recompile(changed, "a build with CPATH and INCLUDE changed")
+    expect_up_to_date(changed, "a second build with the changed values")
+    expect_recompile(original, "a build with CPATH and INCLUDE restored")
 
     print("[PASS] watched-environment")
 
