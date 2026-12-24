@@ -17,7 +17,9 @@
 ### Changed
 
 - CI runs everything for macOS in one job, and the release builds both macOS archives in one job, so each needs one macOS runner. A new `CI result` check passes when every job succeeds; a macOS job cancelled because no runner was available only warns, and one that fails fails it. CI also lints the workflow files with actionlint.
-- `forge.db` is now version 2 and records the watched values. Upgrading rebuilds nothing: the first build records the current values as the baseline, and saves `forge.db` even when nothing ran. A forge older than this one cannot read the new file and rebuilds everything.
+- System and dependency headers are now tracked for gcc, clang, Apple clang and `clang-cl`, which compile with `-MD` (`/clang:-MD`) instead of `-MMD`. Before, an edit to such a header, including a dependency's header passed with `-isystem` or `/external:I`, rebuilt nothing. Because the command changed, the first build after upgrading rebuilds those compiles once. `cl` already tracked these headers, and its builds rebuild nothing. `dev/test_examples.py` checks a dependency header edit against the real compilers in CI.
+- The `headers:` line of `forge explain` lists only the headers in the project directory or in an include directory of the compile. Standard and system headers are tracked but not listed, and a rebuild reason still names one that changed.
+- `forge.db` is now version 3: it records the watched values, and holds each distinct header state once, in a table that the records share. Versions 1 and 2 still load, and converting them rebuilds nothing by itself. The first build records the current watched values as the baseline, and saves `forge.db` even when nothing ran. A forge older than this one cannot read the new file and rebuilds everything.
 
 ## 0.3.0
 

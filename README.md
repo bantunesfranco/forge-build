@@ -570,10 +570,12 @@ Windows, `-Wl,--no-insert-timestamp` for MinGW `gcc` links, and `ZERO_AR_DATE=1`
 archives and links targeting macOS. Debug builds are cut off less often: debug info can
 embed source checksums, so an edited comment changes the object.
 
-**Headers.** Compiles write a dependency file: `-MMD -MF` for gcc and clang,
-`/clang:-MMD` for `clang-cl` and `/sourceDependencies` (JSON) for `cl`. After a
+**Headers.** Compiles write a dependency file: `-MD -MF` for gcc and clang,
+`/clang:-MD` for `clang-cl` and `/sourceDependencies` (JSON) for `cl`. After a
 successful compile it is parsed and the header list is stored with the task, so
-editing a header rebuilds exactly the files that include it.
+editing a header rebuilds exactly the files that include it. System and dependency
+headers are tracked too. The `headers:` line of `forge explain` lists only those
+in the project directory or in an include directory of the compile.
 
 **Archives.** A static library's archive is deleted before it is archived again, so
 a removed or renamed source never stays in it.
@@ -592,7 +594,7 @@ and are left to the linker.
 - Inputs are hashed before a task launches, so an edit during a compile is seen next time.
 - A source or header modified after a task launched is not recorded, so it is rebuilt.
 - A missing, corrupt or wrong-version database means a full rebuild, with a warning
-  (a `forge.db` of the previous version is converted instead).
+  (a `forge.db` of an earlier version is converted instead).
 - The database is written to a temporary file and renamed, so an interrupted write
   cannot corrupt it.
 
@@ -611,7 +613,7 @@ build/<profile>/test/<program>           test programs (`forge test`)
 build/<profile>/lib/lib<target>.a        static library targets
 build/<profile>/lib/lib<target>.so       shared library targets (Linux; `.dylib` on macOS)
 build/<profile>/bin/<target>.dll         shared library targets (Windows), import library in lib/
-build/<profile>/forge.db                 records for this profile, with the watched variables
+build/<profile>/forge.db                 records, header states and watched variables of this profile
 build/<profile>/deps.db                  cached probes and CMake builds of dependencies
 build/<profile>/logs/<UTC time>/         build.log, timings.tsv, deps/, test.log; newest 5
 build/<profile>/compile_commands.json    compilation database for editors
@@ -623,7 +625,8 @@ build/deps/<name>/                       fetched and built dependencies
 
 Object and library names follow the platform (`.obj` and `.lib` with MSVC; a static library from `clang` or `gcc` on Windows is still `lib<target>.a`). With
 `--target`, `<profile>` is `<arch>-<os>/<profile>`. Profiles do not share anything,
-so switching between them never rebuilds.
+so switching between them never rebuilds. `forge.db` (version 3) holds each distinct
+header state once, in a table that the records share.
 
 ### Environment variables
 
@@ -672,8 +675,8 @@ A value longer than 80 characters is shortened with `…` in the middle, an empt
 is shown as `""`, and one that is not valid Unicode is marked `(not valid Unicode)`
 (its exact bytes are what is compared).
 
-`forge.db` records the values. One written by an earlier forge is converted, so
-upgrading rebuilds nothing: the first build records the current values.
+`forge.db` records the values. One written by an earlier forge is converted, which
+rebuilds nothing by itself: the first build records the current values.
 
 The lists cover forge's own compiles and links. A change to one of these variables
 does not redo a `system` probe or a `cmake` dependency's build (see Dependency
@@ -723,9 +726,6 @@ clang-cl and clang (Windows), and runs the Rust tests of the Windows build under
 
 Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, `clang` or MinGW `gcc`).
 
-- **System headers** are not listed by `-MMD` (gcc, clang, `clang-cl`), so they are
-  covered only through the compiler's identity and a header-only system change goes
-  unnoticed. `cl` lists them in its JSON and tracks them.
 - **A new header earlier in the include path that shadows an existing one** is not
   detected. Make and Ninja share this limit.
 - **A small timing window:** a header edited within milliseconds after its compile
