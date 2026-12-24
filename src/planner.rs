@@ -15,6 +15,7 @@ use std::{
 use crate::{
     database::{Database, FileState, Snapshot, TaskRecord},
     graph::{Graph, Task, TaskId},
+    watched_env,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,16 +64,24 @@ impl fmt::Display for DirtyReason {
     }
 }
 
-/// How a reason shows the value of a variable; `None` means unset. A long one
-/// (Windows `INCLUDE`) keeps only both ends.
+/// How a reason shows the value of a variable; `None` means unset. One that is
+/// not valid Unicode is marked as such.
 fn shown(value: Option<&str>) -> Cow<'_, str> {
+    let Some(value) = value else {
+        return "unset".into();
+    };
+    match watched_env::lossy(value) {
+        Some(lossy) => format!("{} (not valid Unicode)", shortened(&lossy)).into(),
+        None => shortened(value),
+    }
+}
+
+/// A set value as shown. A long one (Windows `INCLUDE`) keeps only both ends.
+fn shortened(value: &str) -> Cow<'_, str> {
     /// The longest value shown whole, and how much of each end a longer one keeps.
     const WHOLE: usize = 80;
     const END: usize = 38;
 
-    let Some(value) = value else {
-        return "unset".into();
-    };
     if value.is_empty() {
         return "\"\"".into();
     }
@@ -519,6 +528,22 @@ mod tests {
         assert_eq!(
             env_reason(Some(""), None),
             "CPATH changed (was \"\", now unset)"
+        );
+    }
+
+    // The stored form of a value that is not Unicode: a NUL, then its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn env_changed_display_marks_values_that_are_not_unicode() {
+        assert_eq!(
+            env_reason(Some("\u{0}2f696e63ff"), Some("/inc\u{fffd}")),
+            "CPATH changed (was /inc\u{fffd} (not valid Unicode), now /inc\u{fffd})"
+        );
+        let long = format!("\u{0}{}ff", "61".repeat(100));
+        let short = format!("{}…{}\u{fffd}", "a".repeat(38), "a".repeat(37));
+        assert_eq!(
+            env_reason(None, Some(&long)),
+            format!("CPATH changed (was unset, now {short} (not valid Unicode))")
         );
     }
 

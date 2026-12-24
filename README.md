@@ -666,8 +666,9 @@ several differ, the first by name:
 CPATH changed (was /opt/a/include, now unset)
 ```
 
-A value longer than 80 characters is shortened with `…` in the middle, and an empty
-one is shown as `""`.
+A value longer than 80 characters is shortened with `…` in the middle, an empty one
+is shown as `""`, and one that is not valid Unicode is marked `(not valid Unicode)`
+(its exact bytes are what is compared).
 
 `forge.db` records the values. One written by an earlier forge is converted, so
 upgrading rebuilds nothing: the first build records the current values.

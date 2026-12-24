@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
 };
 
 use crate::{
@@ -141,6 +141,64 @@ fn built_in() -> BTreeSet<&'static str> {
     names
 }
 
+/// Starts the stored form of a value that is not valid Unicode. A real
+/// variable cannot hold it, so that form never equals another value.
+const NOT_UNICODE: char = '\0';
+
+/// What a value is compared, hashed and recorded as: itself, or, if it is not
+/// valid Unicode, [`NOT_UNICODE`] and its raw code units in hexadecimal.
+fn stored(value: OsString) -> String {
+    value
+        .into_string()
+        .unwrap_or_else(|value| format!("{NOT_UNICODE}{}", hex(&value)))
+}
+
+/// A readable form of a stored value that is not valid Unicode, with the invalid
+/// parts replaced. `None` for any other value, which reads as it is.
+pub(crate) fn lossy(stored: &str) -> Option<String> {
+    stored.strip_prefix(NOT_UNICODE).map(unhex_lossy)
+}
+
+#[cfg(unix)]
+fn hex(value: &OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    value
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(windows)]
+fn hex(value: &OsStr) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    value
+        .encode_wide()
+        .map(|unit| format!("{unit:04x}"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn unhex_lossy(hex: &str) -> String {
+    let bytes: Vec<u8> = units(hex, 2)
+        .filter_map(|unit| u8::try_from(unit).ok())
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn unhex_lossy(hex: &str) -> String {
+    String::from_utf16_lossy(&units(hex, 4).collect::<Vec<u16>>())
+}
+
+/// The numbers written in `hex`, `digits` each. What is not one is skipped, as
+/// only a damaged database holds such a thing.
+fn units(hex: &str, digits: usize) -> impl Iterator<Item = u16> + '_ {
+    hex.as_bytes()
+        .chunks(digits)
+        .filter_map(|unit| u16::from_str_radix(std::str::from_utf8(unit).ok()?, 16).ok())
+}
+
 /// The values of the variables forge may watch, read once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvSnapshot {
@@ -166,16 +224,10 @@ impl EnvSnapshot {
         K: Into<String>,
         V: Into<OsString>,
     {
-        let text = |value: OsString| {
-            // The escaped form keeps values that are not Unicode apart.
-            value
-                .into_string()
-                .unwrap_or_else(|value| format!("{value:?}"))
-        };
         EnvSnapshot {
             values: vars
                 .into_iter()
-                .map(|(name, value)| (name.into(), text(value.into())))
+                .map(|(name, value)| (name.into(), stored(value.into())))
                 .collect(),
         }
     }
@@ -209,6 +261,8 @@ impl EnvSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::{executor::CommandSpec, fingerprint::command_hash_with_env};
 
     const KINDS: [TaskKind; 4] = [
         TaskKind::Compile,
@@ -505,5 +559,48 @@ mod tests {
             )
         };
         assert_ne!(get(b"/inc\xfe"), get(b"/inc\xff"));
+    }
+
+    fn cpath(value: OsString) -> Vec<(String, String)> {
+        EnvSnapshot::from_vars([("CPATH", value)]).for_task(
+            Compiler::Gcc,
+            Os::Linux,
+            TaskKind::Compile,
+            &[],
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_differs_from_every_text_it_reads_as() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(b"/inc\xff".to_vec());
+        let spec = CommandSpec {
+            program: "gcc".to_string(),
+            args: vec![],
+            cwd: ".".into(),
+            env: vec![],
+        };
+        let hash = |vars: &[(String, String)]| command_hash_with_env(&spec, "id", vars);
+
+        let seen = cpath(raw.clone());
+        assert_eq!(seen[0].1, "\u{0}2f696e63ff");
+        for text in [format!("{raw:?}"), raw.to_string_lossy().into_owned()] {
+            let other = cpath(text.clone().into());
+            assert_eq!(other[0].1, text, "valid Unicode is kept as it is");
+            assert_ne!(seen, other);
+            assert_ne!(hash(&seen), hash(&other));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_value_that_is_not_utf16_is_kept_as_its_units() {
+        use std::os::windows::ffi::OsStringExt;
+        // an unpaired surrogate
+        let seen = cpath(OsString::from_wide(&[0x43, 0xd800]));
+        assert_eq!(seen[0].1, "\u{0}0043d800");
+        assert_eq!(lossy(&seen[0].1).as_deref(), Some("C\u{fffd}"));
+        assert_ne!(seen, cpath("C\u{fffd}".into()));
     }
 }
