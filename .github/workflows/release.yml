@@ -1,9 +1,9 @@
 name: Release
 
 # A `v*` tag builds Forge for every platform, publishes the crate to
-# crates.io, then publishes a GitHub Release with the archives attached. A tag
-# with a pre-release suffix (`v0.2.0-rc.1`) and every 0.x version are
-# GitHub pre-releases.
+# crates.io, then publishes a GitHub Release with the archives attached and a
+# build provenance attestation for each of them. A tag with a pre-release
+# suffix (`v0.2.0-rc.1`) and every 0.x version are GitHub pre-releases.
 #
 # crates.io accepts this workflow through Trusted Publishing: the tag-only
 # `crates-io` job trades GitHub's OIDC token for a short-lived crates.io
@@ -48,9 +48,9 @@ jobs:
       # Comma-separated target triples, one archive each.
       TARGETS: ${{ matrix.targets }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.targets }}
@@ -116,7 +116,7 @@ jobs:
             "target/$target/release/forge-build$exe" --version
           done
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: forge-${{ matrix.name }}
           path: dist/*
@@ -130,21 +130,47 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - name: Check the package
         run: cargo publish --locked --dry-run
 
-  # Tags only, and the only job that may ask for an OIDC token. It runs in the
-  # `release` environment, which the crate's trusted publisher on crates.io
-  # can require.
+  # Tags only. It and `publish` are the only jobs that may ask for an OIDC
+  # token, and neither runs for pull requests. This one runs in the `release`
+  # environment, which the crate's trusted publisher on crates.io can require.
+  # Signs the archives' build provenance, so `gh attestation verify` can
+  # check that this workflow built them. Tags only: no job that builds
+  # pull-request code may hold `id-token`. It runs before anything is
+  # published, so a failure here publishes nothing.
+  attest:
+    name: Attest the archives
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
   crates-io:
     name: Publish to crates.io
-    needs: [build, crate]
+    needs: [build, crate, attest]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     environment: release
@@ -153,9 +179,9 @@ jobs:
       # For the OIDC token that Trusted Publishing exchanges.
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -177,7 +203,7 @@ jobs:
       - name: crates.io token (Trusted Publishing)
         id: auth
         if: steps.check.outputs.published == 'false'
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish
         if: steps.check.outputs.published == 'false'
@@ -187,15 +213,15 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build, crates-io]
+    needs: [build, attest, crates-io]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true

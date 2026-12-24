@@ -36,6 +36,22 @@ cargo install --git https://github.com/bantunesfranco/forge-build
 
 Both install two identical programs, `forge` and `forge-build`. Use `forge-build` if another `forge` (for example Foundry's) is already on your `PATH`. The 0.x releases are test releases: the manifest format may still change. See [CHANGELOG.md](CHANGELOG.md).
 
+### Verifying a download
+
+Each archive on the releases page comes with a `.sha256` checksum file. Archives of releases after 0.3.0 also have a build provenance attestation, which shows that this repository's release workflow built them. Check it with the [GitHub CLI](https://cli.github.com):
+
+```text
+gh attestation verify forge-<version>-<target>.tar.gz --repo bantunesfranco/forge-build
+```
+
+Check the checksum with the `.sha256` file in the same directory:
+
+```text
+sha256sum -c forge-<version>-<target>.tar.gz.sha256        # Linux
+shasum -a 256 -c forge-<version>-<target>.tar.gz.sha256    # macOS
+Get-FileHash forge-<version>-<target>.zip                  # Windows PowerShell; compare with the .sha256 file
+```
+
 ## Quick start
 
 Requirements: forge and a C/C++ compiler (`gcc`, `clang`, Apple clang, MSVC `cl` or `clang-cl`).
@@ -628,6 +644,8 @@ so switching between them never rebuilds.
 | `explain` | Renders merged configuration and the plan |
 
 ## Development
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send a change. Report a vulnerability as [SECURITY.md](SECURITY.md) describes.
 
 ```text
 cargo test                                   # unit and integration tests
