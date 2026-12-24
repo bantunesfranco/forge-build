@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsStr,
     fs, io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -487,22 +488,40 @@ pub fn file_state(path: &Path) -> io::Result<FileState> {
 /// A file that cannot be read for any reason other than absence counts as
 /// `Missing`: it will not match any recorded state, so the task rebuilds.
 pub fn states<'a>(root: &Path, paths: impl IntoIterator<Item = &'a PathBuf>) -> Snapshot {
-    paths
-        .into_iter()
-        .map(|p| (p.clone(), state_or_missing(root, p.as_os_str())))
-        .collect()
+    let paths: Vec<&PathBuf> = paths.into_iter().collect();
+    let states = hash_all(root, &paths);
+    paths.into_iter().cloned().zip(states).collect()
 }
 
 /// Like [`states`], keyed as the planner looks files up.
 pub fn current_states<'a>(root: &Path, paths: impl IntoIterator<Item = &'a OsStr>) -> States<'a> {
-    paths
-        .into_iter()
-        .map(|p| (p, state_or_missing(root, p)))
-        .collect()
+    let paths: Vec<&OsStr> = paths.into_iter().collect();
+    let states = hash_all(root, &paths);
+    paths.into_iter().zip(states).collect()
 }
 
-fn state_or_missing(root: &Path, path: &OsStr) -> FileState {
-    file_state(&root.join(path)).unwrap_or(FileState::Missing)
+/// The state of each of `paths`, in their order, hashed on every core.
+fn hash_all<P: AsRef<Path> + Sync>(root: &Path, paths: &[P]) -> Vec<FileState> {
+    /// Fewer files than this are hashed on this thread alone: starting others
+    /// would cost about what it saves.
+    const SHARED_FROM: usize = 64;
+
+    let hash = |path: &P, state: &mut FileState| {
+        *state = file_state(&root.join(path)).unwrap_or(FileState::Missing);
+    };
+    let mut states = vec![FileState::Missing; paths.len()];
+    let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    if threads == 1 || paths.len() < SHARED_FROM {
+        paths.iter().zip(&mut states).for_each(|(p, s)| hash(p, s));
+        return states;
+    }
+    let chunk = paths.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (paths, states) in paths.chunks(chunk).zip(states.chunks_mut(chunk)) {
+            scope.spawn(move || paths.iter().zip(states).for_each(|(p, s)| hash(p, s)));
+        }
+    });
+    states
 }
 
 #[cfg(test)]
@@ -988,6 +1007,42 @@ mod tests {
         // warned about by its version, not as unreadable
         let decoded = decode(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(decoded.version, DB_VERSION + 1);
+    }
+
+    #[test]
+    fn hashing_many_files_gives_what_hashing_each_alone_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        // enough to be shared out among threads, and not a multiple of their count
+        let paths: Vec<PathBuf> = (0..501)
+            .map(|n| {
+                let path = PathBuf::from(format!("f{n:03}"));
+                let file = dir.path().join(&path);
+                match n % 4 {
+                    0 => fs::write(&file, format!("contents {n}")).unwrap(),
+                    1 => fs::write(&file, b"").unwrap(),
+                    // a directory: there, but it cannot be read as a file
+                    2 => fs::create_dir(&file).unwrap(),
+                    _ => {} // absent
+                }
+                path
+            })
+            .collect();
+        let alone: Vec<FileState> = paths
+            .iter()
+            .map(|p| file_state(&dir.path().join(p)).unwrap_or(FileState::Missing))
+            .collect();
+        assert!(file_state(&dir.path().join("f002")).is_err());
+        assert_eq!(alone[2], FileState::Missing);
+        assert_ne!(alone[0], alone[4]);
+
+        let expected: Snapshot = paths.iter().cloned().zip(alone.clone()).collect();
+        assert_eq!(states(dir.path(), &paths), expected);
+
+        let current = current_states(dir.path(), paths.iter().map(|p| p.as_os_str()));
+        assert_eq!(current.len(), paths.len());
+        for (path, state) in paths.iter().zip(alone) {
+            assert_eq!(current[path.as_os_str()], state, "{}", path.display());
+        }
     }
 
     #[test]
