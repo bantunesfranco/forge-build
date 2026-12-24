@@ -20,6 +20,7 @@ pub mod fingerprint;
 pub mod flags;
 pub mod graph;
 pub mod headers;
+mod identities;
 pub mod init;
 pub mod install;
 pub mod lang;

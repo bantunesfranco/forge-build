@@ -835,6 +835,7 @@ mod tests {
             hashes: vec![[0; 32]; 2],
             watched: vec![Vec::new(); 2],
             adopted: false,
+            tools_changed: false,
             dirty: dirty.iter().cloned().collect::<BTreeMap<_, _>>(),
         }
     }

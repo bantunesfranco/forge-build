@@ -59,29 +59,46 @@ pub fn command_hash_with_env(
     *h.finalize().as_bytes()
 }
 
-/// The compiler's name plus its `--version` output, so upgrading the
-/// compiler invalidates every object. Run once per build, through the
-/// `Executor`, so tests with a fake executor stay hermetic.
-///
-/// If the compiler cannot be run, the identity says so; the real compile
-/// then fails with a proper error.
-pub fn compiler_identity(exec: &dyn Executor, program: &str, cwd: &Path) -> String {
+/// The second line of the identity of a program that did not answer.
+const UNAVAILABLE: &str = "<version unavailable>";
+
+fn is_cl(program: &str) -> bool {
+    msvc_like_by_name(program) == Some(Compiler::Msvc)
+}
+
+/// The command [`compiler_identity`] runs.
+pub(crate) fn identity_probe(program: &str, cwd: &Path) -> CommandSpec {
     // `cl` has no `--version`: `/Bv` prints its banner (version and the
     // host/target architecture) on stderr and exits with an error code.
-    let is_cl = msvc_like_by_name(program) == Some(Compiler::Msvc);
-    let probe = if is_cl { "/Bv" } else { "--version" };
-    let spec = CommandSpec {
+    let probe = if is_cl(program) { "/Bv" } else { "--version" };
+    CommandSpec {
         program: program.to_string(),
         args: vec![probe.to_string()],
         cwd: cwd.to_path_buf(),
         env: vec![],
-    };
-    match exec.run(&spec) {
+    }
+}
+
+/// Whether `identity` is what [`compiler_identity`] gives for a `program` that
+/// did not answer: it says nothing that could be kept.
+pub(crate) fn probe_failed(program: &str, identity: &str) -> bool {
+    identity == format!("{program}\n{UNAVAILABLE}")
+}
+
+/// The compiler's name plus its `--version` output, so upgrading the
+/// compiler invalidates every object. Run through the `Executor`, so tests
+/// with a fake executor stay hermetic; a build keeps the answer in `forge.db`.
+///
+/// If the compiler cannot be run, the identity says so; the real compile
+/// then fails with a proper error.
+pub fn compiler_identity(exec: &dyn Executor, program: &str, cwd: &Path) -> String {
+    let is_cl = is_cl(program);
+    match exec.run(&identity_probe(program, cwd)) {
         Ok(o) if is_cl && !(o.stdout.is_empty() && o.stderr.is_empty()) => {
             format!("{program}\n{}\n{}", o.stdout, o.stderr)
         }
         Ok(o) if o.success() => format!("{program}\n{}", o.stdout),
-        _ => format!("{program}\n<version unavailable>"),
+        _ => format!("{program}\n{UNAVAILABLE}"),
     }
 }
 
