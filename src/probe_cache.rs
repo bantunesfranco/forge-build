@@ -232,8 +232,10 @@ impl ProbeCache {
             .then(|| entry.outcome())
     }
 
-    /// The answer to `probe`: the kept one, else what `exec` gives, which is
-    /// kept if it can be trusted the next time.
+    /// The answer to `probe`: the kept one, else what `exec` gives. Whatever a
+    /// program that ran answered is kept, an error exit too (Apple's `ar` has
+    /// no `--version`): the key covers the program, so it would answer the
+    /// same again.
     fn run<E: Executor + ?Sized>(&self, probe: &CommandSpec, exec: &E) -> io::Result<Outcome> {
         if let Some(outcome) = self.hit(probe) {
             return Ok(outcome);
@@ -244,14 +246,7 @@ impl ProbeCache {
             .and_then(|path| FileStamp::of(&path).map(|stamp| (path, stamp)));
         let outcome = exec.run(probe)?;
 
-        // `cl /Bv` exits with an error; its banner is the answer
-        let answered = if probe.args == ["/Bv"] {
-            !(outcome.stdout.is_empty() && outcome.stderr.is_empty())
-        } else {
-            outcome.success()
-        };
-        if answered
-            && let Some(before) = before
+        if let Some(before) = before
             && let said = format!("{}\n{}", outcome.stdout, outcome.stderr)
             && let Some(key) = ToolKey::new(&probe.program, &said, &host)
             && key.files.first() == Some(&before)
@@ -627,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn the_banner_of_cl_is_kept_and_an_empty_answer_is_not() {
+    fn what_cl_answers_is_kept_even_when_it_is_nothing() {
         let f = Fixture::new();
         tool(&f.bin(), "cl", "tool");
         let identity = |banner: &Banner| {
@@ -637,18 +632,16 @@ mod tests {
             identity
         };
 
-        let silent = Banner("", AtomicUsize::new(0));
-        assert!(identity(&silent).contains("unavailable"));
-        identity(&silent);
-        assert_eq!(silent.1.load(Ordering::Relaxed), 2);
-        assert!(!f.database().exists());
-
-        let banner = Banner("Version 19.40 for x64", AtomicUsize::new(0));
-        let fresh = compiler_identity(&banner, "cl", &f.root);
-        banner.1.store(0, Ordering::Relaxed);
-        assert_eq!(identity(&banner), fresh);
-        assert_eq!(identity(&banner), fresh);
-        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
+        for text in ["", "Version 19.40 for x64"] {
+            let banner = Banner(text, AtomicUsize::new(0));
+            let fresh = compiler_identity(&banner, "cl", &f.root);
+            assert_eq!(fresh.contains("unavailable"), text.is_empty());
+            banner.1.store(0, Ordering::Relaxed);
+            assert_eq!(identity(&banner), fresh);
+            assert_eq!(identity(&banner), fresh);
+            assert_eq!(banner.1.load(Ordering::Relaxed), 1, "{text:?}");
+            fs::remove_file(f.database()).unwrap();
+        }
     }
 
     #[test]
@@ -747,16 +740,66 @@ mod tests {
         }
     }
 
+    /// As Apple's `ar` does with `--version`.
     #[test]
-    fn a_failed_probe_is_not_kept() {
+    fn a_probe_that_exits_with_an_error_is_kept_and_reused() {
         let mut f = Fixture::new();
         f.exec.broken = true;
-        for _ in 0..2 {
-            let command = f.load(f.surroundings());
-            f.prepare(&command);
-            assert_eq!(f.exec.take(), nothing_kept());
-            assert!(!f.database().exists());
+        let first = f.build(f.surroundings());
+        assert_eq!(f.exec.take(), all_once());
+        let hashes = f.prepare(&first).hashes;
+
+        let second = f.build(f.surroundings());
+        let plan = f.prepare(&second);
+        assert_eq!(f.exec.take(), []);
+        assert_eq!(plan.hashes, hashes);
+        // and it reads as the failed probe it was
+        let project = &second.project;
+        let cached = project.probes.through(&f.exec);
+        for (spec, hash) in plan.specs.iter().zip(&plan.hashes) {
+            let identity = compiler_identity(&cached, &spec.program, &project.root);
+            assert_eq!(identity, format!("{}\n<version unavailable>", spec.program));
+            assert_eq!(*hash, command_hash(spec, &identity));
         }
+        assert_eq!(f.exec.take(), []);
+    }
+
+    #[test]
+    fn a_kept_answer_that_tells_no_compiler_gives_the_same_error() {
+        let f = Fixture::new();
+        tool(&f.bin(), "tc", "tool");
+        let banner = Banner("tc: no such option", AtomicUsize::new(0));
+        let fresh = detect_compiler(&banner, "tc", &f.root).unwrap_err();
+        banner.1.store(0, Ordering::Relaxed);
+        let cache = ProbeCache::load(f.database(), f.surroundings());
+        for _ in 0..2 {
+            let error = detect_compiler(&cache.through(&banner), "tc", &f.root).unwrap_err();
+            assert_eq!(error.to_string(), fresh.to_string());
+        }
+        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
+    }
+
+    /// Cannot start any program, and counts the attempts.
+    struct NoSpawn(AtomicUsize);
+    impl Executor for NoSpawn {
+        fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    #[test]
+    fn a_probe_that_cannot_be_started_is_not_kept() {
+        let f = Fixture::new();
+        let none = NoSpawn(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let cache = ProbeCache::load(f.database(), f.surroundings());
+            let identity = compiler_identity(&cache.through(&none), "clang", &f.root);
+            assert_eq!(identity, "clang\n<version unavailable>");
+            cache.save();
+        }
+        assert_eq!(none.0.load(Ordering::Relaxed), 2);
+        assert!(!f.database().exists());
     }
 
     #[test]
