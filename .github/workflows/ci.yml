@@ -40,16 +40,17 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # Clippy and the Rust tests on every OS. Platform code differs per OS
-  # (`cfg(windows)`, path handling), and the tests that drive a real compiler,
-  # CMake or git run against the default toolchain of the runner.
+  # Clippy and the Rust tests on Linux and Windows (macOS is the `macos` job).
+  # Platform code differs per OS (`cfg(windows)`, path handling), and the
+  # tests that drive a real compiler, CMake or git run against the default
+  # toolchain of the runner.
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -102,6 +103,7 @@ jobs:
 
   # The example projects, built by the real forge binary with each compiler
   # forge supports on that OS (debug, release with LTO, --opt, clean, ...).
+  # macOS is the `macos` job.
   examples:
     name: Examples (${{ matrix.os }}, ${{ matrix.compiler }})
     runs-on: ${{ matrix.os }}
@@ -111,7 +113,6 @@ jobs:
         include:
           - { os: ubuntu-latest, compiler: gcc, cc: gcc, cxx: g++ }
           - { os: ubuntu-latest, compiler: clang, cc: clang, cxx: clang++ }
-          - { os: macos-latest, compiler: apple_clang, cc: clang, cxx: clang++ }
           - { os: windows-latest, compiler: msvc, cc: cl, cxx: cl }
           - { os: windows-latest, compiler: clang_cl, cc: clang-cl, cxx: clang-cl }
           - { os: windows-latest, compiler: clang, cc: clang, cxx: clang++ }
@@ -159,6 +160,55 @@ jobs:
       - if: runner.os == 'Windows' && matrix.compiler != 'msvc'
         name: LLVM tools
         run: Get-Command clang, clang-cl, llvm-lib, llvm-ar, lld-link | Select-Object Name, Source
+
+      - name: Build Forge
+        run: cargo build --locked --release
+
+      - name: Example integration tests
+        run: python dev/test_examples.py
+
+  # Everything for macOS in one job: clippy, the Rust tests and the examples
+  # with Apple clang. GitHub's arm64 macOS runners are often short, and a job
+  # that gets none is cancelled; one job needs one runner. A cancelled macOS
+  # job does not fail `CI result`; a failed one does.
+  macos:
+    name: macOS (Rust and examples)
+    runs-on: macos-latest
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Tool versions
+        run: |
+          rustc --version
+          cargo --version
+          cmake --version | head -n 1 || true
+          git --version || true
+          pkg-config --version || true
+          cc --version | head -n 1
+          c++ --version | head -n 1
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rust tests
+        run: cargo test --locked --all-targets
+
+      - name: Release tests
+        run: cargo test --locked --release --all-targets
 
       - name: Build Forge
         run: cargo build --locked --release
@@ -243,3 +293,29 @@ jobs:
           path: lcov.info
           if-no-files-found: error
           retention-days: 14
+
+  # The one check that says whether a change can merge: every job above must
+  # succeed, except that a cancelled macOS job (usually no runner was
+  # available) only warns. A macOS job that ran and failed fails this one.
+  result:
+    name: CI result
+    needs: [lint, rust, macos, examples, wine, coverage]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          fail=0
+          while read -r job result; do
+            case "$job:$result" in
+              *:success) echo "$job: success" ;;
+              macos:cancelled)
+                echo "::warning::the macOS job was cancelled (usually no macOS runner was available); not blocking" ;;
+              *)
+                echo "::error::$job: $result"
+                fail=1 ;;
+            esac
+          done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$RESULTS")
+          exit "$fail"

@@ -29,24 +29,28 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           # 22.04: an older glibc, so the binary runs on more distributions.
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
-          - { os: macos-latest, target: aarch64-apple-darwin, archive: tar.gz }
-          - { os: macos-latest, target: x86_64-apple-darwin, archive: tar.gz }
+          - { os: ubuntu-22.04, name: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu, archive: tar.gz }
+          - { os: windows-latest, name: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc, archive: zip }
+          # Both macOS archives from one arm64 runner (x86_64 is cross-built):
+          # GitHub's macOS runners are often short, and one job needs one.
+          - { os: macos-latest, name: apple-darwin, targets: "aarch64-apple-darwin,x86_64-apple-darwin", archive: tar.gz }
+    env:
+      # Comma-separated target triples, one archive each.
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Check the tag matches Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
@@ -60,44 +64,58 @@ jobs:
           fi
 
       - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          for target in ${TARGETS//,/ }; do
+            cargo build --locked --release --target "$target"
+          done
 
       - name: Package
         shell: bash
         run: |
-          name="forge-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
-          if [ "${{ github.event_name }}" = pull_request ]; then name="forge-test-${{ matrix.target }}"; fi
-          dir="dist/$name"
-          mkdir -p "$dir"
           exe=""
           if [ "$RUNNER_OS" = Windows ]; then exe=".exe"; fi
-          cp "target/${{ matrix.target }}/release/forge$exe" "target/${{ matrix.target }}/release/forge-build$exe" "$dir/"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$dir/"
-          cd dist
-          if [ "${{ matrix.archive }}" = zip ]; then
-            7z a -tzip "$name.zip" "$name" > /dev/null
-            sha256sum "$name.zip" > "$name.zip.sha256"
-          else
-            tar czf "$name.tar.gz" "$name"
-            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          fi
-          rm -rf "$name"
-          ls -l
+          for target in ${TARGETS//,/ }; do
+            name="forge-${GITHUB_REF_NAME#v}-$target"
+            if [ "${{ github.event_name }}" = pull_request ]; then name="forge-test-$target"; fi
+            dir="dist/$name"
+            mkdir -p "$dir"
+            cp "target/$target/release/forge$exe" "target/$target/release/forge-build$exe" "$dir/"
+            cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$dir/"
+            (
+              cd dist
+              if [ "${{ matrix.archive }}" = zip ]; then
+                7z a -tzip "$name.zip" "$name" > /dev/null
+                sha256sum "$name.zip" > "$name.zip.sha256"
+              else
+                tar czf "$name.tar.gz" "$name"
+                shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+              fi
+              rm -rf "$name"
+            )
+          done
+          ls -l dist
 
       # Native builds only: the x86_64 macOS binary is cross-built on an arm64
       # runner and is not run here.
       - name: Smoke test
-        if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
         run: |
           exe=""
           if [ "$RUNNER_OS" = Windows ]; then exe=".exe"; fi
-          "target/${{ matrix.target }}/release/forge$exe" --version
-          "target/${{ matrix.target }}/release/forge-build$exe" --version
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          for target in ${TARGETS//,/ }; do
+            if [ "$target" != "$host" ]; then
+              echo "skipping $target (not $host)"
+              continue
+            fi
+            "target/$target/release/forge$exe" --version
+            "target/$target/release/forge-build$exe" --version
+          done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: forge-${{ matrix.target }}
+          name: forge-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
