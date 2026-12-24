@@ -24,6 +24,9 @@ pub struct BuildPlan {
     pub db: Database,
     pub specs: Vec<CommandSpec>,
     pub hashes: Vec<[u8; 32]>,
+    /// The set watched variables each task runs under, sorted by name. They are
+    /// part of its hash.
+    pub watched: Vec<Vec<(String, String)>>,
     pub dirty: BTreeMap<TaskId, DirtyReason>,
 }
 
@@ -466,6 +469,7 @@ pub fn build_logged(
         specs,
         hashes,
         dirty,
+        ..
     } = prepare(graph, project, exec);
     let db_file = db_path(project);
     if dirty.is_empty() {
@@ -742,13 +746,28 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
             .entry(spec.program.as_str())
             .or_insert_with(|| fingerprint::compiler_identity(exec, &spec.program, &project.root));
     }
+    // Not added to the specs: the tools inherit these variables anyway, and the
+    // printed commands stay as they are.
+    let watched: Vec<Vec<(String, String)>> = graph
+        .tasks
+        .iter()
+        .map(|t| {
+            project.watched_env.for_task(
+                project.platform.compiler,
+                project.platform.os,
+                t.kind,
+                &project.toolchains.env,
+            )
+        })
+        .collect();
     let hashes: Vec<[u8; 32]> = specs
         .iter()
-        .map(|s| {
+        .zip(&watched)
+        .map(|(s, vars)| {
             let identity = identities
                 .get(s.program.as_str())
                 .map_or("", String::as_str);
-            fingerprint::command_hash(s, identity)
+            fingerprint::command_hash_with_env(s, identity, vars)
         })
         .collect();
 
@@ -759,6 +778,7 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
         db,
         specs,
         hashes,
+        watched,
         dirty,
     }
 }

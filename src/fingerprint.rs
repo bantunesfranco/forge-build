@@ -9,14 +9,32 @@ use crate::{
     platform::msvc_like_by_name,
 };
 
+/// Marks where `CommandSpec.env` starts in the hashed bytes. No field can start
+/// with it or with [`WATCHED_ENV`]: a length that large is impossible.
+const COMMAND_ENV: u64 = u64::MAX;
+/// Marks where the watched variables start.
+const WATCHED_ENV: u64 = u64::MAX - 1;
+
 /// Hashes the program, every argument (length-prefixed, so `["ab","c"]` and
 /// `["a","bc"]` differ), the compiler identity and the environment.
 ///
-/// The environment follows the arguments after a `u64::MAX` marker, which no
-/// field can start with (a length that large is impossible), so env entries
-/// can't be confused with arguments. An empty environment adds nothing, so
-/// commands without env keep their existing hashes.
+/// The environment follows the arguments after a marker, so env entries can't
+/// be confused with arguments. An empty environment adds nothing, so commands
+/// without env keep their existing hashes.
 pub fn command_hash(spec: &CommandSpec, compiler_id: &str) -> [u8; 32] {
+    command_hash_with_env(spec, compiler_id, &[])
+}
+
+/// [`command_hash`] of a task that runs under the `watched` variables: those of
+/// forge's own environment that change what the tool does, sorted by name.
+///
+/// They come last, after their own marker, apart from the variables forge sets
+/// (`CommandSpec.env`). With none set this is exactly [`command_hash`].
+pub fn command_hash_with_env(
+    spec: &CommandSpec,
+    compiler_id: &str,
+    watched: &[(String, String)],
+) -> [u8; 32] {
     fn field(h: &mut blake3::Hasher, bytes: &[u8]) {
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(bytes);
@@ -27,10 +45,13 @@ pub fn command_hash(spec: &CommandSpec, compiler_id: &str) -> [u8; 32] {
     for arg in &spec.args {
         field(&mut h, arg.as_bytes());
     }
-    if !spec.env.is_empty() {
-        h.update(&u64::MAX.to_le_bytes());
-        h.update(&(spec.env.len() as u64).to_le_bytes());
-        for (key, value) in &spec.env {
+    for (marker, env) in [(COMMAND_ENV, spec.env.as_slice()), (WATCHED_ENV, watched)] {
+        if env.is_empty() {
+            continue;
+        }
+        h.update(&marker.to_le_bytes());
+        h.update(&(env.len() as u64).to_le_bytes());
+        for (key, value) in env {
             field(&mut h, key.as_bytes());
             field(&mut h, value.as_bytes());
         }
@@ -118,6 +139,17 @@ mod tests {
         );
     }
 
+    // The value from before watched variables were hashed: `forge.db` files
+    // hold such hashes, so it must not move.
+    #[test]
+    fn todays_hash_is_pinned() {
+        let hash = command_hash(&spec(&["-O2", "a"]), "id");
+        assert_eq!(
+            blake3::Hash::from(hash).to_hex().as_str(),
+            "0fd88f704be43e80517754930b31ef97d3b8746c104c5af0b4ca88bcde32b17c"
+        );
+    }
+
     #[test]
     fn hash_changes_with_env() {
         let none = command_hash(&spec(&["a"]), "id");
@@ -151,6 +183,68 @@ mod tests {
         let with_env = command_hash(&with_env(&["a"], &[("K", "V")]), "id");
         let as_args = command_hash(&spec(&["a", "K", "V"]), "id");
         assert_ne!(with_env, as_args);
+    }
+
+    fn watched(vars: &[(&str, &str)]) -> Vec<(String, String)> {
+        vars.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn no_watched_variable_adds_nothing() {
+        for spec in [spec(&["-O2", "a"]), with_env(&["a"], &[("K", "V")])] {
+            assert_eq!(
+                command_hash_with_env(&spec, "id", &[]),
+                command_hash(&spec, "id")
+            );
+        }
+    }
+
+    #[test]
+    fn watched_variables_change_the_hash() {
+        let hash = |vars| command_hash_with_env(&spec(&["a"]), "id", &watched(vars));
+        let one = hash(&[("CPATH", "/a")]);
+        assert_ne!(one, command_hash(&spec(&["a"]), "id"));
+        assert_eq!(one, hash(&[("CPATH", "/a")]));
+        assert_ne!(one, hash(&[("CPATH", "/b")]));
+        assert_ne!(one, hash(&[("CPATH", "")]));
+        assert_ne!(one, hash(&[("SDKROOT", "/a")]));
+        assert_ne!(hash(&[("AB", "c")]), hash(&[("A", "bc")]));
+    }
+
+    // Records in `forge.db` hold these hashes, so the layout must not move.
+    #[test]
+    fn watched_variables_follow_everything_else_after_their_own_marker() {
+        let mut h = blake3::Hasher::new();
+        let field = |h: &mut blake3::Hasher, f: &str| {
+            h.update(&(f.len() as u64).to_le_bytes());
+            h.update(f.as_bytes());
+        };
+        for f in ["id", "clang++", "a"] {
+            field(&mut h, f);
+        }
+        for (marker, name, value) in [(u64::MAX, "K", "V"), (u64::MAX - 1, "CPATH", "/a")] {
+            h.update(&marker.to_le_bytes());
+            h.update(&1u64.to_le_bytes());
+            field(&mut h, name);
+            field(&mut h, value);
+        }
+        assert_eq!(
+            command_hash_with_env(
+                &with_env(&["a"], &[("K", "V")]),
+                "id",
+                &watched(&[("CPATH", "/a")])
+            ),
+            *h.finalize().as_bytes()
+        );
+    }
+
+    #[test]
+    fn watched_variables_cannot_be_mistaken_for_args_or_the_command_env() {
+        let seen = command_hash_with_env(&spec(&["a"]), "id", &watched(&[("K", "V")]));
+        assert_ne!(seen, command_hash(&with_env(&["a"], &[("K", "V")]), "id"));
+        assert_ne!(seen, command_hash(&spec(&["a", "K", "V"]), "id"));
     }
 
     #[test]

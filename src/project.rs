@@ -34,6 +34,7 @@ use crate::{
         load_toolchains, parse_target,
     },
     run_log::{RunHeader, RunLog, command_line_from_args},
+    watched_env::EnvSnapshot,
 };
 
 /// A validated, configured project: one build target per lib and bin, each
@@ -45,6 +46,9 @@ pub struct Project {
     /// `--target` was given (the build directory then names the target).
     pub target_override: bool,
     pub toolchains: Toolchains,
+    /// The values of the variables that change what compilers and linkers do,
+    /// read once when the project was loaded.
+    pub watched_env: EnvSnapshot,
     /// The static-library archiver (`ar`, `llvm-ar` or `lib.exe`).
     pub archiver: String,
     pub configured: Configured,
@@ -291,6 +295,7 @@ impl Project {
             profile: configured.profile.clone(),
             platform,
             target_override: inv.target.is_some(),
+            watched_env: EnvSnapshot::capture(&toolchains.env),
             toolchains,
             archiver,
             configured,

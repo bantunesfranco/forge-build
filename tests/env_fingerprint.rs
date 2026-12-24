@@ -1,0 +1,305 @@
+//! Watched environment variables in the task fingerprint. The environment is
+//! given to the project as a snapshot (never set on this process), targets are
+//! pinned and the toolchain is a fake, so nothing here depends on the host.
+mod common;
+
+use std::{fs, io, path::Path, sync::Mutex};
+
+use common::{Fixture, VersionStub};
+use forge_build::{
+    build::{BuildOptions, BuildPlan, build, prepare},
+    compdb,
+    configure::model::Invocation,
+    executor::{CommandSpec, Executor, Outcome},
+    fingerprint::{command_hash, compiler_identity},
+    graph::{Graph, TaskKind},
+    planner::DirtyReason,
+    project::Project,
+    watched_env::EnvSnapshot,
+};
+
+const MANIFEST: &str = concat!(
+    "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\n",
+    "[lib.util]\nsources = [\"util.c\"]\n",
+    "[bin.app]\nsources = [\"main.c\"]\ndeps = [\"util\"]\n",
+);
+
+fn fixture(c: &str, cxx: &str) -> Fixture {
+    let f = Fixture::with_toolchain(MANIFEST, c, cxx);
+    f.write("util.c", "int util(void) { return 1; }\n");
+    f.write("main.c", "int main(void) { return 0; }\n");
+    f
+}
+
+fn clang() -> Fixture {
+    fixture("clang", "clang++")
+}
+
+/// The project for `target`, run under exactly the variables in `env`.
+fn load(f: &Fixture, target: &str, env: &[(&str, &str)]) -> Project {
+    let inv = Invocation {
+        target: Some(target.to_string()),
+        ..f.invocation()
+    };
+    let mut project = f.load_with(&inv, &VersionStub).unwrap();
+    project.watched_env = EnvSnapshot::from_vars(env.iter().copied());
+    project
+}
+
+fn plan(project: &Project) -> (Graph, BuildPlan) {
+    let graph = Graph::from_project(project).unwrap();
+    let plan = prepare(&graph, project, &VersionStub);
+    (graph, plan)
+}
+
+/// The kinds of the tasks whose hash differs between two environments.
+fn changed_by(f: &Fixture, target: &str, env: &[(&str, &str)]) -> Vec<TaskKind> {
+    let (graph, before) = plan(&load(f, target, &[]));
+    let (_, after) = plan(&load(f, target, env));
+    let mut kinds: Vec<TaskKind> = (0..graph.tasks.len())
+        .filter(|&id| before.hashes[id] != after.hashes[id])
+        .map(|id| graph.tasks[id].kind)
+        .collect();
+    kinds.sort_by_key(|&kind| kind_order(kind));
+    kinds
+}
+
+fn kind_order(kind: TaskKind) -> u8 {
+    match kind {
+        TaskKind::Compile => 0,
+        TaskKind::Archive => 1,
+        TaskKind::Link => 2,
+        TaskKind::Copy => 3,
+    }
+}
+
+const COMPILES: [TaskKind; 2] = [TaskKind::Compile, TaskKind::Compile];
+const LINK: [TaskKind; 1] = [TaskKind::Link];
+const COMPILES_AND_LINK: [TaskKind; 3] = [TaskKind::Compile, TaskKind::Compile, TaskKind::Link];
+
+#[test]
+fn a_loaded_project_holds_the_variables_of_this_process() {
+    let f = clang();
+    f.write(
+        "toolchain.toml",
+        "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\nenv = [\"PATH\"]\n",
+    );
+    let prepared = f.load().unwrap();
+    let unprepared =
+        Project::load_unprepared(&f.manifest(), &f.invocation(), &VersionStub).unwrap();
+    for project in [prepared, unprepared] {
+        let seen = project.watched_env.for_task(
+            project.platform.compiler,
+            project.platform.os,
+            TaskKind::Link,
+            &project.toolchains.env,
+        );
+        let path = seen.iter().find(|(n, _)| n == "PATH").map(|(_, v)| v);
+        assert_eq!(path.cloned(), std::env::var("PATH").ok());
+    }
+}
+
+#[test]
+fn with_no_watched_variable_set_the_hashes_are_those_of_the_commands_alone() {
+    let f = clang();
+    let project = load(&f, "x86_64-linux", &[("UNRELATED", "x")]);
+    let (graph, plan) = plan(&project);
+    assert_eq!(plan.watched, vec![Vec::new(); graph.tasks.len()]);
+    for (spec, hash) in plan.specs.iter().zip(&plan.hashes) {
+        let identity = compiler_identity(&VersionStub, &spec.program, &project.root);
+        assert_eq!(*hash, command_hash(spec, &identity), "{}", spec.display());
+    }
+}
+
+#[test]
+fn the_plan_lists_what_each_task_runs_under() {
+    let f = clang();
+    let env = [("CPATH", "/inc"), ("LIBRARY_PATH", "/lib")];
+    let (graph, plan) = plan(&load(&f, "x86_64-linux", &env));
+    assert_eq!(plan.watched.len(), graph.tasks.len());
+    for (task, watched) in graph.tasks.iter().zip(&plan.watched) {
+        let expected: &[(&str, &str)] = match task.kind {
+            TaskKind::Compile => &env[..1],
+            TaskKind::Link => &env[1..],
+            TaskKind::Archive | TaskKind::Copy => &[],
+        };
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(*watched, expected, "{:?}", task.kind);
+    }
+}
+
+#[test]
+fn a_variable_changes_the_hashes_of_the_tasks_that_read_it() {
+    let f = clang();
+    let by = |name| changed_by(&f, "x86_64-linux", &[(name, "/x")]);
+    assert_eq!(by("CPATH"), COMPILES);
+    assert_eq!(by("LIBRARY_PATH"), LINK);
+    assert_eq!(by("GCC_EXEC_PREFIX"), COMPILES_AND_LINK);
+    assert_eq!(by("CCC_OVERRIDE_OPTIONS"), COMPILES_AND_LINK);
+    // read on other targets only, or by nothing
+    assert_eq!(by("SDKROOT"), []);
+    assert_eq!(by("INCLUDE"), []);
+}
+
+#[test]
+fn on_an_msvc_target_include_changes_compiles_and_lib_changes_links() {
+    let f = fixture("cl", "cl");
+    let by = |name| changed_by(&f, "x86_64-windows", &[(name, "C:/x")]);
+    assert_eq!(by("INCLUDE"), COMPILES);
+    assert_eq!(by("LIB"), LINK);
+    assert_eq!(by("CL"), COMPILES_AND_LINK);
+    assert_eq!(by("CPATH"), []);
+}
+
+#[test]
+fn a_toolchain_env_name_applies_to_compiles_and_links() {
+    let f = clang();
+    f.write(
+        "toolchain.toml",
+        "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\nenv = [\"MY_WRAPPER\"]\n",
+    );
+    assert_eq!(
+        changed_by(&f, "x86_64-linux", &[("MY_WRAPPER", "on")]),
+        COMPILES_AND_LINK
+    );
+}
+
+#[test]
+fn printed_commands_do_not_show_the_variables() {
+    let f = clang();
+    let env = [("CPATH", "/inc"), ("LIBRARY_PATH", "/lib")];
+    let plain = load(&f, "x86_64-linux", &[]);
+    let set = load(&f, "x86_64-linux", &env);
+    let (graph, before) = plan(&plain);
+    let (_, after) = plan(&set);
+    assert_eq!(before.specs, after.specs);
+    assert_eq!(
+        compdb::render(&compdb::entries(&plain, &graph)),
+        compdb::render(&compdb::entries(&set, &graph))
+    );
+}
+
+/// Runs no process. A compile writes `object of <source>`, whatever the source
+/// says; the archiver and the linker write the concatenation of their inputs.
+#[derive(Default)]
+struct Fake {
+    ran: Mutex<Vec<String>>,
+}
+
+impl Fake {
+    /// What ran since the last call: the source of a compile, else `archive`
+    /// or `link`.
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.ran.lock().unwrap())
+    }
+}
+
+fn arg_after<'a>(args: &'a [String], flag: &str) -> &'a str {
+    let i = args.iter().position(|a| a == flag).unwrap();
+    &args[i + 1]
+}
+
+fn concat(cwd: &Path, inputs: &[String]) -> Vec<u8> {
+    inputs
+        .iter()
+        .flat_map(|i| fs::read(cwd.join(i)).unwrap())
+        .collect()
+}
+
+impl Executor for Fake {
+    fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+        let args = &spec.args;
+        if args.iter().any(|a| a == "--version") {
+            return VersionStub.run(spec);
+        }
+        let (what, out, bytes) = if args[0] == "crs" {
+            let bytes = concat(&spec.cwd, &args[2..]);
+            ("archive".to_string(), args[1].clone(), bytes)
+        } else if args.iter().any(|a| a == "-c") {
+            let source = arg_after(args, "-c");
+            let out = arg_after(args, "-o");
+            fs::write(
+                spec.cwd.join(arg_after(args, "-MF")),
+                format!("{out}: {source}\n"),
+            )
+            .unwrap();
+            let bytes = format!("object of {source}").into_bytes();
+            (source.to_string(), out.to_string(), bytes)
+        } else {
+            let inputs: Vec<String> = args
+                .iter()
+                .take_while(|a| !a.starts_with('-'))
+                .cloned()
+                .collect();
+            let bytes = concat(&spec.cwd, &inputs);
+            ("link".to_string(), arg_after(args, "-o").to_string(), bytes)
+        };
+        fs::write(spec.cwd.join(out), bytes).unwrap();
+        self.ran.lock().unwrap().push(what);
+        Ok(Outcome {
+            code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+fn run(f: &Fixture, exec: &Fake, env: &[(&str, &str)]) -> Vec<String> {
+    let project = load(f, "x86_64-linux", env);
+    let graph = Graph::from_project(&project).unwrap();
+    let opts = BuildOptions {
+        jobs: 1,
+        ..BuildOptions::default()
+    };
+    build(&project, &graph, exec, opts).unwrap();
+    let mut ran = exec.take();
+    ran.sort();
+    ran
+}
+
+/// Every compile is dirty because its command changed, and nothing else is
+/// dirty for a reason of its own.
+fn assert_compiles_dirty(f: &Fixture, env: &[(&str, &str)]) {
+    let (graph, plan) = plan(&load(f, "x86_64-linux", env));
+    for (id, task) in graph.tasks.iter().enumerate() {
+        match (task.kind, plan.dirty.get(&id)) {
+            (TaskKind::Compile, Some(DirtyReason::CommandChanged)) => {}
+            (TaskKind::Archive | TaskKind::Link, Some(DirtyReason::InputRebuilt(_))) => {}
+            (kind, reason) => panic!("{kind:?}: {reason:?}"),
+        }
+    }
+}
+
+#[test]
+fn setting_and_unsetting_a_variable_recompiles() {
+    let f = clang();
+    let exec = Fake::default();
+    let set = [("CPATH", "/inc")];
+    assert_eq!(run(&f, &exec, &[]).len(), 4);
+    assert_eq!(run(&f, &exec, &[]), [""; 0]);
+
+    assert_compiles_dirty(&f, &set);
+    // the objects come out the same, so the archive and the link are cut off
+    assert_eq!(run(&f, &exec, &set), ["main.c", "util.c"]);
+    assert!(plan(&load(&f, "x86_64-linux", &set)).1.dirty.is_empty());
+
+    assert_compiles_dirty(&f, &[]);
+    assert_eq!(run(&f, &exec, &[]), ["main.c", "util.c"]);
+}
+
+#[test]
+fn early_cutoff_compares_the_hash_that_includes_the_environment() {
+    let f = clang();
+    let exec = Fake::default();
+    let env = [("CPATH", "/inc"), ("LIBRARY_PATH", "/lib")];
+    assert_eq!(run(&f, &exec, &env).len(), 4);
+
+    // The link is planned because of the recompile, then skipped: its record
+    // holds the hash with `LIBRARY_PATH`, and that is what it is held against.
+    f.write("util.c", "int util(void) { return 1; } // a comment\n");
+    assert_eq!(run(&f, &exec, &env), ["util.c"]);
+    assert_eq!(run(&f, &exec, &env), [""; 0]);
+}

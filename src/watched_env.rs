@@ -74,8 +74,9 @@ pub fn watched(compiler: Compiler, os: Os, kind: TaskKind) -> &'static [&'static
         // Links go through the compiler driver, so `cl` reads its own
         // variables as well as the linker's.
         (TaskKind::Link, Msvc | ClangCl, _) => &["CL", "LIB", "LINK", "_CL_", "_LINK_"],
-        (TaskKind::Link, Clang, Os::Windows) => &["LIB", "LINK", "_LINK_"],
-        (TaskKind::Link, Gcc | Clang | AppleClang, Os::Macos) => &[
+        (TaskKind::Link, Clang, Os::Windows) => &["CCC_OVERRIDE_OPTIONS", "LIB", "LINK", "_LINK_"],
+        (TaskKind::Link, Clang | AppleClang, Os::Macos) => &[
+            "CCC_OVERRIDE_OPTIONS",
             "COMPILER_PATH",
             "GCC_EXEC_PREFIX",
             "LD_RUN_PATH",
@@ -83,7 +84,22 @@ pub fn watched(compiler: Compiler, os: Os, kind: TaskKind) -> &'static [&'static
             "MACOSX_DEPLOYMENT_TARGET",
             "SDKROOT",
         ],
-        (TaskKind::Link, Gcc | Clang | AppleClang, _) => &[
+        (TaskKind::Link, Clang | AppleClang, _) => &[
+            "CCC_OVERRIDE_OPTIONS",
+            "COMPILER_PATH",
+            "GCC_EXEC_PREFIX",
+            "LD_RUN_PATH",
+            "LIBRARY_PATH",
+        ],
+        (TaskKind::Link, Gcc, Os::Macos) => &[
+            "COMPILER_PATH",
+            "GCC_EXEC_PREFIX",
+            "LD_RUN_PATH",
+            "LIBRARY_PATH",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "SDKROOT",
+        ],
+        (TaskKind::Link, Gcc, _) => &[
             "COMPILER_PATH",
             "GCC_EXEC_PREFIX",
             "LD_RUN_PATH",
@@ -256,6 +272,7 @@ mod tests {
                     "SOURCE_DATE_EPOCH",
                 ],
                 &[
+                    "CCC_OVERRIDE_OPTIONS",
                     "COMPILER_PATH",
                     "GCC_EXEC_PREFIX",
                     "LD_RUN_PATH",
@@ -279,6 +296,7 @@ mod tests {
                     "SOURCE_DATE_EPOCH",
                 ],
                 &[
+                    "CCC_OVERRIDE_OPTIONS",
                     "COMPILER_PATH",
                     "GCC_EXEC_PREFIX",
                     "LD_RUN_PATH",
@@ -306,7 +324,7 @@ mod tests {
                 "INCLUDE",
                 "SOURCE_DATE_EPOCH",
             ],
-            &["LIB", "LINK", "_LINK_"],
+            &["CCC_OVERRIDE_OPTIONS", "LIB", "LINK", "_LINK_"],
         );
     }
 
