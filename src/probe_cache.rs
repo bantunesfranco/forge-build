@@ -22,7 +22,7 @@ use crate::{
     database::write_atomic,
     executor::{CommandSpec, Executor, Outcome},
     fingerprint, platform,
-    tool_cache::{self, Host, ToolKey, XCODE_SELECT_LINK},
+    tool_cache::{self, FileStamp, Host, ToolKey, XCODE_SELECT_LINK},
 };
 
 /// The file's name in the build root.
@@ -30,7 +30,7 @@ pub(crate) const FILE: &str = "tools.db";
 
 /// Bump when the layout changes. It leads the file, and a file of any other
 /// version is not read.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// What of this process's surroundings decides which file a program name runs
 /// and what that file says it is. The fields are those of [`Host`].
@@ -158,7 +158,7 @@ fn decode(bytes: &[u8]) -> Option<Entries> {
 /// Whether every path of `key` is Unicode: the file can hold no other, and
 /// writing one would fail the whole save.
 fn can_be_written(key: &ToolKey) -> bool {
-    let files = key.files.iter().chain(&key.others).map(|(path, _)| path);
+    let files = key.files.iter().map(|(path, _)| path);
     let xcode = key.xcode.iter().flat_map(|x| &x.select_link);
     files.chain(xcode).all(|path| path.to_str().is_some())
 }
@@ -242,17 +242,16 @@ impl ProbeCache {
             return Ok(outcome);
         }
         let host = self.surroundings.host(probe);
-        // stamped before the probe, to see a program replaced meanwhile
-        let before = tool_cache::found_programs(&probe.program, &host);
+        // stamped before the probe, to see the binary replaced meanwhile
+        let before = tool_cache::resolve(&probe.program, &host)
+            .and_then(|path| FileStamp::of(&path).map(|stamp| (path, stamp)));
         let outcome = exec.run(probe)?;
 
         if outcome.code.is_some()
             && let Some(before) = before
             && let said = format!("{}\n{}", outcome.stdout, outcome.stderr)
             && let Some(key) = ToolKey::new(&probe.program, &said, &host)
-            && before
-                .iter()
-                .eq(key.files.iter().take(1).chain(&key.others))
+            && key.files.first() == Some(&before)
             && can_be_written(&key)
         {
             let entry = Entry {

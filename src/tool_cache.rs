@@ -1,9 +1,8 @@
 //! What the cached answer of a tool program's probe (`--version`, or `cl /Bv`)
-//! depends on: the files that running it reads, the other programs of its name
-//! on the search path and, on macOS, the selected Xcode and toolchain. While
-//! these stay as they were, the probe would print what it printed before, so
-//! it need not run. A launcher's answer is never kept: it may run a compiler
-//! that none of these show.
+//! depends on: the files that running it reads and, on macOS, the selected
+//! Xcode and toolchain. While these stay as they were, the probe would print
+//! what it printed before, so it need not run. A launcher's answer is never
+//! kept: it may run a compiler that none of these show.
 //!
 //! Nothing here runs a process or reads forge's environment: the caller passes
 //! the environment in as a [`Host`].
@@ -22,8 +21,19 @@ use crate::{config::vocab::Os, deps::cache::nanos_since_epoch};
 /// What `xcode-select -s` changes.
 pub const XCODE_SELECT_LINK: &str = "/var/db/xcode_select_link";
 
-/// The compiler launchers that are programs of their own, not scripts.
-const LAUNCHERS: [&str; 5] = ["ccache", "sccache", "distcc", "icecc", "buildcache"];
+/// The compiler launchers known by name, without extension: the caches and
+/// distributors, and the MPI wrappers (Open MPI's all link to `opal_wrapper`).
+const LAUNCHERS: [&str; 9] = [
+    "ccache",
+    "sccache",
+    "distcc",
+    "icecc",
+    "buildcache",
+    "mpicc",
+    "mpicxx",
+    "mpic++",
+    "opal_wrapper",
+];
 
 /// The surroundings a program is run in.
 ///
@@ -101,9 +111,6 @@ pub struct ToolKey {
     /// The resolved binary first, then the files its probe output leads to,
     /// each once, in the output's order.
     pub files: Vec<(PathBuf, FileStamp)>,
-    /// The other programs of the name further along the search, in its order:
-    /// what runs may be a launcher that runs one of them.
-    pub others: Vec<(PathBuf, FileStamp)>,
     /// `Some` exactly on macOS.
     pub xcode: Option<Xcode>,
 }
@@ -114,78 +121,26 @@ pub struct ToolKey {
 /// The key must stamp the file that runs, so this mirrors how
 /// `std::process::Command` picks it, as of std 1.100.1.
 pub fn resolve(program: &str, host: &Host) -> Option<PathBuf> {
-    canonical_file(search(program, host).first()?)
-}
-
-/// What the search for `program` takes, in its order: the first is what runs.
-fn search(program: &str, host: &Host) -> Vec<PathBuf> {
-    if host.os == Os::Windows {
+    let found = if host.os == Os::Windows {
         find_on_windows(program, host)
     } else {
         find_on_unix(program, host)
-    }
-}
-
-/// The file behind `path`, symlinks followed.
-fn canonical_file(path: &Path) -> Option<PathBuf> {
-    let file = fs::canonicalize(path).ok()?;
-    file.is_file().then_some(file)
-}
-
-/// The file that runs as `program`, then the others that its search finds
-/// further along, each once, as they are now. `None` if nothing runs, or if
-/// one of them cannot be told.
-pub(crate) fn found_programs(program: &str, host: &Host) -> Option<Vec<(PathBuf, FileStamp)>> {
-    let found = search(program, host);
-    let (first, later) = found.split_first()?;
-    let mut files = vec![canonical_file(first)?];
-    for file in later.iter().filter_map(|path| canonical_file(path)) {
-        if !files.contains(&file) {
-            files.push(file);
-        }
-    }
-    stamped(files)
-}
-
-fn stamped(files: Vec<PathBuf>) -> Option<Vec<(PathBuf, FileStamp)>> {
-    files
-        .into_iter()
-        .map(|path| FileStamp::of(&path).map(|stamp| (path, stamp)))
-        .collect()
-}
-
-/// Whether `binary` may run a compiler that no part of a key would show: it is
-/// a script or a known launcher. A file that cannot be read may be either.
-fn is_launcher(binary: &Path) -> bool {
-    let known = binary
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .is_some_and(|stem| LAUNCHERS.iter().any(|name| stem.eq_ignore_ascii_case(name)));
-    let mut start = [0; 2];
-    known
-        || match File::open(binary).and_then(|mut file| file.read_exact(&mut start)) {
-            Ok(()) => start == *b"#!",
-            // too short to be a script
-            Err(e) => e.kind() != ErrorKind::UnexpectedEof,
-        }
+    };
+    let binary = fs::canonicalize(found?).ok()?;
+    binary.is_file().then_some(binary)
 }
 
 /// std's `sys/process/unix/unix.rs` (`Command::posix_spawn` and `do_exec`)
 /// changes to the command's directory and leaves the lookup to `posix_spawnp`
 /// or `execvp`, which use the command's `PATH` if it sets one.
-fn find_on_unix(program: &str, host: &Host) -> Vec<PathBuf> {
+fn find_on_unix(program: &str, host: &Host) -> Option<PathBuf> {
     if program.contains('/') {
-        let given = Some(host.cwd.join(program));
-        return given.into_iter().filter(|file| executable(file)).collect();
+        return Some(host.cwd.join(program)).filter(|file| executable(file));
     }
-    host.child_path
-        .or(host.path)
-        .into_iter()
-        .flat_map(std::env::split_paths)
+    std::env::split_paths(host.child_path.or(host.path)?)
         // an empty entry is the working directory
         .map(|dir| host.cwd.join(dir).join(program))
-        .filter(|file| executable(file))
-        .collect()
+        .find(|file| executable(file))
 }
 
 /// Whether `path` is a file that may be executed: the search passes over the
@@ -206,20 +161,20 @@ fn executable(path: &Path) -> bool {
 /// `resolve_exe` and `search_paths` in std's `sys/process/windows.rs`.
 /// `PATHEXT` plays no part, and whatever is relative starts at forge's own
 /// directory, not the command's.
-fn find_on_windows(program: &str, host: &Host) -> Vec<PathBuf> {
+fn find_on_windows(program: &str, host: &Host) -> Option<PathBuf> {
     const SEPARATORS: [char; 2] = ['/', '\\'];
     // std asks only whether there is something of that name, link or not
     let exists = |path: &PathBuf| path.symlink_metadata().is_ok();
     if program.is_empty() || program.ends_with(SEPARATORS) {
-        return Vec::new();
+        return None;
     }
     if program.contains(SEPARATORS) {
         let given = host.forge_cwd.join(program);
         if program.to_ascii_lowercase().ends_with(".exe") {
-            return vec![given];
+            return Some(given);
         }
         let with_exe = host.forge_cwd.join(format!("{program}.exe"));
-        return vec![if exists(&with_exe) { with_exe } else { given }];
+        return Some(if exists(&with_exe) { with_exe } else { given });
     }
     let file = if program.contains('.') {
         program.to_string()
@@ -239,8 +194,29 @@ fn find_on_windows(program: &str, host: &Host) -> Vec<PathBuf> {
         .chain(own.into_iter().flatten().map(Path::to_path_buf))
         .chain(entries(host.path))
         .map(|dir| host.forge_cwd.join(dir).join(&file))
-        .filter(exists)
-        .collect()
+        .find(exists)
+}
+
+/// Whether `binary` may run a compiler that no part of a key would show: it is
+/// a script or a known launcher. A file that cannot be read may be either.
+fn is_launcher(binary: &Path) -> bool {
+    // names and extensions count without case, so `mpiCC` is `mpicc`
+    let is_one_of = |part: Option<&OsStr>, names: &[&str]| {
+        part.and_then(OsStr::to_str)
+            .is_some_and(|part| names.iter().any(|name| part.eq_ignore_ascii_case(name)))
+    };
+    if is_one_of(binary.file_stem(), &LAUNCHERS)
+        // Windows scripts have no `#!`
+        || is_one_of(binary.extension(), &["bat", "cmd"])
+    {
+        return true;
+    }
+    let mut start = [0; 2];
+    match File::open(binary).and_then(|mut file| file.read_exact(&mut start)) {
+        Ok(()) => start == *b"#!",
+        // too short to be a script
+        Err(e) => e.kind() != ErrorKind::UnexpectedEof,
+    }
 }
 
 /// The files that decide what `probe_output` says about `binary`, which was
@@ -312,32 +288,28 @@ impl ToolKey {
     /// The key of `program`, whose probe printed `probe_output`. `None` if it
     /// cannot be cached, as when it is a launcher.
     pub fn new(program: &str, probe_output: &str, host: &Host) -> Option<ToolKey> {
-        let mut found = found_programs(program, host)?;
-        let others = found.split_off(1);
-        let (binary, _) = found.first()?;
-        if is_launcher(binary) {
+        let binary = resolve(program, host)?;
+        if is_launcher(&binary) {
             return None;
         }
-        let files = stamped(files_read(binary, program, probe_output, host))?;
+        let files = files_read(&binary, program, probe_output, host)
+            .into_iter()
+            .map(|path| FileStamp::of(&path).map(|stamp| (path, stamp)))
+            .collect::<Option<_>>()?;
         Some(ToolKey {
             files,
-            others,
             xcode: xcode(host),
         })
     }
 
     /// Whether everything is still as it was: `program` resolves to the same
-    /// binary, the same others of its name follow it, no file has changed and,
-    /// on macOS, the same Xcode and toolchain are selected.
+    /// binary, no file has changed and, on macOS, the same Xcode and toolchain
+    /// are selected.
     pub fn holds(&self, program: &str, host: &Host) -> bool {
-        let Some(found) = found_programs(program, host) else {
+        let Some(binary) = resolve(program, host) else {
             return false;
         };
-        let Some((binary, others)) = found.split_first() else {
-            return false;
-        };
-        self.files.first() == Some(binary)
-            && self.others == others
+        self.files.first().is_some_and(|(path, _)| *path == binary)
             && self.xcode == xcode(host)
             && self
                 .files
@@ -898,6 +870,11 @@ mod tests {
             "icecc",
             "buildcache",
             "CCache",
+            "mpicc",
+            "mpicxx",
+            "mpic++",
+            "mpiCC",
+            "opal_wrapper",
         ] {
             let file = format!("{name}.exe");
             tool(&root.join(&file), "a program");
@@ -914,6 +891,30 @@ mod tests {
         assert!(ToolKey::new("ccache-gcc", "", &linux).is_some());
     }
 
+    #[test]
+    fn a_batch_file_has_no_key() {
+        let (_t, root) = temp();
+        let path = search(&[&root]);
+        let windows = host(Os::Windows, &root, &path);
+        for file in ["a.bat", "b.cmd", "c.BAT", "d.Cmd"] {
+            tool(&root.join(file), "@echo off");
+            assert!(resolve(file, &windows).is_some(), "{file}");
+            assert_eq!(ToolKey::new(file, "", &windows), None, "{file}");
+        }
+    }
+
+    /// As Open MPI's `mpicc` is: it resolves to the name of its launcher.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_opal_wrapper_has_no_key() {
+        let (_t, root) = temp();
+        tool(&root.join("opal_wrapper"), "a program");
+        std::os::unix::fs::symlink(root.join("opal_wrapper"), root.join("mpicc")).unwrap();
+        let path = search(&[&root]);
+        let linux = host(Os::Linux, &root, &path);
+        assert_eq!(ToolKey::new("mpicc", "", &linux), None);
+    }
+
     /// As `/usr/lib/ccache/gcc` is.
     #[cfg(unix)]
     #[test]
@@ -926,55 +927,6 @@ mod tests {
         let linux = host(Os::Linux, &root, &path);
         assert_eq!(resolve("gcc", &linux), Some(root.join("bin/ccache")));
         assert_eq!(ToolKey::new("gcc", "", &linux), None);
-    }
-
-    /// A launcher may run the next program of its name on the search path.
-    #[test]
-    fn a_program_of_the_same_name_further_along_is_part_of_the_key() {
-        let (_t, root) = temp();
-        let dirs = ["a", "b", "c"].map(|d| root.join(d));
-        let [a, b, c] = &dirs;
-        tool(&a.join("gcc"), "launcher");
-        tool(&b.join("gcc"), "compiler");
-        let path = search(&[a, b, c]);
-        let linux = host(Os::Linux, &root, &path);
-        let key = ToolKey::new("gcc", "", &linux).unwrap();
-        assert!(key.holds("gcc", &linux));
-        tool(&b.join("gcc"), "a newer compiler");
-        assert!(!key.holds("gcc", &linux), "changed");
-
-        let key = ToolKey::new("gcc", "", &linux).unwrap();
-        tool(&c.join("gcc"), "another");
-        assert!(!key.holds("gcc", &linux), "appeared");
-
-        let key = ToolKey::new("gcc", "", &linux).unwrap();
-        fs::remove_file(b.join("gcc")).unwrap();
-        assert!(!key.holds("gcc", &linux), "gone");
-    }
-
-    #[test]
-    fn windows_looks_further_along_every_place_std_searches() {
-        let (_t, root) = temp();
-        let dirs = ["child", "app", "system", "windows", "parent"].map(|d| root.join(d));
-        for dir in &dirs {
-            tool(&dir.join("clang.exe"), "");
-        }
-        let [child, app, system, windows, parent] = &dirs;
-        let child_path = search(&[child]);
-        let path = search(&[parent]);
-        let all = Host {
-            child_path: Some(&child_path),
-            app_dir: Some(app),
-            system_dir: Some(system),
-            windows_dir: Some(windows),
-            ..host(Os::Windows, &root, &path)
-        };
-        for dir in &dirs[1..] {
-            let key = ToolKey::new("clang", "", &all).unwrap();
-            assert!(key.holds("clang", &all));
-            tool(&dir.join("clang.exe"), "changed");
-            assert!(!key.holds("clang", &all), "{dir:?}");
-        }
     }
 
     #[test]
