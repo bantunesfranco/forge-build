@@ -638,7 +638,8 @@ list:
 | `gcc` (MinGW too) | `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `GCC_EXEC_PREFIX`, `COMPILER_PATH`, `SOURCE_DATE_EPOCH` | `LIBRARY_PATH`, `LD_RUN_PATH`, `GCC_EXEC_PREFIX`, `COMPILER_PATH` |
 | `clang`, Apple clang | those of `gcc`, and `CCC_OVERRIDE_OPTIONS` | those of `gcc`, and `CCC_OVERRIDE_OPTIONS` |
 | `clang` targeting Windows | those of `clang`, and `INCLUDE`, `EXTERNAL_INCLUDE` | `LIB`, `LINK`, `_LINK_`, `CCC_OVERRIDE_OPTIONS` |
-| `cl`, `clang-cl` | `INCLUDE`, `EXTERNAL_INCLUDE`, `CL`, `_CL_` | `LIB`, `LINK`, `_LINK_`, `CL`, `_CL_` |
+| `cl` | `INCLUDE`, `EXTERNAL_INCLUDE`, `CL`, `_CL_` | `LIB`, `LINK`, `_LINK_`, `CL`, `_CL_` |
+| `clang-cl` | those of `cl`, and `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `CCC_OVERRIDE_OPTIONS` | those of `cl`, and `CCC_OVERRIDE_OPTIONS` |
 
 For macOS targets `gcc`, `clang` and Apple clang also watch `SDKROOT` and
 `MACOSX_DEPLOYMENT_TARGET`, for compiles and links. Archives and copies watch none.

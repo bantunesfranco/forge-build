@@ -20,7 +20,19 @@ pub fn watched(compiler: Compiler, os: Os, kind: TaskKind) -> &'static [&'static
         // Archivers read nothing forge does not set itself; copies run nothing.
         (TaskKind::Archive | TaskKind::Copy, _, _) => &[],
 
-        (TaskKind::Compile, Msvc | ClangCl, _) => &["CL", "EXTERNAL_INCLUDE", "INCLUDE", "_CL_"],
+        (TaskKind::Compile, Msvc, _) => &["CL", "EXTERNAL_INCLUDE", "INCLUDE", "_CL_"],
+        // `clang-cl` is the clang driver: it reads clang's variables as well
+        // as `cl`'s.
+        (TaskKind::Compile, ClangCl, _) => &[
+            "CCC_OVERRIDE_OPTIONS",
+            "CL",
+            "CPATH",
+            "CPLUS_INCLUDE_PATH",
+            "C_INCLUDE_PATH",
+            "EXTERNAL_INCLUDE",
+            "INCLUDE",
+            "_CL_",
+        ],
         (TaskKind::Compile, Clang, Os::Windows) => &[
             "CCC_OVERRIDE_OPTIONS",
             "COMPILER_PATH",
@@ -73,7 +85,15 @@ pub fn watched(compiler: Compiler, os: Os, kind: TaskKind) -> &'static [&'static
 
         // Links go through the compiler driver, so `cl` reads its own
         // variables as well as the linker's.
-        (TaskKind::Link, Msvc | ClangCl, _) => &["CL", "LIB", "LINK", "_CL_", "_LINK_"],
+        (TaskKind::Link, Msvc, _) => &["CL", "LIB", "LINK", "_CL_", "_LINK_"],
+        (TaskKind::Link, ClangCl, _) => &[
+            "CCC_OVERRIDE_OPTIONS",
+            "CL",
+            "LIB",
+            "LINK",
+            "_CL_",
+            "_LINK_",
+        ],
         (TaskKind::Link, Clang, Os::Windows) => &["CCC_OVERRIDE_OPTIONS", "LIB", "LINK", "_LINK_"],
         (TaskKind::Link, Clang | AppleClang, Os::Macos) => &[
             "CCC_OVERRIDE_OPTIONS",
@@ -329,15 +349,39 @@ mod tests {
     }
 
     #[test]
-    fn cl_and_clang_cl_lists() {
-        for compiler in [Compiler::Msvc, Compiler::ClangCl] {
-            check(
-                compiler,
-                Os::Windows,
-                &["CL", "EXTERNAL_INCLUDE", "INCLUDE", "_CL_"],
-                &["CL", "LIB", "LINK", "_CL_", "_LINK_"],
-            );
-        }
+    fn cl_lists() {
+        check(
+            Compiler::Msvc,
+            Os::Windows,
+            &["CL", "EXTERNAL_INCLUDE", "INCLUDE", "_CL_"],
+            &["CL", "LIB", "LINK", "_CL_", "_LINK_"],
+        );
+    }
+
+    #[test]
+    fn clang_cl_reads_the_clang_driver_variables_too() {
+        check(
+            Compiler::ClangCl,
+            Os::Windows,
+            &[
+                "CCC_OVERRIDE_OPTIONS",
+                "CL",
+                "CPATH",
+                "CPLUS_INCLUDE_PATH",
+                "C_INCLUDE_PATH",
+                "EXTERNAL_INCLUDE",
+                "INCLUDE",
+                "_CL_",
+            ],
+            &[
+                "CCC_OVERRIDE_OPTIONS",
+                "CL",
+                "LIB",
+                "LINK",
+                "_CL_",
+                "_LINK_",
+            ],
+        );
     }
 
     #[test]
