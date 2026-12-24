@@ -3,7 +3,13 @@
 //! pinned and the toolchain is a fake, so nothing here depends on the host.
 mod common;
 
-use std::{fs, io, path::Path, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 
 use common::{Fixture, VersionStub};
 use forge_build::{
@@ -12,6 +18,7 @@ use forge_build::{
     configure::model::Invocation,
     database::{Database, RecordEnv},
     executor::{CommandSpec, Executor, Outcome},
+    explain::explain_arg,
     fingerprint::{command_hash, compiler_identity},
     graph::{Graph, TaskKind},
     planner::DirtyReason,
@@ -261,13 +268,13 @@ fn run(f: &Fixture, exec: &Fake, env: &[(&str, &str)]) -> Vec<String> {
     ran
 }
 
-/// Every compile is dirty because its command changed, and nothing else is
-/// dirty for a reason of its own.
+/// Every compile is dirty because `CPATH` changed, and nothing else is dirty
+/// for a reason of its own.
 fn assert_compiles_dirty(f: &Fixture, env: &[(&str, &str)]) {
     let (graph, plan) = plan(&load(f, "x86_64-linux", env));
     for (id, task) in graph.tasks.iter().enumerate() {
         match (task.kind, plan.dirty.get(&id)) {
-            (TaskKind::Compile, Some(DirtyReason::CommandChanged)) => {}
+            (TaskKind::Compile, Some(DirtyReason::EnvChanged { name, .. })) if name == "CPATH" => {}
             (TaskKind::Archive | TaskKind::Link, Some(DirtyReason::InputRebuilt(_))) => {}
             (kind, reason) => panic!("{kind:?}: {reason:?}"),
         }
@@ -367,4 +374,310 @@ fn records_outside_a_selected_target_keep_their_environment() {
         .collect();
     compiles.sort();
     assert_eq!(compiles, ["/all", "/lib-only"]);
+}
+
+/// The reason of each dirty task, keyed by what `Fake::take` calls it: the
+/// source of a compile, else `archive` or `link`.
+fn reasons(f: &Fixture, env: &[(&str, &str)]) -> BTreeMap<String, DirtyReason> {
+    let (graph, plan) = plan(&load(f, "x86_64-linux", env));
+    plan.dirty
+        .into_iter()
+        .map(|(id, reason)| (task_name(&graph, id), reason))
+        .collect()
+}
+
+fn task_name(graph: &Graph, id: usize) -> String {
+    let task = &graph.tasks[id];
+    match task.kind {
+        TaskKind::Compile => task.inputs[0].display().to_string(),
+        TaskKind::Archive => "archive".to_string(),
+        TaskKind::Link => "link".to_string(),
+        TaskKind::Copy => "copy".to_string(),
+    }
+}
+
+fn env_changed(name: &str, old: Option<&str>, new: Option<&str>) -> DirtyReason {
+    DirtyReason::EnvChanged {
+        name: name.to_string(),
+        old: old.map(str::to_string),
+        new: new.map(str::to_string),
+    }
+}
+
+/// Builds under `before`, then gives the reason both compiles are dirty under
+/// `after`.
+fn compile_reason(f: &Fixture, before: &[(&str, &str)], after: &[(&str, &str)]) -> DirtyReason {
+    run(f, &Fake::default(), before);
+    let mut reasons = reasons(f, after);
+    let util = reasons.remove("util.c").expect("util.c is dirty");
+    assert_eq!(reasons.remove("main.c").as_ref(), Some(&util));
+    util
+}
+
+#[test]
+fn a_changed_variable_is_named_with_its_old_and_new_value() {
+    let f = clang();
+    assert_eq!(
+        compile_reason(&f, &[("CPATH", "/a")], &[("CPATH", "/b")]),
+        env_changed("CPATH", Some("/a"), Some("/b"))
+    );
+}
+
+#[test]
+fn a_variable_that_was_unset_now_is_named() {
+    let f = clang();
+    assert_eq!(
+        compile_reason(&f, &[("CPATH", "/a")], &[]),
+        env_changed("CPATH", Some("/a"), None)
+    );
+}
+
+#[test]
+fn a_newly_set_variable_is_named() {
+    // nothing was set, so the records say "none", which is not "unknown"
+    let f = clang();
+    assert_eq!(
+        compile_reason(&f, &[], &[("C_INCLUDE_PATH", "/c")]),
+        env_changed("C_INCLUDE_PATH", None, Some("/c"))
+    );
+}
+
+#[test]
+fn a_toolchain_env_name_is_named_too_and_the_first_by_name_wins() {
+    let f = clang();
+    f.write(
+        "toolchain.toml",
+        "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\nenv = [\"MY_WRAPPER\"]\n",
+    );
+    // `CPATH` is the same; of the two that differ, `MY_WRAPPER` sorts first.
+    let before = [("CPATH", "/a"), ("SOURCE_DATE_EPOCH", "1")];
+    let after = [
+        ("CPATH", "/a"),
+        ("MY_WRAPPER", "on"),
+        ("SOURCE_DATE_EPOCH", "2"),
+    ];
+    assert_eq!(
+        compile_reason(&f, &before, &after),
+        env_changed("MY_WRAPPER", None, Some("on"))
+    );
+}
+
+/// Gives `util.c` another command line.
+fn define_in_util(f: &Fixture) {
+    let old = "sources = [\"util.c\"]\n";
+    let new = "sources = [\"util.c\"]\ndefines = [\"EXTRA\"]\n";
+    f.write("project.toml", &MANIFEST.replace(old, new));
+}
+
+#[test]
+fn a_changed_command_under_the_same_environment_is_not_blamed_on_it() {
+    let f = clang();
+    let env = [("CPATH", "/a")];
+    run(&f, &Fake::default(), &env);
+    define_in_util(&f);
+    assert_eq!(reasons(&f, &env)["util.c"], DirtyReason::CommandChanged);
+    // when both changed, the environment is reported
+    assert_eq!(
+        reasons(&f, &[("CPATH", "/b")])["util.c"],
+        env_changed("CPATH", Some("/a"), Some("/b"))
+    );
+}
+
+#[test]
+fn a_link_with_a_changed_environment_is_not_cut_off() {
+    let f = clang();
+    let exec = Fake::default();
+    run(&f, &exec, &[("CPATH", "/a"), ("LIBRARY_PATH", "/l")]);
+    // the objects come out the same, but the link reads another environment
+    assert_eq!(
+        run(&f, &exec, &[("CPATH", "/b"), ("LIBRARY_PATH", "/m")]),
+        ["link", "main.c", "util.c"]
+    );
+}
+
+/// Rewrites the database the way forge wrote version 1: each hash covers the
+/// command alone, and no environment is recorded.
+fn write_as_v1(f: &Fixture) {
+    let project = load(f, "x86_64-linux", &[]);
+    let (graph, plan) = plan(&project);
+    let mut tasks = BTreeMap::new();
+    for (id, task) in graph.tasks.iter().enumerate() {
+        let rec = &plan.db.tasks[&task.outputs[0]];
+        let spec = &plan.specs[id];
+        let identity = compiler_identity(&VersionStub, &spec.program, &project.root);
+        // postcard writes a tuple as it writes a struct of the same fields
+        let old = (
+            command_hash(spec, &identity),
+            &rec.declared_inputs,
+            &rec.inputs,
+            &rec.outputs,
+        );
+        tasks.insert(task.outputs[0].clone(), old);
+    }
+    let bytes = postcard::to_allocvec(&(1u32, tasks)).unwrap();
+    fs::write(db_path(&project), bytes).unwrap();
+}
+
+fn db_file(f: &Fixture) -> PathBuf {
+    db_path(&load(f, "x86_64-linux", &[]))
+}
+
+fn db_version(f: &Fixture) -> u8 {
+    fs::read(db_file(f)).unwrap()[0]
+}
+
+const SET: [(&str, &str); 2] = [("CPATH", "/inc"), ("LIBRARY_PATH", "/lib")];
+
+/// A project built under [`SET`] whose database is then a version-1 file.
+fn built_with_v1() -> (Fixture, Fake) {
+    let f = clang();
+    let exec = Fake::default();
+    run(&f, &exec, &SET);
+    write_as_v1(&f);
+    (f, exec)
+}
+
+#[test]
+fn upgrading_from_version_1_rebuilds_nothing_and_records_the_environment() {
+    let (f, exec) = built_with_v1();
+
+    let (_, adopted) = plan(&load(&f, "x86_64-linux", &SET));
+    assert_eq!(adopted.dirty, BTreeMap::new());
+    assert!(adopted.adopted);
+    assert_eq!(db_version(&f), 1, "planning writes nothing");
+
+    // nothing runs, and the database is saved all the same
+    assert_eq!(run(&f, &exec, &SET), [""; 0]);
+    assert_eq!(db_version(&f), 2);
+    for (kind, env, vars) in recorded(&f) {
+        let set = match kind {
+            TaskKind::Compile => Some(("CPATH", "/inc")),
+            TaskKind::Link => Some(("LIBRARY_PATH", "/lib")),
+            TaskKind::Archive | TaskKind::Copy => None,
+        };
+        assert_eq!(
+            matches!(env, RecordEnv::Entry(_)),
+            set.is_some(),
+            "{kind:?}"
+        );
+        assert_eq!(env == RecordEnv::None, set.is_none(), "{kind:?}");
+        let expected: Vec<(String, String)> = set
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(vars, Some(expected), "{kind:?}");
+    }
+    assert!(!plan(&load(&f, "x86_64-linux", &SET)).1.adopted);
+
+    // from here on a change is seen and named
+    let changed = reasons(&f, &[("CPATH", "/other"), ("LIBRARY_PATH", "/lib")]);
+    let expected = env_changed("CPATH", Some("/inc"), Some("/other"));
+    assert_eq!(changed["util.c"], expected);
+    assert_eq!(changed["main.c"], expected);
+    let relink = reasons(&f, &[("CPATH", "/inc")]);
+    assert_eq!(
+        relink,
+        BTreeMap::from([(
+            "link".to_string(),
+            env_changed("LIBRARY_PATH", Some("/lib"), None)
+        )])
+    );
+}
+
+#[test]
+fn a_version_1_record_with_a_changed_command_is_not_adopted() {
+    let (f, _) = built_with_v1();
+    define_in_util(&f);
+
+    let (graph, plan) = plan(&load(&f, "x86_64-linux", &SET));
+    assert!(plan.adopted, "the other tasks are");
+    for (id, task) in graph.tasks.iter().enumerate() {
+        let rec = &plan.db.tasks[&task.outputs[0]];
+        let name = task_name(&graph, id);
+        assert_eq!(rec.env == RecordEnv::Unknown, name == "util.c", "{name}");
+        match name.as_str() {
+            "util.c" => assert_eq!(plan.dirty[&id], DirtyReason::CommandChanged),
+            "main.c" => assert!(!plan.dirty.contains_key(&id)),
+            _ => assert!(
+                matches!(plan.dirty[&id], DirtyReason::InputRebuilt(_)),
+                "{name}: {:?}",
+                plan.dirty[&id]
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_version_1_record_is_adopted_when_the_task_is_dirty_for_another_reason() {
+    let (f, _) = built_with_v1();
+    f.write("util.c", "int util(void) { return 2; }\n");
+    assert_eq!(
+        reasons(&f, &SET)["util.c"],
+        DirtyReason::InputChanged(PathBuf::from("util.c"))
+    );
+}
+
+#[test]
+fn version_1_records_outside_a_selected_target_stay_unknown() {
+    let (f, exec) = built_with_v1();
+    let project = load(&f, "x86_64-linux", &SET);
+    let graph = Graph::from_project(&project)
+        .unwrap()
+        .select_target(&project, "util")
+        .unwrap();
+    build(&project, &graph, &exec, BuildOptions::default()).unwrap();
+    assert_eq!(exec.take(), [""; 0]);
+
+    assert_eq!(db_version(&f), 2);
+    let mut unknown: Vec<TaskKind> = recorded(&f)
+        .into_iter()
+        .filter(|(_, env, _)| *env == RecordEnv::Unknown)
+        .map(|(kind, ..)| kind)
+        .collect();
+    unknown.sort_by_key(|&kind| kind_order(kind));
+    assert_eq!(unknown, [TaskKind::Compile, TaskKind::Link]);
+}
+
+#[test]
+fn a_build_with_nothing_to_do_and_nothing_to_adopt_leaves_the_database_alone() {
+    let f = clang();
+    let exec = Fake::default();
+    run(&f, &exec, &SET);
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    fs::File::options()
+        .write(true)
+        .open(db_file(&f))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    assert_eq!(run(&f, &exec, &SET), [""; 0]);
+    assert_eq!(fs::metadata(db_file(&f)).unwrap().modified().unwrap(), old);
+}
+
+#[test]
+fn explain_on_a_version_1_database_writes_nothing() {
+    let (f, _) = built_with_v1();
+    let before = fs::read(db_file(&f)).unwrap();
+    let project = load(&f, "x86_64-linux", &SET);
+    for arg in [None, Some(Path::new("util.c"))] {
+        let text = explain_arg(&project, arg, &f.root, &VersionStub).unwrap();
+        assert!(!text.contains("rebuild"), "{text}");
+        assert!(text.contains("up to date"), "{text}");
+    }
+    assert_eq!(fs::read(db_file(&f)).unwrap(), before);
+}
+
+#[test]
+fn explain_names_the_changed_variable() {
+    let f = clang();
+    run(&f, &Fake::default(), &SET);
+    let project = load(&f, "x86_64-linux", &[("LIBRARY_PATH", "/lib")]);
+    for arg in [None, Some(Path::new("util.c"))] {
+        let text = explain_arg(&project, arg, &f.root, &VersionStub).unwrap();
+        assert!(
+            text.contains("CPATH changed (was /inc, now unset)"),
+            "{text}"
+        );
+    }
 }
