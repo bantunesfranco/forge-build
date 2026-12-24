@@ -673,7 +673,7 @@ upgrading rebuilds nothing: the first build records the current values.
 
 The lists cover forge's own compiles and links. A change to one of these variables
 does not redo a `system` probe or a `cmake` dependency's build (see Dependency
-cache); `forge clean --all` does.
+cache); pass `--refresh-deps` to redo them.
 
 ## Source map
 
