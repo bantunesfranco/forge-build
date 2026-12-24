@@ -5,8 +5,11 @@ name: Release
 # with a pre-release suffix (`v0.2.0-rc.1`) and every 0.x version are
 # GitHub pre-releases.
 #
-# crates.io needs the repository secret CARGO_REGISTRY_TOKEN (a token with the
-# publish-update scope, or publish-new for the very first upload).
+# crates.io accepts this workflow through Trusted Publishing: the tag-only
+# `crates-io` job trades GitHub's OIDC token for a short-lived crates.io
+# token, so no registry secret is stored. The crate's trusted publisher on
+# crates.io names this repository, `release.yml` and the `release`
+# environment.
 #
 # A pull request that changes this file or Cargo.toml only builds the archives
 # and runs `cargo publish --dry-run`, so the workflow is tested before a tag
@@ -29,24 +32,28 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           # 22.04: an older glibc, so the binary runs on more distributions.
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
-          - { os: macos-latest, target: aarch64-apple-darwin, archive: tar.gz }
-          - { os: macos-latest, target: x86_64-apple-darwin, archive: tar.gz }
+          - { os: ubuntu-22.04, name: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu, archive: tar.gz }
+          - { os: windows-latest, name: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc, archive: zip }
+          # Both macOS archives from one arm64 runner (x86_64 is cross-built):
+          # GitHub's macOS runners are often short, and one job needs one.
+          - { os: macos-latest, name: apple-darwin, targets: "aarch64-apple-darwin,x86_64-apple-darwin", archive: tar.gz }
+    env:
+      # Comma-separated target triples, one archive each.
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Check the tag matches Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
@@ -60,49 +67,66 @@ jobs:
           fi
 
       - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          for target in ${TARGETS//,/ }; do
+            cargo build --locked --release --target "$target"
+          done
 
       - name: Package
         shell: bash
         run: |
-          name="forge-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
-          if [ "${{ github.event_name }}" = pull_request ]; then name="forge-test-${{ matrix.target }}"; fi
-          dir="dist/$name"
-          mkdir -p "$dir"
           exe=""
           if [ "$RUNNER_OS" = Windows ]; then exe=".exe"; fi
-          cp "target/${{ matrix.target }}/release/forge$exe" "target/${{ matrix.target }}/release/forge-build$exe" "$dir/"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$dir/"
-          cd dist
-          if [ "${{ matrix.archive }}" = zip ]; then
-            7z a -tzip "$name.zip" "$name" > /dev/null
-            sha256sum "$name.zip" > "$name.zip.sha256"
-          else
-            tar czf "$name.tar.gz" "$name"
-            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          fi
-          rm -rf "$name"
-          ls -l
+          for target in ${TARGETS//,/ }; do
+            name="forge-${GITHUB_REF_NAME#v}-$target"
+            if [ "${{ github.event_name }}" = pull_request ]; then name="forge-test-$target"; fi
+            dir="dist/$name"
+            mkdir -p "$dir"
+            cp "target/$target/release/forge$exe" "target/$target/release/forge-build$exe" "$dir/"
+            cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$dir/"
+            (
+              cd dist
+              if [ "${{ matrix.archive }}" = zip ]; then
+                7z a -tzip "$name.zip" "$name" > /dev/null
+                sha256sum "$name.zip" > "$name.zip.sha256"
+              else
+                tar czf "$name.tar.gz" "$name"
+                shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+              fi
+              rm -rf "$name"
+            )
+          done
+          ls -l dist
 
       # Native builds only: the x86_64 macOS binary is cross-built on an arm64
       # runner and is not run here.
       - name: Smoke test
-        if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
         run: |
           exe=""
           if [ "$RUNNER_OS" = Windows ]; then exe=".exe"; fi
-          "target/${{ matrix.target }}/release/forge$exe" --version
-          "target/${{ matrix.target }}/release/forge-build$exe" --version
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          for target in ${TARGETS//,/ }; do
+            if [ "$target" != "$host" ]; then
+              echo "skipping $target (not $host)"
+              continue
+            fi
+            "target/$target/release/forge$exe" --version
+            "target/$target/release/forge-build$exe" --version
+          done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: forge-${{ matrix.target }}
+          name: forge-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
-  crates-io:
-    name: Publish to crates.io
+  # The package check runs for pull requests too. It builds the crate, so it
+  # holds no `id-token` permission: a build script must never be able to ask
+  # for a token that crates.io would take.
+  crate:
+    name: Check the crate
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -115,25 +139,51 @@ jobs:
       - name: Check the package
         run: cargo publish --locked --dry-run
 
+  # Tags only, and the only job that may ask for an OIDC token. It runs in the
+  # `release` environment, which the crate's trusted publisher on crates.io
+  # can require.
+  crates-io:
+    name: Publish to crates.io
+    needs: [build, crate]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      # For the OIDC token that Trusted Publishing exchanges.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
       # Re-running a tag whose GitHub Release step failed must not fail here:
       # a version that crates.io already has is skipped.
-      - name: Publish
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Already on crates.io?
+        id: check
         run: |
-          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "::error::the repository secret CARGO_REGISTRY_TOKEN is not set"
-            exit 1
-          fi
           name=$(grep -m1 '^name = ' Cargo.toml | cut -d'"' -f2)
           version="${GITHUB_REF_NAME#v}"
           status=$(curl -s -o /dev/null -w '%{http_code}' -A "$name release workflow" "https://crates.io/api/v1/crates/$name/$version")
           if [ "$status" = 200 ]; then
             echo "$name $version is already on crates.io; skipping"
-            exit 0
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
           fi
-          cargo publish --locked
+
+      - name: crates.io token (Trusted Publishing)
+        id: auth
+        if: steps.check.outputs.published == 'false'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish
+        if: steps.check.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
 
   publish:
     name: Publish GitHub Release

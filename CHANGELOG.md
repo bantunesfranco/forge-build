@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- CI runs everything for macOS in one job, and the release builds both macOS archives in one job, so each needs one macOS runner. A new `CI result` check passes when every job succeeds; a macOS job cancelled because no runner was available only warns, and one that fails fails it. CI also lints the workflow files with actionlint.
+
 ## 0.3.0
 
 Third test release. Adds `forge test`, `forge install`, early cutoff, a dependency cache and build logs. Manifests written for 0.2.0 keep working, except that `test` is now reserved in `lib` tables (see Changed).
