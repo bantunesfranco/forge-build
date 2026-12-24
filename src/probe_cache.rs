@@ -22,7 +22,7 @@ use crate::{
     database::write_atomic,
     executor::{CommandSpec, Executor, Outcome},
     fingerprint, platform,
-    tool_cache::{self, FileStamp, Host, ToolKey, XCODE_SELECT_LINK},
+    tool_cache::{self, Host, ToolKey, XCODE_SELECT_LINK},
 };
 
 /// The file's name in the build root.
@@ -30,7 +30,7 @@ pub(crate) const FILE: &str = "tools.db";
 
 /// Bump when the layout changes. It leads the file, and a file of any other
 /// version is not read.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// What of this process's surroundings decides which file a program name runs
 /// and what that file says it is. The fields are those of [`Host`].
@@ -158,7 +158,7 @@ fn decode(bytes: &[u8]) -> Option<Entries> {
 /// Whether every path of `key` is Unicode: the file can hold no other, and
 /// writing one would fail the whole save.
 fn can_be_written(key: &ToolKey) -> bool {
-    let files = key.files.iter().map(|(path, _)| path);
+    let files = key.files.iter().chain(&key.others).map(|(path, _)| path);
     let xcode = key.xcode.iter().flat_map(|x| &x.select_link);
     files.chain(xcode).all(|path| path.to_str().is_some())
 }
@@ -233,23 +233,26 @@ impl ProbeCache {
     }
 
     /// The answer to `probe`: the kept one, else what `exec` gives. Whatever a
-    /// program that ran answered is kept, an error exit too (Apple's `ar` has
-    /// no `--version`): the key covers the program, so it would answer the
-    /// same again.
+    /// program that exited answered is kept, with an error too (Apple's `ar`
+    /// has no `--version`): the key covers the program, so it would answer the
+    /// same again. A launcher has no key, and one that a signal ended may do
+    /// better next time.
     fn run<E: Executor + ?Sized>(&self, probe: &CommandSpec, exec: &E) -> io::Result<Outcome> {
         if let Some(outcome) = self.hit(probe) {
             return Ok(outcome);
         }
         let host = self.surroundings.host(probe);
-        // stamped before the probe, to see the binary replaced meanwhile
-        let before = tool_cache::resolve(&probe.program, &host)
-            .and_then(|path| FileStamp::of(&path).map(|stamp| (path, stamp)));
+        // stamped before the probe, to see a program replaced meanwhile
+        let before = tool_cache::found_programs(&probe.program, &host);
         let outcome = exec.run(probe)?;
 
-        if let Some(before) = before
+        if outcome.code.is_some()
+            && let Some(before) = before
             && let said = format!("{}\n{}", outcome.stdout, outcome.stderr)
             && let Some(key) = ToolKey::new(&probe.program, &said, &host)
-            && key.files.first() == Some(&before)
+            && before
+                .iter()
+                .eq(key.files.iter().take(1).chain(&key.others))
             && can_be_written(&key)
         {
             let entry = Entry {
@@ -396,6 +399,8 @@ mod tests {
         /// A tool that is replaced each time it is probed.
         replaced: Option<&'static str>,
         replacements: AtomicUsize,
+        /// Added to the version the tools say they are.
+        upgrades: usize,
     }
 
     impl Tools {
@@ -434,7 +439,8 @@ mod tests {
                     .entry(spec.program.clone())
                     .or_default() += 1;
                 outcome.stdout = format!(
-                    "clang version 17.0.0 ({})\nTarget: x86_64-pc-linux-gnu\nInstalledDir: {}\n",
+                    "clang version {}.0.0 ({})\nTarget: x86_64-pc-linux-gnu\nInstalledDir: {}\n",
+                    17 + self.upgrades,
                     spec.program,
                     self.bin.display()
                 );
@@ -799,6 +805,54 @@ mod tests {
             cache.save();
         }
         assert_eq!(none.0.load(Ordering::Relaxed), 2);
+        assert!(!f.database().exists());
+    }
+
+    /// A launcher stays as it is while the compiler behind it is upgraded.
+    #[test]
+    fn an_upgrade_behind_a_script_is_built_again() {
+        let mut f = Fixture::new();
+        tool(&f.bin(), "clang++", "#!/bin/sh\nexec /opt/g++ \"$@\"\n");
+        // detection and the identity each ask, as without a cache
+        let asked = counts(&[("clang++", 2)]);
+        f.build(f.surroundings());
+        assert_eq!(
+            f.exec.take(),
+            counts(&[("ar", 1), ("clang", 1), ("clang++", 2)])
+        );
+        let same = f.load(f.surroundings());
+        assert!(f.prepare(&same).dirty.is_empty());
+        assert_eq!(f.exec.take(), asked);
+
+        f.exec.upgrades = 1;
+        let upgraded = f.load(f.surroundings());
+        assert!(!f.prepare(&upgraded).dirty.is_empty());
+        assert_eq!(f.exec.take(), asked);
+    }
+
+    /// Answers as a probe that a signal ended.
+    struct Killed(AtomicUsize);
+    impl Executor for Killed {
+        fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Outcome {
+                code: None,
+                stdout: "clang version 17".into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_probe_that_a_signal_ended_is_not_kept() {
+        let f = Fixture::new();
+        let killed = Killed(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let cache = ProbeCache::load(f.database(), f.surroundings());
+            compiler_identity(&cache.through(&killed), "clang", &f.root);
+            cache.save();
+        }
+        assert_eq!(killed.0.load(Ordering::Relaxed), 2);
         assert!(!f.database().exists());
     }
 
