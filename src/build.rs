@@ -754,7 +754,8 @@ pub fn build_logged(
 }
 
 pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -> BuildPlan {
-    // ---- plan: no process is run for tasks that are up to date ----
+    // ---- plan: no process is run for tasks that are up to date, nor to ask a
+    // tool what it is if nothing about it changed ----
     let db_file = db_path(project);
     let mut db = Database::load_or_empty(&db_file);
 
@@ -767,13 +768,13 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
         .iter()
         .map(|t| command_for(t, project))
         .collect();
-    // one identity per distinct compiler program (C and C++ may differ)
-    let mut identities: std::collections::HashMap<&str, String> = Default::default();
-    for spec in specs.iter().filter(|s| s.program != COPY_PROGRAM) {
-        identities
-            .entry(spec.program.as_str())
-            .or_insert_with(|| fingerprint::compiler_identity(exec, &spec.program, &project.root));
-    }
+    // one identity per distinct tool program (C and C++ may differ)
+    let programs = specs
+        .iter()
+        .map(|s| s.program.as_str())
+        .filter(|&program| program != COPY_PROGRAM)
+        .collect();
+    let identities = project.probes.identities(programs, &project.root, exec);
     let identity = |spec: &CommandSpec| {
         identities
             .get(spec.program.as_str())

@@ -21,6 +21,7 @@
 - The `headers:` line of `forge explain` lists only the headers in the project directory or in an include directory of the compile. Standard and system headers are tracked but not listed, and a rebuild reason still names one that changed.
 - `forge.db` is now version 3: it records the watched values, and holds each distinct header state once, in a table that the records share. Versions 1 and 2 still load, and converting them rebuilds nothing by itself. The first build records the current watched values as the baseline, and saves `forge.db` even when nothing ran. A forge older than this one cannot read the new file and rebuilds everything.
 - A build with nothing to do hashes the tracked files in parallel, and checks records with hashed lookups that share one copy of each header path. Tracking every system header keeps a no-op build of a 1,000-compile project as fast as before.
+- A build with nothing to do no longer runs the compilers and the archiver to check their version: the answers are kept in `build/tools.db`. They are asked again when the program that the name resolves to changes, when a clang configuration file changes, or, on macOS, when the selected Xcode, `DEVELOPER_DIR` or `TOOLCHAINS` changes. Scripts and known launchers (`ccache`, `mpicc` and the like) are still asked on every build. A compiled launcher under another name that runs a compiler elsewhere is not seen through; after upgrading the compiler behind one, run `forge clean --all`, which (as deleting `build/tools.db` does) forces a re-check.
 
 ### Fixed
 

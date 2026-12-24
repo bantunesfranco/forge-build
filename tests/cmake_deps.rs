@@ -794,7 +794,7 @@ fn prepare_run(
         refresh_deps,
         ..f.invocation()
     };
-    let mut p = f.load_with(&inv, &ProcessExecutor).unwrap();
+    let mut p = f.load_with(&inv, exec).unwrap();
     prepare_all(&mut p, Phase::Build, exec, 2).unwrap_or_else(|e| panic!("{e}"));
     (p, log)
 }
@@ -934,7 +934,13 @@ fn another_compiler_builds_again() {
     let (_, log) = prepare_run(&g.f, logs.path(), &Compiler("1.0"), false);
     assert!(cached(&run_texts(&log).0));
 
-    // The same program, upgraded: the configure arguments did not change.
+    // The same program, upgraded: the configure arguments did not change. An
+    // upgrade is seen by the program's files; this one only changes what the
+    // fake says, so forget what was kept of its answers.
+    let kept = g.f.root.join("build/tools.db");
+    if kept.exists() {
+        fs::remove_file(kept).unwrap();
+    }
     let (_, log) = prepare_run(&g.f, logs.path(), &Compiler("2.0"), false);
     let (text, _) = run_texts(&log);
     assert!(built(&text), "{text}");

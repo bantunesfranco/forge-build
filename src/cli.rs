@@ -1549,6 +1549,29 @@ cxx = \"my-c++\"
     }
 
     #[test]
+    fn only_clean_all_removes_the_tool_cache() {
+        let (_t, root) = project_dir();
+        let manifest = root.join("project.toml");
+        let clean = |args: &[&str]| {
+            let manifest = ["--manifest", manifest.to_str().unwrap(), "clean"];
+            run_with(cli(&[&manifest[..], args].concat()), &Clang).unwrap();
+        };
+        clean(&[]);
+        assert!(
+            !root.join("build").exists(),
+            "nothing to clean, nothing made"
+        );
+
+        fs::create_dir_all(root.join("build/debug")).unwrap();
+        fs::write(root.join("build/tools.db"), "").unwrap();
+        clean(&[]);
+        assert!(!root.join("build/debug").exists());
+        assert!(root.join("build/tools.db").is_file());
+        clean(&["--all"]);
+        assert!(!root.join("build").exists());
+    }
+
+    #[test]
     fn a_malformed_opt_is_an_error() {
         let (_t, root) = project_dir();
         let e = load_project(

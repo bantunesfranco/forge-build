@@ -557,6 +557,19 @@ the first reason that applies:
 | `list of inputs changed` | A source was added or removed. |
 | `<path> changed` | A source, a header, or a linked library differs from what was recorded. |
 
+**Compiler identity.** Forge asks each compiler and the archiver what it is
+(`--version`, or `cl /Bv`) and keeps the answer in `build/tools.db`, so that a build
+with nothing to do need not start them. It asks again when the program that the name
+resolves to changes (another file, size or modification time), when a clang
+configuration file changes, or, on macOS, when the selected Xcode, `DEVELOPER_DIR` or
+`TOOLCHAINS` changes. Scripts (`#!`, `.bat`, `.cmd`) and known launchers (`ccache`,
+`sccache`, `distcc`, `icecc`, `buildcache` and the MPI wrappers `mpicc`, `mpicxx` and
+`mpic++`) are asked on every build. A compiled launcher under another name that runs a
+compiler elsewhere is not seen through; after upgrading the compiler behind one, run
+`forge clean --all`. That (or deleting `build/tools.db`) forces a re-check, which a new
+clang configuration file in a system or user configuration directory needs too;
+`forge clean` without `--all` keeps the file.
+
 **Content, not timestamps.** Files are compared by BLAKE3 hash of their bytes, so
 touching a file does nothing and a restored older file is noticed.
 
@@ -617,6 +630,7 @@ build/<profile>/forge.db                 records, header states and watched vari
 build/<profile>/deps.db                  cached probes and CMake builds of dependencies
 build/<profile>/logs/<UTC time>/         build.log, timings.tsv, deps/, test.log; newest 5
 build/<profile>/compile_commands.json    compilation database for editors
+build/tools.db                           cached compiler and archiver versions
 build/compile_commands.json              copy of the one written last
 build/options.toml                       cached --opt values (host builds)
 build/<arch>-<os>/options.toml           cached --opt values (--target builds)
