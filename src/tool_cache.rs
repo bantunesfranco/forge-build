@@ -1,7 +1,7 @@
-//! What a tool program's cached identity (see
-//! `fingerprint::compiler_identity`) depends on: the files that running it
-//! reads and, on macOS, the selected Xcode. While these stay as they were, the
-//! probe would print what it printed before, so it need not run.
+//! What the cached answer of a tool program's probe (`--version`, or `cl /Bv`)
+//! depends on: the files that running it reads and, on macOS, the selected
+//! Xcode and toolchain. While these stay as they were, the probe would print
+//! what it printed before, so it need not run.
 //!
 //! Nothing here runs a process or reads forge's environment: the caller passes
 //! the environment in as a [`Host`].
@@ -46,6 +46,8 @@ pub struct Host<'a> {
     pub windows_dir: Option<&'a Path>,
     /// `DEVELOPER_DIR`, only read on macOS.
     pub developer_dir: Option<&'a str>,
+    /// `TOOLCHAINS`, only read on macOS.
+    pub toolchains: Option<&'a str>,
     /// The target of [`XCODE_SELECT_LINK`], only read on macOS.
     pub xcode_link: Option<&'a Path>,
 }
@@ -79,6 +81,8 @@ impl FileStamp {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Xcode {
     pub developer_dir: Option<String>,
+    /// `TOOLCHAINS`, which the `/usr/bin` launchers pick a toolchain by.
+    pub toolchains: Option<String>,
     pub select_link: Option<PathBuf>,
 }
 
@@ -86,7 +90,7 @@ pub struct Xcode {
 ///
 /// Not seen: a clang configuration file first created in one of the system or
 /// user configuration directories clang was built with. Only the files the
-/// probe output named are watched there; `forge clean` forces a new probe.
+/// probe output named are watched there; `forge clean --all` forces a new probe.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct ToolKey {
     /// The resolved binary first, then the files its probe output leads to,
@@ -238,6 +242,7 @@ fn files_read(binary: &Path, program: &str, probe_output: &str, host: &Host) -> 
 fn xcode(host: &Host) -> Option<Xcode> {
     (host.os == Os::Macos).then(|| Xcode {
         developer_dir: host.developer_dir.map(str::to_string),
+        toolchains: host.toolchains.map(str::to_string),
         select_link: host.xcode_link.map(Path::to_path_buf),
     })
 }
@@ -258,7 +263,8 @@ impl ToolKey {
     }
 
     /// Whether everything is still as it was: `program` resolves to the same
-    /// binary, no file has changed and, on macOS, the same Xcode is selected.
+    /// binary, no file has changed and, on macOS, the same Xcode and toolchain
+    /// are selected.
     pub fn holds(&self, program: &str, host: &Host) -> bool {
         let Some(binary) = resolve(program, host) else {
             return false;
@@ -317,6 +323,7 @@ mod tests {
             system_dir: None,
             windows_dir: None,
             developer_dir: None,
+            toolchains: None,
             xcode_link: None,
         }
     }
@@ -699,6 +706,7 @@ mod tests {
             key.xcode,
             Some(Xcode {
                 developer_dir: Some("/a".into()),
+                toolchains: None,
                 select_link: Some("/b".into()),
             })
         );
@@ -714,6 +722,19 @@ mod tests {
         assert!(key.holds("cc", &mac));
         assert!(!key.holds("cc", &xcode(mac, "/other", "/b")));
         assert!(!key.holds("cc", &xcode(mac, "/a", "/other")));
+        let chosen = Host {
+            toolchains: Some("swift-latest"),
+            ..mac
+        };
+        assert!(!key.holds("cc", &chosen));
+        let with = ToolKey::new("cc", "", &chosen).unwrap();
+        assert!(with.holds("cc", &chosen));
+        assert!(!with.holds("cc", &mac), "unset is not the same");
+        let other = Host {
+            toolchains: Some("other"),
+            ..mac
+        };
+        assert!(!with.holds("cc", &other));
         let unset = Host {
             developer_dir: None,
             ..mac

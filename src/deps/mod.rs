@@ -267,17 +267,20 @@ pub fn prepare_all(
 
 /// What the compilers are: the identity of the C program and, if it is
 /// another one, of the C++ program.
-fn compilers_identity(project: &Project, exec: &dyn Executor) -> String {
+pub(crate) fn compilers_identity(project: &Project, exec: &dyn Executor) -> String {
     let toolchains = &project.toolchains;
     let mut programs = vec![toolchains.c.as_str()];
     if toolchains.cxx != toolchains.c {
         programs.push(&toolchains.cxx);
     }
-    programs
+    let cached = project.probes.through(exec);
+    let identity = programs
         .iter()
-        .map(|program| compiler_identity(exec, program, &project.root))
+        .map(|program| compiler_identity(&cached, program, &project.root))
         .collect::<Vec<_>>()
-        .join("\n--\n")
+        .join("\n--\n");
+    project.probes.save();
+    identity
 }
 
 /// Prepares the `pending` units in order.

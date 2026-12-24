@@ -1,9 +1,8 @@
-//! Persistent build records: what each task looked like the last time it
-//! succeeded, and the identity each tool program last reported.
+//! Persistent build records: what each task looked like the last time it succeeded.
 //!
 //! Only successful tasks are recorded. A task with no record is always rebuilt,
-//! and a program with no identity is asked for it again, so a missing, corrupt
-//! or outdated database can only cost time, never correctness.
+//! so a missing, corrupt or outdated database can only cost time, never
+//! correctness.
 
 use std::{
     borrow::Cow,
@@ -19,8 +18,6 @@ use std::{
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-use crate::tool_cache::ToolKey;
 
 /// Bump when the on-disk layout changes. Versions 1 and 2 are converted on load;
 /// a newer or unknown version is ignored (full rebuild).
@@ -104,25 +101,6 @@ pub enum RecordEnv {
     Entry(u32),
 }
 
-/// What a tool program said it is, and what that answer depended on.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ToolEntry {
-    /// The output of the identity probe (`fingerprint::compiler_identity`).
-    pub identity: String,
-    /// While this holds, the probe would print `identity` again.
-    pub key: ToolKey,
-}
-
-impl ToolEntry {
-    /// Whether every path of the key is Unicode: `forge.db` can hold no other,
-    /// and writing one would fail the whole save.
-    fn can_be_written(&self) -> bool {
-        let files = self.key.files.iter().map(|(path, _)| path);
-        let xcode = self.key.xcode.iter().flat_map(|x| &x.select_link);
-        files.chain(xcode).all(|path| path.to_str().is_some())
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Database {
     pub version: u32,
@@ -132,17 +110,11 @@ pub struct Database {
     /// share are stored once. Each is a list of set variables sorted by name,
     /// and no two are equal.
     envs: Vec<Vec<(String, String)>>,
-    /// Keyed by the program as the commands write it. Entries are kept even if
-    /// a build used none of them: there are only a handful.
-    tools: BTreeMap<String, ToolEntry>,
 }
 
 /// The layout of `forge.db`: a [`Database`] whose records name their inputs by
 /// index into one table, so that a header many compiles read is written once for
 /// each state it was recorded in. Borrowed when written, owned when read.
-///
-/// The fields are written in this order with no names, so a file that lacks one,
-/// such as `tools`, cannot be read.
 #[derive(Serialize, Deserialize)]
 struct DiskDatabase<'a> {
     version: u32,
@@ -151,7 +123,6 @@ struct DiskDatabase<'a> {
     files: Vec<(Cow<'a, Path>, FileState)>,
     tasks: BTreeMap<Cow<'a, Path>, DiskRecord<'a>>,
     envs: Cow<'a, [Vec<(String, String)>]>,
-    tools: Cow<'a, BTreeMap<String, ToolEntry>>,
 }
 
 /// A [`TaskRecord`] as `forge.db` holds it.
@@ -177,30 +148,7 @@ impl Database {
             version: DB_VERSION,
             tasks: BTreeMap::new(),
             envs: Vec::new(),
-            tools: BTreeMap::new(),
         }
-    }
-
-    /// The stored identity of `program`, as the commands write it. It is only
-    /// current while its key [holds](ToolKey::holds).
-    pub fn tool(&self, program: &str) -> Option<&ToolEntry> {
-        self.tools.get(program)
-    }
-
-    /// Stores `entry` for `program`, replacing what was there. An entry that
-    /// `forge.db` cannot hold (a path that is not Unicode) is not stored, and
-    /// the one it would replace is removed.
-    ///
-    /// Returns whether the database changed, so needs saving.
-    pub fn set_tool(&mut self, program: &str, entry: ToolEntry) -> bool {
-        if !entry.can_be_written() {
-            return self.tools.remove(program).is_some();
-        }
-        if self.tool(program) == Some(&entry) {
-            return false;
-        }
-        self.tools.insert(program.to_string(), entry);
-        true
     }
 
     /// What the record of a task that ran with `watched` (the set watched
@@ -302,7 +250,6 @@ impl Database {
             files,
             tasks,
             envs: Cow::Borrowed(&self.envs),
-            tools: Cow::Borrowed(&self.tools),
         }
     }
 
@@ -337,7 +284,6 @@ impl Database {
             version: disk.version,
             tasks: tasks.collect::<Option<_>>()?,
             envs: disk.envs.into_owned(),
-            tools: disk.tools.into_owned(),
         })
     }
 
@@ -452,7 +398,6 @@ mod v1 {
                 version: DB_VERSION,
                 tasks: tasks.collect(),
                 envs: Vec::new(),
-                tools: BTreeMap::new(),
             }
         }
     }
@@ -499,7 +444,6 @@ mod v2 {
                 version: DB_VERSION,
                 tasks: tasks.collect(),
                 envs: old.envs,
-                tools: BTreeMap::new(),
             }
         }
     }
@@ -600,7 +544,6 @@ fn hash_serial<P: AsRef<Path>>(root: &Path, paths: &[P]) -> Vec<FileState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool_cache::{FileStamp, Xcode};
 
     fn record() -> TaskRecord {
         TaskRecord {
@@ -751,7 +694,6 @@ mod tests {
         };
         assert_eq!(db.version, DB_VERSION);
         assert!(db.envs.is_empty());
-        assert!(db.tools.is_empty());
         assert_eq!(
             db.tasks,
             BTreeMap::from([(PathBuf::from("a.o"), converted)])
@@ -867,7 +809,6 @@ mod tests {
         };
         assert_eq!(db.version, DB_VERSION);
         assert_eq!(db.envs, std::slice::from_ref(&env));
-        assert!(db.tools.is_empty());
         assert_eq!(
             db.tasks,
             BTreeMap::from([(PathBuf::from("a.o"), converted)])
@@ -984,7 +925,6 @@ mod tests {
                     },
                 )]),
                 envs: Cow::Owned(Vec::new()),
-                tools: Cow::Owned(BTreeMap::new()),
             };
             postcard::to_allocvec(&disk).unwrap()
         };
@@ -994,150 +934,6 @@ mod tests {
         assert!(decode(&bytes).is_err());
         fs::write(&path, bytes).unwrap();
         assert!(Database::load_or_empty(&path).tasks.is_empty());
-    }
-
-    /// A macOS entry and one for another host, between them with every part a
-    /// key can have.
-    fn tool_entries() -> [(&'static str, ToolEntry); 2] {
-        let stamp = |size, mtime_ns| FileStamp::Present { size, mtime_ns };
-        let apple = ToolEntry {
-            identity: "Apple clang version 17.0.0\nInstalledDir: /x/bin\n".to_string(),
-            key: ToolKey {
-                files: vec![
-                    (PathBuf::from("/x/bin/clang"), stamp(u64::MAX, i128::MAX)),
-                    (PathBuf::from("/x/bin/clang.cfg"), FileStamp::Missing),
-                ],
-                xcode: Some(Xcode {
-                    developer_dir: Some("/Applications/Xcode.app".to_string()),
-                    select_link: Some(PathBuf::from("/Library/Developer/CommandLineTools")),
-                }),
-            },
-        };
-        let gnu = ToolEntry {
-            identity: "GNU ar 2.45".to_string(),
-            key: ToolKey {
-                // before 1970
-                files: vec![(PathBuf::from("/usr/bin/ar"), stamp(1, -1))],
-                xcode: None,
-            },
-        };
-        [("cc", apple), ("ar", gnu)]
-    }
-
-    #[test]
-    fn tool_entries_round_trip_and_stay_without_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("forge.db");
-        let mut db = Database::new();
-        assert_eq!(db.tool("cc"), None);
-        for (program, entry) in tool_entries() {
-            assert!(db.set_tool(program, entry));
-        }
-        // no record names a program: entries are kept whatever was built
-        db.save(&path).unwrap();
-
-        let loaded = Database::load_or_empty(&path);
-        for (program, entry) in tool_entries() {
-            assert_eq!(db.tool(program), Some(&entry));
-            assert_eq!(loaded.tool(program), Some(&entry));
-        }
-        assert_eq!(loaded.tool("c++"), None);
-    }
-
-    #[test]
-    fn setting_a_tool_entry_tells_whether_it_changed() {
-        let [(_, first), (_, second)] = tool_entries();
-        let mut db = Database::new();
-        assert!(db.set_tool("cc", first.clone()));
-        assert!(!db.set_tool("cc", first.clone()));
-        assert!(db.set_tool("cc", second.clone()));
-        assert_eq!(db.tool("cc"), Some(&second));
-        // only the key differs: a touched binary that printed the same
-        let touched = ToolEntry {
-            identity: second.identity.clone(),
-            ..first
-        };
-        assert!(db.set_tool("cc", touched.clone()));
-        assert_eq!(db.tool("cc"), Some(&touched));
-    }
-
-    /// `forge.db` holds paths as Unicode, so a save would fail on any other.
-    #[cfg(unix)]
-    #[test]
-    fn a_tool_key_that_cannot_be_written_is_not_stored() {
-        use std::os::unix::ffi::OsStrExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("forge.db");
-        let odd = PathBuf::from(OsStr::from_bytes(b"/opt/\xff/cc"));
-        let [(_, apple), (_, gnu)] = tool_entries();
-        let mut in_files = gnu.clone();
-        in_files.key.files.push((odd.clone(), FileStamp::Missing));
-        let mut in_xcode = apple;
-        in_xcode.key.xcode.as_mut().unwrap().select_link = Some(odd);
-
-        let mut db = Database::new();
-        assert!(!db.set_tool("cc", in_files.clone()));
-        assert!(!db.set_tool("c++", in_xcode));
-        assert_eq!(db.tool("cc"), None);
-        assert_eq!(db.tool("c++"), None);
-
-        // an older entry is stale, so it goes, and that is a change
-        assert!(db.set_tool("cc", gnu));
-        assert!(db.set_tool("cc", in_files));
-        assert_eq!(db.tool("cc"), None);
-        db.save(&path).unwrap();
-    }
-
-    /// What `FORGE_DEBUG_DB` writes.
-    #[test]
-    fn a_database_with_tool_entries_is_written_as_json() {
-        let mut db = Database::new();
-        for (program, entry) in tool_entries() {
-            db.set_tool(program, entry);
-        }
-        let text = serde_json::to_string_pretty(&db).unwrap();
-        assert!(text.contains("\"GNU ar 2.45\""), "{text}");
-        assert!(text.contains(&i128::MAX.to_string()), "{text}");
-    }
-
-    /// The layout of version 3 before it held tool identities.
-    #[derive(Serialize)]
-    struct DiskWithoutTools<'a> {
-        version: u32,
-        files: Vec<(&'a Path, FileState)>,
-        tasks: BTreeMap<&'a Path, DiskRecord<'a>>,
-        envs: Vec<Vec<(String, String)>>,
-    }
-
-    #[test]
-    fn a_version_3_file_without_tool_entries_gives_empty_database() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("forge.db");
-        let rec = record();
-        let old = DiskWithoutTools {
-            version: 3,
-            files: vec![(Path::new("a.cpp"), FileState::Present([1; 32]))],
-            tasks: BTreeMap::from([(
-                Path::new("a.o"),
-                DiskRecord {
-                    command_hash: rec.command_hash,
-                    declared_inputs: Cow::Owned(rec.declared_inputs),
-                    inputs: vec![0],
-                    outputs: Cow::Owned(rec.outputs),
-                    env: RecordEnv::Entry(0),
-                },
-            )]),
-            envs: vec![vars(&[("CPATH", "/a")])],
-        };
-        let mut bytes = postcard::to_allocvec(&old).unwrap();
-        assert!(decode(&bytes).is_err());
-        fs::write(&path, &bytes).unwrap();
-        assert!(Database::load_or_empty(&path).tasks.is_empty());
-
-        // all it lacks is the table: with an empty one it loads
-        bytes.push(0);
-        assert_eq!(decode(&bytes).unwrap().tasks.len(), 1);
     }
 
     #[test]

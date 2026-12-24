@@ -15,7 +15,6 @@ use crate::{
     fingerprint, flags,
     graph::{Graph, Task, TaskId, TaskKind},
     headers::{self, DepFormat},
-    identities::{self, Surroundings},
     lang::Lang,
     planner::{self, DirtyReason},
     project::Project,
@@ -32,9 +31,6 @@ pub struct BuildPlan {
     /// Whether a record converted from version 1 took today's environment, so
     /// `db` has to be saved even if nothing runs.
     pub adopted: bool,
-    /// Whether a tool program's stored identity changed, so `db` has to be
-    /// saved even if nothing runs.
-    pub tools_changed: bool,
     pub dirty: BTreeMap<TaskId, DirtyReason>,
 }
 
@@ -475,19 +471,6 @@ pub fn build_logged(
     opts: BuildOptions,
     log: &RunLog,
 ) -> Result<(), BuildError> {
-    let surroundings = Surroundings::of_this_process();
-    build_in(project, graph, exec, opts, log, &surroundings)
-}
-
-/// [`build_logged`], seeing `surroundings` instead of this process's own.
-pub(crate) fn build_in(
-    project: &Project,
-    graph: &Graph,
-    exec: &(dyn Executor + Sync),
-    opts: BuildOptions,
-    log: &RunLog,
-    surroundings: &Surroundings,
-) -> Result<(), BuildError> {
     let root = project.root.as_path();
     let jobs = opts.jobs.max(1);
     let n = graph.tasks.len();
@@ -498,9 +481,8 @@ pub(crate) fn build_in(
         hashes,
         watched,
         adopted,
-        tools_changed,
         dirty,
-    } = prepare_in(graph, project, exec, surroundings);
+    } = prepare(graph, project, exec);
     let db_file = db_path(project);
     let save = |db: &mut Database| {
         db.save(&db_file).map_err(|source| BuildError::SaveDb {
@@ -511,12 +493,9 @@ pub(crate) fn build_in(
     if dirty.is_empty() {
         opts.progress.line(format_args!("Build is up to date"));
         log.entry("Build is up to date");
-        // Nothing but the adopted records and tool identities would be lost,
-        // and the next build makes them again, so failing to save them is only
-        // worth a warning.
-        if (adopted || tools_changed)
-            && let Err(e) = save(&mut db)
-        {
+        // Nothing but the adopted records would be lost, and the next build
+        // adopts them again, so failing to save them is only worth a warning.
+        if adopted && let Err(e) = save(&mut db) {
             eprintln!("warning: {e}");
         }
         return Ok(());
@@ -535,7 +514,7 @@ pub(crate) fn build_in(
     let mut launched: std::collections::HashMap<TaskId, Launch> = Default::default();
     let mut running = 0usize;
     let mut failed = 0usize;
-    let mut db_changed = adopted || tools_changed;
+    let mut db_changed = adopted;
     let mut any_ran = false;
     let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration)>();
 
@@ -765,8 +744,7 @@ pub(crate) fn build_in(
         if any_ran {
             return Err(e);
         }
-        // As above: with nothing run, only what the next build makes again is
-        // lost.
+        // As above: with nothing run, only the adopted records are lost.
         eprintln!("warning: {e}");
     }
     if failed > 0 {
@@ -775,18 +753,7 @@ pub(crate) fn build_in(
     Ok(())
 }
 
-/// What a build would do. Nothing is saved: see `adopted` and `tools_changed`.
 pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -> BuildPlan {
-    prepare_in(graph, project, exec, &Surroundings::of_this_process())
-}
-
-/// [`prepare`], seeing `surroundings` instead of this process's own.
-pub(crate) fn prepare_in(
-    graph: &Graph,
-    project: &Project,
-    exec: &(dyn Executor + Sync),
-    surroundings: &Surroundings,
-) -> BuildPlan {
     // ---- plan: no process is run for tasks that are up to date, nor to ask a
     // tool what it is if nothing about it changed ----
     let db_file = db_path(project);
@@ -807,8 +774,7 @@ pub(crate) fn prepare_in(
         .map(|s| s.program.as_str())
         .filter(|&program| program != COPY_PROGRAM)
         .collect();
-    let (identities, tools_changed) =
-        identities::of(programs, &project.root, &mut db, exec, surroundings);
+    let identities = project.probes.identities(programs, &project.root, exec);
     let identity = |spec: &CommandSpec| {
         identities
             .get(spec.program.as_str())
@@ -872,7 +838,6 @@ pub(crate) fn prepare_in(
         hashes,
         watched,
         adopted,
-        tools_changed,
         dirty,
     }
 }

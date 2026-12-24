@@ -33,9 +33,14 @@ use crate::{
         Toolchains, check_combination, cross_compile_warning, detect_compiler, host_os_arch,
         load_toolchains, parse_target,
     },
+    probe_cache::{self, ProbeCache, Surroundings},
     run_log::{RunHeader, RunLog, command_line_from_args},
     watched_env::EnvSnapshot,
 };
+
+/// The directory everything forge builds lives below (see
+/// `Project::build_root`).
+const BUILD_ROOT: &str = "build";
 
 /// A validated, configured project: one build target per lib and bin, each
 /// with the arguments that its own settings produce.
@@ -66,6 +71,8 @@ pub struct Project {
     pub refresh_deps: bool,
     /// Where the dependency cache says why it reused a result or not.
     pub verbose: Option<Stream>,
+    /// What the tool programs answered when asked what they are.
+    pub(crate) probes: ProbeCache,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,7 +176,18 @@ impl Project {
         inv: &Invocation,
         exec: &dyn Executor,
     ) -> Result<Project, ConfigError> {
-        Self::load_inner(manifest, inv, exec, true)
+        Self::load_inner(manifest, inv, exec, true, Surroundings::of_this_process())
+    }
+
+    /// [`Project::load`], seeing `surroundings` instead of this process's own.
+    #[cfg(test)]
+    pub(crate) fn load_in(
+        manifest: &Path,
+        inv: &Invocation,
+        exec: &dyn Executor,
+        surroundings: Surroundings,
+    ) -> Result<Project, ConfigError> {
+        Self::load_inner(manifest, inv, exec, true, surroundings)
     }
 
     /// Like `load`, but no dependency is fetched, found or built. For commands
@@ -179,7 +197,7 @@ impl Project {
         inv: &Invocation,
         exec: &dyn Executor,
     ) -> Result<Project, ConfigError> {
-        Self::load_inner(manifest, inv, exec, false)
+        Self::load_inner(manifest, inv, exec, false, Surroundings::of_this_process())
     }
 
     fn load_inner(
@@ -187,6 +205,7 @@ impl Project {
         inv: &Invocation,
         exec: &dyn Executor,
         prepare: bool,
+        surroundings: Surroundings,
     ) -> Result<Project, ConfigError> {
         let manifest_dir = match manifest.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -199,7 +218,9 @@ impl Project {
                 source,
             })?;
         let m = config::load(manifest)?;
-        Self::configure_manifest(&m, root, inv, exec, prepare).map_err(|e| m.locations.locate(e))
+        let probes = ProbeCache::load(root.join(BUILD_ROOT).join(probe_cache::FILE), surroundings);
+        Self::configure_manifest(&m, root, inv, exec, prepare, probes)
+            .map_err(|e| m.locations.locate(e))
     }
 
     fn configure_manifest(
@@ -208,6 +229,7 @@ impl Project {
         inv: &Invocation,
         exec: &dyn Executor,
         prepare: bool,
+        probes: ProbeCache,
     ) -> Result<Project, ConfigError> {
         // The platform: `--target` names it, otherwise the host is the target.
         let (os, arch) = match inv.target.as_deref() {
@@ -219,13 +241,15 @@ impl Project {
         // Configure needs the compiler to evaluate conditions, and sources are
         // only found while configuring, so the compiler is detected up front:
         // the C++ program first, the C program if that cannot be run.
-        let (compiler, cxx_failure, c_known) = match detect_compiler(exec, &toolchains.cxx, &root) {
-            Ok(compiler) => (compiler, None, false),
-            Err(e) => match detect_compiler(exec, &toolchains.c, &root) {
-                Ok(compiler) => (compiler, Some(e), true),
-                Err(_) => return Err(e),
-            },
-        };
+        let cached = probes.through(exec);
+        let (compiler, cxx_failure, c_known) =
+            match detect_compiler(&cached, &toolchains.cxx, &root) {
+                Ok(compiler) => (compiler, None, false),
+                Err(e) => match detect_compiler(&cached, &toolchains.c, &root) {
+                    Ok(compiler) => (compiler, Some(e), true),
+                    Err(_) => return Err(e),
+                },
+            };
         let mut platform = Platform { os, arch, compiler };
         check_platform(&platform)?;
 
@@ -240,7 +264,7 @@ impl Project {
         let mut c_checked = c_known;
         if any_source(&configured, Lang::C) && !c_known {
             c_checked = true;
-            let c = detect_compiler(exec, &toolchains.c, &root)?;
+            let c = detect_compiler(&cached, &toolchains.c, &root)?;
             if c != compiler {
                 if any_source(&configured, Lang::Cxx) {
                     return Err(family_mismatch(&toolchains, c, compiler));
@@ -309,6 +333,7 @@ impl Project {
                 .unwrap_or_else(|| Arc::new(RunLog::disabled())),
             refresh_deps: inv.refresh_deps,
             verbose: inv.verbose,
+            probes,
         };
         if prepare {
             project.note_unused_dependencies();
@@ -321,6 +346,12 @@ impl Project {
             project.check_dependency_languages(exec, c_checked, cxx_failure)?;
         }
         project.rebuild_targets()?;
+        // Saved for the commands that build nothing. None of those makes the
+        // build directory just for this: a command that builds saves once it
+        // knows what it runs.
+        if project.root.join(BUILD_ROOT).is_dir() {
+            project.probes.save();
+        }
         Ok(project)
     }
 
@@ -382,7 +413,8 @@ impl Project {
                 .any(|s| Lang::from_path(s) == Some(lang))
         };
         if has(Lang::C) && !c_checked {
-            let c = detect_compiler(exec, &self.toolchains.c, &self.root)?;
+            let cached = self.probes.through(exec);
+            let c = detect_compiler(&cached, &self.toolchains.c, &self.root)?;
             if c != self.platform.compiler {
                 return Err(family_mismatch(&self.toolchains, c, self.platform.compiler));
             }
@@ -604,7 +636,7 @@ impl Project {
 
     /// Everything forge builds lives below this directory.
     pub fn build_root(&self) -> PathBuf {
-        PathBuf::from("build")
+        PathBuf::from(BUILD_ROOT)
     }
 
     /// `build/<profile>`, or `build/<arch>-<os>/<profile>` when `--target`

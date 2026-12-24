@@ -59,9 +59,6 @@ pub fn command_hash_with_env(
     *h.finalize().as_bytes()
 }
 
-/// The second line of the identity of a program that did not answer.
-const UNAVAILABLE: &str = "<version unavailable>";
-
 fn is_cl(program: &str) -> bool {
     msvc_like_by_name(program) == Some(Compiler::Msvc)
 }
@@ -79,15 +76,10 @@ pub(crate) fn identity_probe(program: &str, cwd: &Path) -> CommandSpec {
     }
 }
 
-/// Whether `identity` is what [`compiler_identity`] gives for a `program` that
-/// did not answer: it says nothing that could be kept.
-pub(crate) fn probe_failed(program: &str, identity: &str) -> bool {
-    identity == format!("{program}\n{UNAVAILABLE}")
-}
-
 /// The compiler's name plus its `--version` output, so upgrading the
 /// compiler invalidates every object. Run through the `Executor`, so tests
-/// with a fake executor stay hermetic; a build keeps the answer in `forge.db`.
+/// with a fake executor stay hermetic; a command of a project answers from
+/// `build/tools.db` while the compiler is unchanged.
 ///
 /// If the compiler cannot be run, the identity says so; the real compile
 /// then fails with a proper error.
@@ -98,7 +90,7 @@ pub fn compiler_identity(exec: &dyn Executor, program: &str, cwd: &Path) -> Stri
             format!("{program}\n{}\n{}", o.stdout, o.stderr)
         }
         Ok(o) if o.success() => format!("{program}\n{}", o.stdout),
-        _ => format!("{program}\n{UNAVAILABLE}"),
+        _ => format!("{program}\n<version unavailable>"),
     }
 }
 
