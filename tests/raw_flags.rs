@@ -1,7 +1,8 @@
 //! Raw argument lists (`flags`, `link_flags`) reach the compiler and linker
-//! entry by entry, in merge order, so a flag that takes its value as the next
-//! entry keeps it (spec 4.3). Lists that name things are still sets. Every
-//! test pins `--target` and names its toolchain, so nothing depends on the host.
+//! whole, in merge order, so a flag that takes its value as the next entry
+//! keeps it, and a command takes each list once, however many ways it gets
+//! there (spec 4.3). Lists that name things are sets. Every test pins
+//! `--target` and names its toolchain, so nothing depends on the host.
 mod common;
 
 use common::{Fixture, VersionStub, compile_args_of};
@@ -56,6 +57,10 @@ fn only<'a>(args: &'a [String], of: &[&str]) -> Vec<&'a str> {
 fn has_run(args: &[String], run: &[&str]) -> bool {
     args.windows(run.len()).any(|w| w == run)
 }
+
+/// Two static libraries, both linked and compiled against by `app`.
+const TWO_LIBS: &str = "[lib.a]\nsources = [\"a.c\"]\n[lib.b]\nsources = [\"b.c\"]\n\
+[bin.app]\nsources = [\"main.c\"]\ndeps = [\"a\", \"b\"]\n";
 
 #[test]
 fn every_isystem_keeps_its_directory() {
@@ -122,6 +127,87 @@ link_flags = [\"-Xlinker\", \"-z\", \"-Xlinker\", \"relro\"]\n"
 }
 
 #[test]
+fn inherited_link_flags_are_on_a_link_line_once() {
+    let manifest = format!(
+        "{HEAD}link_flags = [\"-Xlinker\", \"-z\", \"-Xlinker\", \"now\"]\n\
+[profile.debug]\nlink_flags = [\"-Wl,-T,x.ld\"]\n{TWO_LIBS}"
+    );
+    let (_f, p, g) = project(&manifest, &["a.c", "b.c", "main.c"]);
+    let args = link_args(&p, &g, "app");
+    let written = ["-Xlinker", "-z", "now", "-Wl,-T,x.ld"];
+    assert_eq!(
+        only(&args, &written),
+        ["-Xlinker", "-z", "-Xlinker", "now", "-Wl,-T,x.ld"],
+        "{args:?}"
+    );
+}
+
+#[test]
+fn public_flags_that_arrive_by_two_routes_are_there_once() {
+    let manifest = format!(
+        "{HEAD}\
+[profile.debug]\nflags.public = [\"-include\", \"p.h\"]\n\
+[feature.f]\nflags.public = [\"-include\", \"f.h\"]\nlink_flags.public = [\"-Xlinker\", \"f\"]\n\
+[lib.a]\nsources = [\"a.c\"]\nfeatures = [\"f\"]\n\
+[lib.b]\nsources = [\"b.c\"]\nfeatures = [\"f\"]\n\
+[bin.app]\nsources = [\"main.c\"]\ndeps = [\"a\", \"b\"]\nfeatures = [\"f\"]\n"
+    );
+    let (_f, p, g) = project(&manifest, &["a.c", "b.c", "main.c"]);
+    let compile = compile_args_of(&p, &g, "main.c");
+    assert_eq!(
+        only(&compile, &["-include", "p.h", "f.h"]),
+        ["-include", "p.h", "-include", "f.h"],
+        "{compile:?}"
+    );
+    let link = link_args(&p, &g, "app");
+    assert_eq!(
+        only(&link, &["-Xlinker", "f"]),
+        ["-Xlinker", "f"],
+        "{link:?}"
+    );
+
+    // And `explain` lists what the two libraries pass on once.
+    let text = explain_config(&p, "bin.app").unwrap();
+    let from_deps = text.split_once("  from deps:\n").unwrap().1;
+    assert_eq!(from_deps.matches("f.h").count(), 1, "{text}");
+}
+
+#[test]
+fn a_list_is_kept_whole_and_two_places_both_count() {
+    let manifest = format!(
+        "{HEAD}[lib.a]\nsources = [\"a.c\"]\nflags.public = [\"-Wall\", \"-Wall\"]\n\
+[lib.b]\nsources = [\"b.c\"]\nflags.public = [\"-Wall\", \"-Wall\"]\n\
+[bin.app]\nsources = [\"main.c\"]\ndeps = [\"a\", \"b\"]\n"
+    );
+    let (_f, p, g) = project(&manifest, &["a.c", "b.c", "main.c"]);
+    assert_eq!(
+        only(&compile_args_of(&p, &g, "a.c"), &["-Wall"]),
+        ["-Wall"; 2]
+    );
+    assert_eq!(
+        only(&compile_args_of(&p, &g, "main.c"), &["-Wall"]),
+        ["-Wall"; 4]
+    );
+}
+
+#[test]
+fn a_unit_that_removed_an_entry_takes_it_from_no_other() {
+    let manifest = format!(
+        "{HEAD}link_flags = [\"-s\", \"-static\"]\n\
+[lib.a]\nsources = [\"a.c\"]\n\
+[bin.app]\nsources = [\"main.c\"]\ndeps = [\"a\"]\nremove.link_flags = [\"-static\"]\n"
+    );
+    let (_f, p, g) = project(&manifest, &["a.c", "main.c"]);
+    // The bin's own copy has no `-static`; the library's is another list.
+    let link = link_args(&p, &g, "app");
+    assert_eq!(
+        only(&link, &["-s", "-static"]),
+        ["-s", "-s", "-static"],
+        "{link:?}"
+    );
+}
+
+#[test]
 fn a_sources_dependency_gets_the_profile_flags_and_its_own() {
     let manifest = format!(
         "{HEAD}\
@@ -146,7 +232,7 @@ flags = [\"-include\", \"d.h\"]\n\
 #[test]
 fn a_scoped_test_keeps_the_pairs_of_its_library_and_its_own() {
     let manifest = format!(
-        "{HEAD}\
+        "{HEAD}flags = [\"-include\", \"w.h\"]\n\
 [lib.core]\nsources = [\"core.c\"]\nflags = [\"-include\", \"l.h\"]\n\
 link_flags = [\"-Xlinker\", \"a\"]\n\
 [lib.core.test.unit]\nsources = [\"unit.c\"]\nflags = [\"-include\", \"t.h\"]\n\
@@ -155,9 +241,14 @@ link_flags = [\"-Xlinker\", \"b\"]\n"
     let (_f, p, g) = project(&manifest, &["core.c", "unit.c"]);
     let compile = compile_args_of(&p, &g, "unit.c");
     assert!(
-        has_run(&compile, &["-include", "t.h", "-include", "l.h"]),
+        has_run(
+            &compile,
+            &["-include", "w.h", "-include", "t.h", "-include", "l.h"]
+        ),
         "{compile:?}"
     );
+    // The workspace's list is in the test's settings and in the library's.
+    assert_eq!(only(&compile, &["w.h"]), ["w.h"], "{compile:?}");
     let link = link_args(&p, &g, "unit");
     assert!(
         has_run(&link, &["-Xlinker", "b", "-Xlinker", "a"]),

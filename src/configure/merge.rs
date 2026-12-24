@@ -15,8 +15,8 @@ use crate::config::{
 };
 use crate::configure::lookup::{Alias, LookupCtx, expand};
 
-/// The lists whose entries are arguments handed to a program as written. Each
-/// entry counts, in merge order, repeats included: a flag may take the next
+/// The lists whose entries are arguments handed to a program as written. A
+/// merge keeps each entry, in order, repeats included: a flag may take the next
 /// entry as its value (`-isystem`, `dir`). Every other list is a set.
 const ARGUMENT_LISTS: [&str; 3] = ["args", "flags", "link_flags"];
 
@@ -37,6 +37,14 @@ pub struct Sourced {
     pub raw_key: String,
     /// The text before expansion, when a lookup changed it.
     pub template: Option<String>,
+}
+
+impl Sourced {
+    /// Whether both were written in the same list: one key of one table. The
+    /// entries of a list are next to each other in a merge.
+    pub fn same_list(&self, other: &Sourced) -> bool {
+        self.origin == other.origin && self.raw_key == other.raw_key
+    }
 }
 
 /// A `remove.*` value written in `workspace` or a profile, and whether this

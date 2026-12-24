@@ -12,8 +12,8 @@ use crate::config::{
 };
 use crate::configure::{
     model::{
-        Configured, ProfileScalars, Settings, TestEffective, TestUnit, Unit, UnitKind, effective,
-        linked_into_shared,
+        Configured, ProfileScalars, RawArgs, Settings, TestEffective, TestUnit, Unit, UnitKind,
+        effective, linked_into_shared,
     },
     system_libs::SystemLib,
 };
@@ -306,13 +306,13 @@ fn compile_args_for(
 /// The manifest's `flags` as a compile gets them. A dependency (`own` is false)
 /// does not have the profile's among its settings, so they are added here.
 pub fn raw_flags(c: &Configured, compile: &Settings, own: bool) -> Vec<String> {
-    let mut flags: Vec<String> = if own {
-        Vec::new()
+    let mut flags = if own {
+        RawArgs::default()
     } else {
         c.profile_settings.flags.clone()
     };
-    flags.extend_from_slice(&compile.flags);
-    flags
+    flags.append(&compile.flags);
+    flags.to_vec()
 }
 
 /// Whether the unit's objects are compiled `-fPIC`: everything linked into a
@@ -578,7 +578,7 @@ pub fn profile_args(c: &Configured, _lang: Lang) -> Vec<String> {
     let mut defines = Vec::new();
     push_unique(&mut defines, profile_defines(c));
     args.extend(defines.iter().map(|d| define_arg(msvc, d)));
-    args.extend(c.profile_settings.flags.iter().cloned());
+    args.extend(c.profile_settings.flags.to_vec());
     args
 }
 

@@ -24,7 +24,7 @@
 
 ### Fixed
 
-- Repeated entries in `flags` and `link_flags` are no longer dropped, which split value-taking flags like `-isystem /a -isystem /b` into `-isystem /a /b`. The lists are now concatenated in merge order with every entry kept, also in the flags found for `system` and `cmake` dependencies, in the `.pc` files of `forge install` and in `forge explain`. `remove.flags` and `remove.link_flags` still remove a value wherever it appears. A command that now keeps a repeat differs from before, so the first build after upgrading runs it again. The `link_flags` of `[workspace]` and of a profile reach a link line once for each lib and bin in it.
+- Repeated entries in `flags` and `link_flags` are no longer dropped one by one, which split value-taking flags like `-isystem /a -isystem /b` into `-isystem /a /b`. Each list, as one key of one table writes it or as `pkg-config` or CMake answers for a dependency, is now kept whole, and a command takes it once however many ways it reaches it: the `link_flags` of `[workspace]` are on a link line once, not once per lib. Two lists with the same entries both count. This also applies to the `.pc` files of `forge install` and to `forge explain`. `remove.flags` and `remove.link_flags` still remove a value wherever it appears. A command that changes because of this runs again on the first build after upgrading.
 
 ## 0.3.0
 

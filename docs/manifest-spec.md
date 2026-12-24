@@ -145,12 +145,18 @@ Then:
   things (`include`, `defines`, `system`, `deps`, `sources`, ...) drop
   duplicates (first occurrence wins).
 - **Argument lists** (`flags`, `link_flags`, and a test's `args`) are
-  concatenated in the same order and keep every entry, repeats included, because
-  a flag may take the next entry as its value (`-isystem`, `dir`). The same
-  holds where the public `flags` and `link_flags` of dependencies are added:
-  each dependency contributes its list once, whole. The `link_flags` of
-  `workspace` and of a profile are part of every `lib` and `bin`, so a link line
-  has them once for each of these that it takes in.
+  concatenated in the same order. Their entries are never compared one by one,
+  because a flag may take the next entry as its value (`-isystem`, `dir`): a
+  list is kept whole, repeats included.
+- A command takes each list of `flags` or `link_flags` **once**, however many
+  ways it reaches it. A list is what one key of one table writes (`flags` of
+  `workspace`, `link_flags.linux` of a profile, `flags.public` of a feature or a
+  dependency), or what `pkg-config` or CMake answers for one dependency. So the
+  `link_flags` of `workspace` are on a link line once, not once for every `lib`
+  in it, and the public `flags` of a feature that reach a target directly and
+  through a dependency are there once. Two lists that write the same entries
+  both count. Where a unit's copy of a list has other entries (a `remove.*`, or
+  a lookup that an `alias` renames), it counts as another list.
 - **Scalars** (`warnings`, `opt`, ...): the last matching value wins. Across
   layers this means **target > profile > workspace**. Within a layer, more
   specific conditions beat less specific ones.
@@ -485,8 +491,8 @@ library itself links, and not the finished archive or shared library. A shared
 library exports only its public symbols, so its internal functions would be out
 of reach through it. The objects are the ones the library is built from, so
 nothing is compiled twice. The library's link inputs and the test's own `deps`
-are merged like a `bin`'s, so a dependency reached both ways is linked once
-(`link_flags` are combined as in 4.3).
+are merged like a `bin`'s, so a dependency reached both ways is linked once,
+and each list of `flags` and `link_flags` is taken once (4.3).
 
 - A scoped test that lists its own library in `deps` is an error.
 - If another dependency of the test links the tested library (for example a
@@ -601,9 +607,8 @@ A feature with no matching option is an always-on bundle:
 defines.public.macos = ["GL_SILENCE_DEPRECATION"]
 ```
 
-A target or dependency takes the values of a feature it lists once. Where the
-same feature also reaches a target through a dependency that lists it, the lists
-are combined as in 4.3, so its `flags` and `link_flags` appear once from each.
+If several targets or dependencies list the same feature, its values are merged
+once (4.3).
 
 ### 7.3 `when` guards
 

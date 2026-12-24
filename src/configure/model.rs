@@ -49,14 +49,71 @@ pub struct IncludeDir {
     pub system: bool,
 }
 
+/// Raw arguments (`flags`, `link_flags`), held as the lists they were written
+/// in. A command takes each list once, however many routes bring it there, and
+/// keeps every entry of it: a flag may take the next entry as its value.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RawArgs(Vec<ArgList>);
+
+/// One list as written in one place: one key of one table, or what a probe
+/// answered for one dependency. Two lists are the same when the place and the
+/// entries are: a `remove.*` or an `alias` can make one unit's copy differ.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ArgList {
+    pub table: String,
+    pub key: String,
+    pub args: Vec<String>,
+}
+
+impl RawArgs {
+    /// Adds the list written as `key` of `table`, unless it is here already.
+    pub fn add(&mut self, table: &str, key: &str, args: Vec<String>) {
+        self.add_list(ArgList {
+            table: table.to_string(),
+            key: key.to_string(),
+            args,
+        });
+    }
+
+    fn add_list(&mut self, list: ArgList) {
+        if !list.args.is_empty() && !self.0.contains(&list) {
+            self.0.push(list);
+        }
+    }
+
+    /// Adds the lists of `from` that are not here yet, in their order.
+    pub fn append(&mut self, from: &RawArgs) {
+        for list in &from.0 {
+            self.add_list(list.clone());
+        }
+    }
+
+    pub fn lists(&self) -> &[ArgList] {
+        &self.0
+    }
+
+    /// The arguments, list after list.
+    pub fn iter(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().flat_map(|list| &list.args)
+    }
+
+    pub fn to_vec(&self) -> Vec<String> {
+        self.iter().cloned().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// The settings with visibility behind them: either a unit's private side or
 /// its public (exported) side.
 #[derive(Debug, Default, Clone)]
 pub struct Settings {
     pub defines: Vec<Define>,
     pub include: Vec<IncludeDir>,
-    pub flags: Vec<String>,
-    pub link_flags: Vec<String>,
+    pub flags: RawArgs,
+    pub link_flags: RawArgs,
     pub system: Vec<SystemLib>,
 }
 
@@ -296,8 +353,8 @@ fn push_unique<T: PartialEq + Clone>(into: &mut Vec<T>, items: &[T]) {
     }
 }
 
-/// Appends the compile side of `from` to `into`. A define or include directory
-/// already there is skipped; raw `flags` are all kept, in order.
+/// Appends the compile side of `from` to `into`. A define, include directory or
+/// list of `flags` that is already there is skipped.
 fn append_compile(into: &mut Settings, from: &Settings) {
     push_unique(&mut into.defines, &from.defines);
     for inc in &from.include {
@@ -305,7 +362,7 @@ fn append_compile(into: &mut Settings, from: &Settings) {
             into.include.push(inc.clone());
         }
     }
-    into.flags.extend_from_slice(&from.flags);
+    into.flags.append(&from.flags);
 }
 
 /// Adds the public interface of `unit` and of its public dependencies, transitively.
@@ -454,7 +511,7 @@ pub fn effective(c: &Configured, unit: usize) -> Effective {
         .collect();
 
     let mut link_system = Vec::new();
-    let mut link_flags = Vec::new();
+    let mut link_flags = RawArgs::default();
     for u in std::iter::once(unit).chain(reach) {
         let reached = &c.units[u];
         if reached.kind == UnitKind::SharedLib && u != unit {
@@ -462,7 +519,7 @@ pub fn effective(c: &Configured, unit: usize) -> Effective {
         }
         for side in [&reached.private, &reached.public] {
             push_unique(&mut link_system, &side.system);
-            link_flags.extend_from_slice(&side.link_flags);
+            link_flags.append(&side.link_flags);
         }
     }
 
@@ -470,7 +527,7 @@ pub fn effective(c: &Configured, unit: usize) -> Effective {
         compile,
         link_units,
         link_system,
-        link_flags,
+        link_flags: link_flags.to_vec(),
     }
 }
 
@@ -542,10 +599,10 @@ pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
         .collect();
 
     let mut link_system = Vec::new();
-    let mut link_flags = Vec::new();
+    let mut link_flags = RawArgs::default();
     for side in &sides {
         push_unique(&mut link_system, &side.system);
-        link_flags.extend_from_slice(&side.link_flags);
+        link_flags.append(&side.link_flags);
     }
     for &u in &reach {
         let reached = &c.units[u];
@@ -554,7 +611,7 @@ pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
         }
         for side in [&reached.private, &reached.public] {
             push_unique(&mut link_system, &side.system);
-            link_flags.extend_from_slice(&side.link_flags);
+            link_flags.append(&side.link_flags);
         }
     }
 
@@ -564,7 +621,7 @@ pub fn test_effective(c: &Configured, test: &TestUnit) -> TestEffective {
         link_units,
         reach,
         link_system,
-        link_flags,
+        link_flags: link_flags.to_vec(),
     }
 }
 
@@ -1380,7 +1437,10 @@ files = [\"x.c\"]
         // The profile's defines and flags reach dependency builds via the profile settings.
         assert!(has_define(&c.profile_settings, "PD"));
         assert!(!has_define(&c.profile_settings, "WS"));
-        assert_eq!(c.profile_settings.flags, ["-fno-omit-frame-pointer"]);
+        assert_eq!(
+            c.profile_settings.flags.to_vec(),
+            ["-fno-omit-frame-pointer"]
+        );
     }
 
     #[test]

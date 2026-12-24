@@ -671,15 +671,28 @@ fn from_exports(out: &mut String, project: &Project, exported: Vec<usize>) {
     let c = &project.configured;
     let mut lines: Vec<String> = Vec::new();
     let mut seen: HashSet<(&str, String)> = HashSet::new();
+    // A list of `flags` reaches the command once, so it is shown once.
+    let mut lists: HashSet<(&str, &str, Vec<String>)> = HashSet::new();
     for dep_index in exported {
         let dep = &c.units[dep_index];
         for key in ["defines", "include", "flags"] {
-            for item in dep.merged.list(key, Visibility::Public) {
-                let text = item_text(project, dep, key, item);
-                // Every flag is passed on; a define or directory is named once.
-                if key == "flags" || seen.insert((key, text.clone())) {
-                    let label = format!("{}: {text}", dep.name);
-                    lines.push(origin_line(&label, item));
+            let items = dep.merged.list(key, Visibility::Public);
+            for written in items.chunk_by(Sourced::same_list) {
+                let texts: Vec<String> = written
+                    .iter()
+                    .map(|item| item_text(project, dep, key, item))
+                    .collect();
+                if key == "flags"
+                    && !lists.insert((&written[0].origin, &written[0].raw_key, texts.clone()))
+                {
+                    continue;
+                }
+                for (item, text) in written.iter().zip(texts) {
+                    // A define or directory is named once.
+                    if key == "flags" || seen.insert((key, text.clone())) {
+                        let label = format!("{}: {text}", dep.name);
+                        lines.push(origin_line(&label, item));
+                    }
                 }
             }
         }
