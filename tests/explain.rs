@@ -315,8 +315,8 @@ fn explain_lists_headers_from_include_directories_in_raw_flags() {
     let out = slashes(path_arg(&top));
     // The project and `top` are both in the temporary directory.
     let near = format!("../{}", top.file_name().unwrap().to_str().unwrap());
-    let dirs = ["joined", "apart", "quoted", "after", "test", "sys"];
-    let [joined, apart, quoted, after, test, system] = dirs.map(|dir| {
+    let dirs = ["joined", "apart", "quoted", "after", "test", "again", "sys"];
+    let [joined, apart, quoted, after, test, again, system] = dirs.map(|dir| {
         std::fs::create_dir_all(top.join(dir)).unwrap();
         std::fs::write(top.join(dir).join("h.h"), "").unwrap();
         format!("{out}/{dir}/h.h")
@@ -331,7 +331,7 @@ cxx = "20"
 
 [bin.app]
 sources = ["src/main.cpp"]
-flags = ["-I{near}/joined", "-isystem", "{out}/apart", "-iquote{near}/quoted", "-idirafter", "{out}/after"]
+flags = ["-I{near}/joined", "-isystem", "{out}/apart", "-iquote{near}/quoted", "-idirafter", "{out}/after", "-isystem", "{out}/again"]
 
 [test.unit]
 sources = ["tests/unit.cpp"]
@@ -347,6 +347,7 @@ flags = ["-I", "{near}/test", "-isystem{out}/apart"]
         quoted.clone(),
         after.clone(),
         test.clone(),
+        again.clone(),
         system,
     ];
     let exec = ListingClang(vec![("src/main.cpp", all.clone()), ("tests/unit.cpp", all)]);
@@ -372,7 +373,7 @@ flags = ["-I", "{near}/test", "-isystem{out}/apart"]
     };
     assert_eq!(
         headers("src/main.cpp"),
-        listed(vec![joined, apart.clone(), quoted, after])
+        listed(vec![joined, apart.clone(), quoted, after, again])
     );
     assert_eq!(headers("tests/unit.cpp"), listed(vec![apart, test]));
 }

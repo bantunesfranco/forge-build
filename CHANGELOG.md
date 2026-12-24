@@ -23,6 +23,10 @@
 - A build with nothing to do hashes the tracked files in parallel, and checks records with hashed lookups that share one copy of each header path. Tracking every system header keeps a no-op build of a 1,000-compile project as fast as before.
 - A build with nothing to do no longer runs the compilers and the archiver to check their version: the answers are kept in `build/tools.db`. They are asked again when the program that the name resolves to changes, when a clang configuration file changes, or, on macOS, when the selected Xcode, `DEVELOPER_DIR` or `TOOLCHAINS` changes. Scripts and known launchers (`ccache`, `mpicc` and the like) are still asked on every build. A compiled launcher under another name that runs a compiler elsewhere is not seen through; after upgrading the compiler behind one, run `forge clean --all`, which (as deleting `build/tools.db` does) forces a re-check.
 
+### Fixed
+
+- Repeated entries in `flags` and `link_flags` are no longer dropped one by one, which split value-taking flags like `-isystem /a -isystem /b` into `-isystem /a /b`. Each list, as one key of one table writes it or as `pkg-config` or CMake answers for a dependency, is now kept whole, and a command takes it once however many ways it reaches it: the `link_flags` of `[workspace]` are on a link line once, not once per lib. Two lists with the same entries both count. This also applies to the `.pc` files of `forge install` and to `forge explain`. `remove.flags` and `remove.link_flags` still remove a value wherever it appears. A command that changes because of this runs again on the first build after upgrading.
+
 ## 0.3.0
 
 Third test release. Adds `forge test`, `forge install`, early cutoff, a dependency cache and build logs. Manifests written for 0.2.0 keep working, except that `test` is now reserved in `lib` tables (see Changed).

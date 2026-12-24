@@ -29,17 +29,38 @@ pub fn normalize(root: &Path, raw: &str) -> PathBuf {
 /// cannot be removed lexically when `x` is a symlink.
 fn record_path(root: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
-    let inside = if p.has_root() {
-        // `<root>/../x` starts with the root and leads out of it.
-        strip_root(p, root).is_some_and(|rel| !clean(&rel).starts_with(".."))
+    let rel = if p.has_root() {
+        strip_root(p, root)
     } else {
-        !clean(p).starts_with("..")
+        Some(p.to_path_buf())
     };
+    // `<root>/../x` starts with the root and leads out of it.
+    let inside = rel
+        .as_deref()
+        .is_some_and(|rel| !clean(rel).starts_with("..") && !symlink_before_dotdot(root, rel));
     if inside {
         normalize(root, raw)
     } else {
         p.to_path_buf()
     }
+}
+
+/// Whether some `x/..` in `rel`, a path under `root`, has a symlink as `x`, so
+/// removing it lexically could name another file (`sdk/current/../x.h` with
+/// `sdk/current` pointing elsewhere). Only paths with a `..` touch the disk.
+fn symlink_before_dotdot(root: &Path, rel: &Path) -> bool {
+    let mut prefix = root.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(component) = components.next() {
+        prefix.push(component);
+        if matches!(component, Component::Normal(_))
+            && components.peek() == Some(&Component::ParentDir)
+            && fs::symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// `p` relative to `root`, if it lies inside it. On Windows the comparison
@@ -373,6 +394,37 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dotdot_after_a_symlink_inside_the_root_keeps_the_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (root, sys) = (top.join("proj"), top.join("sys"));
+        fs::create_dir_all(root.join("sdk")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(sys.join("versioned/15")).unwrap();
+        fs::write(sys.join("versioned/x.h"), "").unwrap();
+        std::os::unix::fs::symlink(sys.join("versioned/15"), root.join("sdk/current")).unwrap();
+
+        // Collapsed lexically, both would name `sdk/x.h`, which does not exist.
+        let absolute = format!("{}/sdk/current/../x.h", root.display());
+        let got = recorded(
+            root.to_str().unwrap(),
+            &[&absolute, "sdk/current/../x.h", "src/../sdk/y.h"],
+        );
+
+        assert_eq!(got[..2], [absolute.as_str(), "sdk/current/../x.h"]);
+        for path in &got[..2] {
+            assert_eq!(
+                root.join(path).canonicalize().ok(),
+                Some(sys.join("versioned/x.h")),
+                "{path}"
+            );
+        }
+        // a real directory before `..` is still cleaned
+        assert_eq!(got[2], Path::new("sdk").join("y.h").to_str().unwrap());
     }
 
     #[test]

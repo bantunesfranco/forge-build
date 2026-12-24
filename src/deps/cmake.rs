@@ -1348,7 +1348,7 @@ mod tests {
             [lib("m"), lib("dl"), framework("Cocoa"), framework("IOKit")]
         );
         assert_eq!(
-            got.link_flags,
+            got.link_flags.to_vec(),
             [
                 "-L/opt/x/lib",
                 "-pthread",
@@ -1386,7 +1386,7 @@ mod tests {
                 lib("oldnames")
             ]
         );
-        assert_eq!(got.link_flags, ["C:/Program Files/x/dep.lib"]);
+        assert_eq!(got.link_flags.to_vec(), ["C:/Program Files/x/dep.lib"]);
         assert!(diags.items.is_empty());
     }
 
