@@ -20,20 +20,30 @@ use crate::{config::vocab::Os, deps::cache::nanos_since_epoch};
 /// What `xcode-select -s` changes.
 pub const XCODE_SELECT_LINK: &str = "/var/db/xcode_select_link";
 
-/// What Windows uses when `PATHEXT` is unset.
-const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
-
 /// The surroundings a program is run in.
+///
+/// **[`os`](Host::os) is the system forge runs on** (`platform::host_os_arch`),
+/// **never the target** (`project.platform.os`): it decides how programs are
+/// looked up and whether an Xcode is selected, and neither changes in a cross
+/// build.
 #[derive(Debug, Clone, Copy)]
 pub struct Host<'a> {
-    /// The system forge runs on, not the one it builds for.
+    /// The system forge runs on, not the one it builds for (see above).
     pub os: Os,
     /// The working directory of the commands.
     pub cwd: &'a Path,
-    /// `PATH`.
+    /// Forge's own current directory, only read on Windows.
+    pub forge_cwd: &'a Path,
+    /// Forge's own `PATH`.
     pub path: Option<&'a OsStr>,
-    /// `PATHEXT`, only read on Windows.
-    pub pathext: Option<&'a str>,
+    /// The `PATH` the command sets, if it overrides forge's.
+    pub child_path: Option<&'a OsStr>,
+    /// The directory of forge's executable, only read on Windows.
+    pub app_dir: Option<&'a Path>,
+    /// What `GetSystemDirectoryW` gives, only read on Windows.
+    pub system_dir: Option<&'a Path>,
+    /// What `GetWindowsDirectoryW` gives, only read on Windows.
+    pub windows_dir: Option<&'a Path>,
     /// `DEVELOPER_DIR`, only read on macOS.
     pub developer_dir: Option<&'a str>,
     /// The target of [`XCODE_SELECT_LINK`], only read on macOS.
@@ -73,85 +83,156 @@ pub struct Xcode {
 }
 
 /// What one program's identity depends on.
+///
+/// Not seen: a clang configuration file first created in one of the system or
+/// user configuration directories clang was built with. Only the files the
+/// probe output named are watched there; `forge clean` forces a new probe.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct ToolKey {
-    /// The resolved binary first, then the files its probe output names, in
-    /// the order it names them.
+    /// The resolved binary first, then the files its probe output leads to,
+    /// each once, in the output's order.
     pub files: Vec<(PathBuf, FileStamp)>,
     /// `Some` exactly on macOS.
     pub xcode: Option<Xcode>,
 }
 
-/// The file that running `program` starts, symlinks followed: a path relative
-/// to the working directory, or else the first match on `PATH`. `None` if
-/// there is none.
+/// The file that running `program` starts, symlinks followed; `None` if there
+/// is none.
+///
+/// The key must stamp the file that runs, so this mirrors how
+/// `std::process::Command` picks it, as of std 1.100.1.
 pub fn resolve(program: &str, host: &Host) -> Option<PathBuf> {
-    let windows = host.os == Os::Windows;
-    let separators: &[char] = if windows { &['/', '\\'] } else { &['/'] };
-    let found = if program.contains(separators) {
-        first_program(host.cwd.join(program), host)
+    let found = if host.os == Os::Windows {
+        find_on_windows(program, host)
     } else {
-        std::env::split_paths(host.path?)
-            // Windows skips empty entries; elsewhere one is the working directory
-            .filter(|dir| !(windows && dir.as_os_str().is_empty()))
-            .find_map(|dir| first_program(host.cwd.join(dir).join(program), host))
+        find_on_unix(program, host)
     };
-    fs::canonicalize(found?).ok()
+    let binary = fs::canonicalize(found?).ok()?;
+    binary.is_file().then_some(binary)
 }
 
-/// `name` itself or, on Windows, else `name` with an extension of `PATHEXT`:
-/// whichever is first a file that can be run.
-fn first_program(name: PathBuf, host: &Host) -> Option<PathBuf> {
-    if runnable(&name, host.os) {
-        return Some(name);
+/// std's `sys/process/unix/unix.rs` (`Command::posix_spawn` and `do_exec`)
+/// changes to the command's directory and leaves the lookup to `posix_spawnp`
+/// or `execvp`, which use the command's `PATH` if it sets one.
+fn find_on_unix(program: &str, host: &Host) -> Option<PathBuf> {
+    if program.contains('/') {
+        return Some(host.cwd.join(program)).filter(|file| executable(file));
     }
-    if host.os != Os::Windows {
-        return None;
-    }
-    host.pathext
-        .unwrap_or(DEFAULT_PATHEXT)
-        .split(';')
-        .filter(|extension| !extension.is_empty())
-        .map(|extension| {
-            let mut file = name.clone().into_os_string();
-            file.push(extension);
-            PathBuf::from(file)
-        })
-        .find(|file| runnable(file, host.os))
+    std::env::split_paths(host.child_path.or(host.path)?)
+        // an empty entry is the working directory
+        .map(|dir| host.cwd.join(dir).join(program))
+        .find(|file| executable(file))
 }
 
-/// Whether `path` is a file and, where files say so, an executable one: the
-/// system passes over the others when it searches `PATH`.
-fn runnable(path: &Path, os: Os) -> bool {
+/// Whether `path` is a file that may be executed: the search passes over the
+/// others.
+fn executable(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
     #[cfg(unix)]
-    if os != Os::Windows {
+    {
         use std::os::unix::fs::PermissionsExt as _;
-        return meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
-    let _ = os;
     meta.is_file()
 }
 
-/// The files `probe_output` says the compiler `binary` reads: itself in
-/// clang's `InstalledDir` (what a launcher runs) and clang's configuration
-/// files.
-fn named_files<'a>(
-    binary: &'a Path,
-    probe_output: &'a str,
-    cwd: &'a Path,
-) -> impl Iterator<Item = PathBuf> + 'a {
-    probe_output.lines().filter_map(move |line| {
-        if let Some(dir) = line.strip_prefix("InstalledDir:") {
-            Some(cwd.join(dir.trim()).join(binary.file_name()?))
-        } else {
-            let file = line.strip_prefix("Configuration file:")?;
-            Some(cwd.join(file.trim()))
+/// `resolve_exe` and `search_paths` in std's `sys/process/windows.rs`.
+/// `PATHEXT` plays no part, and whatever is relative starts at forge's own
+/// directory, not the command's.
+fn find_on_windows(program: &str, host: &Host) -> Option<PathBuf> {
+    const SEPARATORS: [char; 2] = ['/', '\\'];
+    // std asks only whether there is something of that name, link or not
+    let exists = |path: &PathBuf| path.symlink_metadata().is_ok();
+    if program.is_empty() || program.ends_with(SEPARATORS) {
+        return None;
+    }
+    if program.contains(SEPARATORS) {
+        let given = host.forge_cwd.join(program);
+        if program.to_ascii_lowercase().ends_with(".exe") {
+            return Some(given);
         }
-    })
+        let with_exe = host.forge_cwd.join(format!("{program}.exe"));
+        return Some(if exists(&with_exe) { with_exe } else { given });
+    }
+    let file = if program.contains('.') {
+        program.to_string()
+    } else {
+        format!("{program}.exe")
+    };
+    let entries = |paths: Option<&OsStr>| {
+        paths
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect::<Vec<_>>()
+    };
+    let own = [host.app_dir, host.system_dir, host.windows_dir];
+    entries(host.child_path)
+        .into_iter()
+        .chain(own.into_iter().flatten().map(Path::to_path_buf))
+        .chain(entries(host.path))
+        .map(|dir| host.forge_cwd.join(dir).join(&file))
+        .find(exists)
+}
+
+/// The files that decide what `probe_output` says about `binary`, which was
+/// run as `program`: the binary, the configuration files the output names and,
+/// for clang (the output has an `InstalledDir`), in that directory:
+///
+/// - the binary of the same name and the clang driver, which is what a launcher
+///   runs;
+/// - the configuration files clang would read there, present or not. Clang
+///   names them after the target and after the way it is run: `clang++` reads
+///   `clang++.cfg` even as a link to `clang`, and `cc` reads `clang.cfg` or
+///   else `cc.cfg`.
+fn files_read(binary: &Path, program: &str, probe_output: &str, host: &Host) -> Vec<PathBuf> {
+    let driver = if host.os == Os::Windows {
+        "clang.exe"
+    } else {
+        "clang"
+    };
+    let triple = probe_output
+        .lines()
+        .find_map(|line| line.strip_prefix("Target:"))
+        .map(str::trim);
+    let stem = |path| Path::new(path).file_stem().and_then(OsStr::to_str);
+    let names = [
+        stem(binary.as_os_str()),
+        stem(OsStr::new(program)),
+        Some("clang"),
+        Some("clang++"),
+    ];
+
+    let mut files = vec![binary.to_path_buf()];
+    let mut add = |file: PathBuf| {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    };
+    for line in probe_output.lines() {
+        if let Some(dir) = line.strip_prefix("InstalledDir:") {
+            let dir = host.cwd.join(dir.trim());
+            if let Some(name) = binary.file_name() {
+                add(dir.join(name));
+            }
+            add(dir.join(driver));
+            if let Some(triple) = triple {
+                add(dir.join(format!("{triple}.cfg")));
+            }
+            for name in names.into_iter().flatten() {
+                add(dir.join(format!("{name}.cfg")));
+                if let Some(triple) = triple {
+                    add(dir.join(format!("{triple}-{name}.cfg")));
+                }
+            }
+        } else if let Some(file) = line.strip_prefix("Configuration file:") {
+            add(host.cwd.join(file.trim()));
+        }
+    }
+    files
 }
 
 fn xcode(host: &Host) -> Option<Xcode> {
@@ -166,8 +247,8 @@ impl ToolKey {
     /// cannot be cached.
     pub fn new(program: &str, probe_output: &str, host: &Host) -> Option<ToolKey> {
         let binary = resolve(program, host)?;
-        let files = std::iter::once(binary.clone())
-            .chain(named_files(&binary, probe_output, host.cwd))
+        let files = files_read(&binary, program, probe_output, host)
+            .into_iter()
             .map(|path| FileStamp::of(&path).map(|stamp| (path, stamp)))
             .collect::<Option<_>>()?;
         Some(ToolKey {
@@ -229,8 +310,12 @@ mod tests {
         Host {
             os,
             cwd,
+            forge_cwd: cwd,
             path: Some(path),
-            pathext: None,
+            child_path: None,
+            app_dir: None,
+            system_dir: None,
+            windows_dir: None,
             developer_dir: None,
             xcode_link: None,
         }
@@ -238,6 +323,22 @@ mod tests {
 
     fn paths(key: &ToolKey) -> Vec<&Path> {
         key.files.iter().map(|(path, _)| path.as_path()).collect()
+    }
+
+    /// The files stamped for `InstalledDir: <dir>`: the binary's name, the
+    /// driver and the configuration files of each of `cfg_names`.
+    fn beside(dir: &Path, driver: &str, name: &str, cfg_names: &[&str]) -> Vec<PathBuf> {
+        let triple = "x86_64-pc-linux-gnu";
+        let mut files = vec![dir.join(name)];
+        if driver != name {
+            files.push(dir.join(driver));
+        }
+        files.push(dir.join(format!("{triple}.cfg")));
+        for cfg in cfg_names {
+            files.push(dir.join(format!("{cfg}.cfg")));
+            files.push(dir.join(format!("{triple}-{cfg}.cfg")));
+        }
+        files
     }
 
     /// `clang --version`, with the given directory and configuration files.
@@ -287,21 +388,121 @@ mod tests {
     }
 
     #[test]
-    fn windows_tries_the_name_then_each_pathext_extension() {
+    fn windows_searches_in_the_order_of_std() {
         let (_t, root) = temp();
-        tool(&root.join("a/clang.EXE"), "");
-        tool(&root.join("a/gcc.cmd"), "");
-        tool(&root.join("a/cl.exe"), "");
-        let path = search(&[&root.join("a")]);
-        let windows = host(Os::Windows, &root, &path);
-        assert_eq!(resolve("clang", &windows), Some(root.join("a/clang.EXE")));
-        assert_eq!(resolve("cl.exe", &windows), Some(root.join("a/cl.exe")));
-        let custom = Host {
-            pathext: Some(".bat;;.cmd"),
-            ..windows
+        let dirs = ["child", "app", "system", "windows", "parent"].map(|d| root.join(d));
+        for dir in &dirs {
+            tool(&dir.join("clang.exe"), "");
+        }
+        let [child, app, system, windows, parent] = &dirs;
+        let child_path = search(&[child]);
+        let path = search(&[parent]);
+        let all = Host {
+            child_path: Some(&child_path),
+            app_dir: Some(app),
+            system_dir: Some(system),
+            windows_dir: Some(windows),
+            ..host(Os::Windows, &root, &path)
         };
-        assert_eq!(resolve("gcc", &custom), Some(root.join("a/gcc.cmd")));
-        assert_eq!(resolve("clang", &host(Os::Linux, &root, &path)), None);
+        for dir in &dirs {
+            let next = dir.join("clang.exe");
+            assert_eq!(resolve("clang", &all), Some(next.clone()));
+            fs::remove_file(next).unwrap();
+        }
+        assert_eq!(resolve("clang", &all), None);
+    }
+
+    #[test]
+    fn windows_appends_only_exe_and_only_to_a_name_without_a_dot() {
+        let (_t, root) = temp();
+        for file in ["a/clang", "a/clang.cmd", "a/gcc-13.2.exe"] {
+            tool(&root.join(file), "");
+        }
+        for file in ["b/clang.exe", "b/gcc-13.2", "b/cl.exe"] {
+            tool(&root.join(file), "");
+        }
+        let path = search(&[&root.join("a"), &root.join("b")]);
+        let windows = host(Os::Windows, &root, &path);
+        assert_eq!(resolve("clang", &windows), Some(root.join("b/clang.exe")));
+        assert_eq!(
+            resolve("clang.cmd", &windows),
+            Some(root.join("a/clang.cmd"))
+        );
+        assert_eq!(resolve("gcc-13.2", &windows), Some(root.join("b/gcc-13.2")));
+        assert_eq!(resolve("cl.exe", &windows), Some(root.join("b/cl.exe")));
+    }
+
+    /// std looks only for something of that name, and then fails to run it.
+    #[test]
+    fn windows_stops_at_a_directory_of_that_name() {
+        let (_t, root) = temp();
+        fs::create_dir_all(root.join("a/clang.exe")).unwrap();
+        tool(&root.join("b/clang.exe"), "");
+        let path = search(&[&root.join("a"), &root.join("b")]);
+        assert_eq!(resolve("clang", &host(Os::Windows, &root, &path)), None);
+    }
+
+    #[test]
+    fn windows_paths_start_at_the_directory_forge_is_in() {
+        let (_t, root) = temp();
+        for dir in ["project", "shell"] {
+            for file in ["tools/cc.exe", "tools/bare", "tools/both", "tools/both.exe"] {
+                tool(&root.join(dir).join(file), "");
+            }
+            tool(&root.join(dir).join("bin/clang.exe"), "");
+        }
+        let project = root.join("project");
+        let shell = root.join("shell");
+        let path = search(&[Path::new("bin")]);
+        let windows = Host {
+            forge_cwd: &shell,
+            ..host(Os::Windows, &project, &path)
+        };
+        for (program, file) in [
+            ("tools/cc", "tools/cc.exe"),
+            ("tools/cc.EXE", "tools/cc.EXE"),
+            ("tools/bare", "tools/bare"),
+            ("tools/both", "tools/both.exe"),
+            ("clang", "bin/clang.exe"),
+        ] {
+            // `.EXE` names the file only where case does not count
+            if program.ends_with("EXE") && !shell.join(file).exists() {
+                assert_eq!(resolve(program, &windows), None);
+                continue;
+            }
+            let found = resolve(program, &windows).unwrap();
+            assert!(found.starts_with(&shell), "{program}: {found:?}");
+            assert_eq!(found, shell.join(file).canonicalize().unwrap(), "{program}");
+        }
+        assert_eq!(resolve("tools/", &windows), None);
+    }
+
+    #[test]
+    fn an_empty_path_entry_is_the_working_directory_except_on_windows() {
+        let (_t, root) = temp();
+        tool(&root.join("clang"), "");
+        tool(&root.join("clang.exe"), "");
+        tool(&root.join("bin/clang"), "");
+        tool(&root.join("bin/clang.exe"), "");
+        let path = search(&[Path::new(""), &root.join("bin")]);
+        let linux = host(Os::Linux, &root, &path);
+        assert_eq!(resolve("clang", &linux), Some(root.join("clang")));
+        let windows = host(Os::Windows, &root, &path);
+        assert_eq!(resolve("clang", &windows), Some(root.join("bin/clang.exe")));
+    }
+
+    #[test]
+    fn the_path_of_the_command_replaces_forges_own() {
+        let (_t, root) = temp();
+        tool(&root.join("own/clang"), "");
+        tool(&root.join("set/clang"), "");
+        let own = search(&[&root.join("own")]);
+        let set = search(&[&root.join("set")]);
+        let linux = Host {
+            child_path: Some(&set),
+            ..host(Os::Linux, &root, &own)
+        };
+        assert_eq!(resolve("clang", &linux), Some(root.join("set/clang")));
     }
 
     #[test]
@@ -329,10 +530,9 @@ mod tests {
 
         let installed = root.join("shim");
         let key = ToolKey::new("clang++", &clang_output(&installed, &[]), &linux).unwrap();
-        assert_eq!(
-            paths(&key),
-            [root.join("llvm/clang"), installed.join("clang")]
-        );
+        let mut expected = vec![root.join("llvm/clang")];
+        expected.extend(beside(&installed, "clang", "clang", &["clang", "clang++"]));
+        assert_eq!(paths(&key), expected);
     }
 
     #[cfg(unix)]
@@ -377,20 +577,88 @@ mod tests {
         let path = search(&[&root.join("bin")]);
         let output = clang_output(&root.join("real"), &[&system, &user]);
         let key = ToolKey::new("clang", &output, &host(Os::Linux, &root, &path)).unwrap();
-        assert_eq!(
-            paths(&key),
-            [
-                root.join("bin/clang"),
-                root.join("real/clang"),
-                system,
-                user
-            ]
-        );
+        let mut expected = vec![root.join("bin/clang")];
+        let real = root.join("real");
+        expected.extend(beside(&real, "clang", "clang", &["clang", "clang++"]));
+        expected.extend([system, user]);
+        assert_eq!(paths(&key), expected);
         assert!(matches!(
             key.files[1].1,
             FileStamp::Present { size: 12, .. }
         ));
-        assert_eq!(key.files[3].1, FileStamp::Missing);
+        assert_eq!(key.files.last().unwrap().1, FileStamp::Missing);
+    }
+
+    #[test]
+    fn the_clang_behind_another_name_is_stamped_too() {
+        let (_t, root) = temp();
+        tool(&root.join("bin/cc"), "");
+        tool(&root.join("real/clang"), "old");
+        let path = search(&[&root.join("bin")]);
+        let linux = host(Os::Linux, &root, &path);
+        let real = root.join("real");
+        let key = ToolKey::new("cc", &clang_output(&real, &[]), &linux).unwrap();
+        let mut expected = vec![root.join("bin/cc")];
+        expected.extend(beside(&real, "clang", "cc", &["cc", "clang", "clang++"]));
+        assert_eq!(paths(&key), expected);
+        assert!(key.holds("cc", &linux));
+        tool(&root.join("real/clang"), "newer");
+        assert!(!key.holds("cc", &linux));
+    }
+
+    #[test]
+    fn on_windows_the_driver_is_clang_exe() {
+        let (_t, root) = temp();
+        tool(&root.join("bin/clang.exe"), "");
+        let path = search(&[&root.join("bin")]);
+        let windows = host(Os::Windows, &root, &path);
+        let dir = root.join("bin");
+        let key = ToolKey::new("clang", &clang_output(&dir, &[]), &windows).unwrap();
+        // the binary, the one in `InstalledDir` and the driver are one file
+        let mut expected = vec![dir.join("clang.exe")];
+        expected.extend(beside(&dir, "x", "x", &["clang", "clang++"]).split_off(1));
+        assert_eq!(paths(&key), expected);
+    }
+
+    #[test]
+    fn a_configuration_file_beside_the_compiler_makes_the_key_stale_when_created() {
+        let (_t, root) = temp();
+        tool(&root.join("llvm/clang"), "");
+        // run by another name, as `clang++` and `c++` are
+        tool(&root.join("bin/c++"), "");
+        let path = search(&[&root.join("bin")]);
+        let linux = host(Os::Linux, &root, &path);
+        let dir = root.join("llvm");
+        let key = ToolKey::new("c++", &clang_output(&dir, &[]), &linux).unwrap();
+        let triple = "x86_64-pc-linux-gnu";
+        for name in ["c++", "clang", "clang++"] {
+            for cfg in [format!("{name}.cfg"), format!("{triple}-{name}.cfg")] {
+                assert!(key.holds("c++", &linux));
+                fs::write(dir.join(&cfg), "").unwrap();
+                assert!(!key.holds("c++", &linux), "{cfg}");
+                fs::remove_file(dir.join(&cfg)).unwrap();
+            }
+        }
+        fs::write(dir.join(format!("{triple}.cfg")), "").unwrap();
+        assert!(!key.holds("c++", &linux));
+    }
+
+    #[test]
+    fn without_a_target_line_no_file_is_named_after_the_target() {
+        let (_t, root) = temp();
+        tool(&root.join("clang"), "");
+        let path = search(&[&root]);
+        let linux = host(Os::Linux, &root, &path);
+        let output = format!(
+            "InstalledDir: {}
+",
+            root.display()
+        );
+        let key = ToolKey::new("clang", &output, &linux).unwrap();
+        assert_eq!(
+            paths(&key),
+            ["clang", "clang.cfg", "clang++.cfg"].map(|f| root.join(f))
+        );
     }
 
     #[test]
@@ -417,10 +685,10 @@ mod tests {
     fn the_selected_xcode_counts_only_on_macos() {
         let (_t, root) = temp();
         tool(&root.join("cc"), "");
+        tool(&root.join("cc.exe"), "");
         let path = search(&[&root]);
         for os in [Os::Linux, Os::Windows, Os::Bsd] {
             let before = xcode(host(os, &root, &path), "/a", "/b");
-            // `cc` with no extension is found "as given" on Windows too
             let key = ToolKey::new("cc", "", &before).unwrap();
             assert_eq!(key.xcode, None, "{os:?}");
             assert!(key.holds("cc", &xcode(before, "/c", "/d")), "{os:?}");
