@@ -947,6 +947,66 @@ def test_watched_environment(temp_root: Path) -> None:
     print("[PASS] watched-environment")
 
 
+def test_dependency_header(temp_root: Path) -> None:
+    """An edited dependency header rebuilds the files that include it.
+
+    A dependency's include directories are passed with `-isystem` or
+    `/external:I`, so to its users its headers are system headers. Only the
+    temporary copy of one is edited, never a real system header.
+    """
+    print("[TEST] dependency-header")
+
+    root = temp_root / "dependency-header"
+    root.mkdir()
+    # `examples/dependencies` builds against `../c-library`, so copy both.
+    copy_project(require_project("c-library"), root)
+    project = copy_project(require_project("dependencies"), root)
+    header = root / "c-library" / "include" / "math_utils.h"
+    expected = PROJECTS["c-library"]["expected_output"]
+
+    def expect_recompile(step: str) -> None:
+        output = build(project).stdout
+        compiled = progress_lines(output, "Compiling")
+        lines = output.splitlines()
+        reason = ""
+        if "Compiling src/main.c" in lines:
+            reason = lines[lines.index("Compiling src/main.c") + 1]
+        # main.c reaches the header only through the dependency's directory.
+        if len(compiled) != 2 or not reason.endswith("math_utils.h changed"):
+            raise IntegrationTestFailure(
+                f"{step}: expected main.c and math_utils.c to recompile because "
+                f"math_utils.h changed:\n{output}"
+            )
+        run_program(project, "dependencies", "debug", expected)
+
+    def expect_up_to_date(step: str) -> None:
+        output = build(project).stdout
+        if "Build is up to date" not in output:
+            raise IntegrationTestFailure(f"{step}: not up to date:\n{output}")
+
+    build(project)
+    run_program(project, "dependencies", "debug", expected)
+    expect_up_to_date("a second build")
+
+    command = forge(project, "explain", "src/main.c").stdout
+    if "-isystem" not in command and "/external:I" not in command:
+        raise IntegrationTestFailure(
+            f"main.c does not get the dependency's headers as system headers:\n{command}"
+        )
+
+    original = header.read_bytes()
+    try:
+        header.write_bytes(original + b"\n/* edited */\n")
+        expect_recompile("a build after editing the header")
+        expect_up_to_date("a second build after the edit")
+    finally:
+        header.write_bytes(original)
+    expect_recompile("a build after restoring the header")
+    expect_up_to_date("a second build after restoring the header")
+
+    print("[PASS] dependency-header")
+
+
 def git(directory: Path, *arguments: str) -> None:
     """Run git in a directory, without signing."""
     run(["git", "-c", "commit.gpgsign=false", *arguments], cwd=directory)
@@ -1189,6 +1249,7 @@ def main() -> int:
             test_testing(temp_root)
             test_early_cutoff(temp_root)
             test_watched_environment(temp_root)
+            test_dependency_header(temp_root)
             test_dependency_cache_and_logs(temp_root)
 
     except (IntegrationTestFailure, OSError) as error:
