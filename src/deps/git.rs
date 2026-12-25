@@ -234,10 +234,11 @@ fn discard_unfinished(dir: &Path) -> Result<(), String> {
 
 /// forge 0.3.0 marked no checkout, so one with neither mark can be one that a
 /// stopped clone or checkout left half written, which its `HEAD` alone does not
-/// show. Such a checkout is looked at once, and kept if it is at `commit` with
-/// nothing changed. Otherwise it may hold edits made by hand, so it is not
-/// removed but moved aside, to be cloned again: the warning that says so is
-/// returned.
+/// show. Such a checkout is looked at once. With nothing changed it is good: it
+/// is marked if it is at `commit`, and otherwise left to be checked out like
+/// any other, which marks it. With changes in it, which may be edits made by
+/// hand, it is not removed but moved aside, to be cloned again: the warning
+/// that says so is returned.
 fn verify_unmarked(
     root: &Path,
     name: &str,
@@ -252,27 +253,36 @@ fn verify_unmarked(
     git(&["--version"], root, interrupt)?;
     let ceiling = ceiling(&dir);
     let run = |args: &[&str]| git_with(args, &dir, &ceiling, interrupt);
+    // Untracked files count whatever `status.showUntrackedFiles` says.
+    let status = [
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ];
+    // The commit of a checkout with nothing changed, or why it is moved aside.
     let unreadable = "git cannot read it";
-    let unsound = match dir
+    let clean_head = match dir
         .join(".git")
         .exists()
-        .then(|| run(&["rev-parse", "HEAD"]))
+        .then(|| (run(&["rev-parse", "HEAD"]), run(&status)))
     {
-        Some(Ok(head)) if !head.eq_ignore_ascii_case(commit) => Some("it is at the wrong commit"),
-        Some(Ok(_)) => match run(&["status", "--porcelain", "--ignore-submodules=none"]) {
-            Ok(status) if status.is_empty() => None,
-            Ok(_) => Some("it has uncommitted changes"),
-            Err(_) => Some(unreadable),
-        },
-        _ => Some(unreadable),
+        Some((Ok(head), Ok(changes))) if changes.is_empty() => Ok(head),
+        Some((Ok(_), Ok(_))) => Err("it has uncommitted changes"),
+        _ => Err(unreadable),
     };
     // A git that was stopped says nothing about the checkout.
     if interrupt.is_set() {
         return Err(format!("interrupted before checking {}", path_arg(&dir)));
     }
-    let Some(why) = unsound else {
-        mark(&verified_marker(&dir))?;
-        return Ok(None);
+    let why = match clean_head {
+        Ok(head) => {
+            if head.eq_ignore_ascii_case(commit) {
+                mark(&verified_marker(&dir))?;
+            }
+            return Ok(None);
+        }
+        Err(why) => why,
     };
     let deps = root.join(DEPS_DIR);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -447,8 +457,8 @@ fn update_submodules(name: &str, dir: &Path, interrupt: &Interrupt) -> Result<()
 /// Checks out `commit` of `url` into `build/deps/<name>/source` and returns
 /// that directory, submodules included. A checkout that is already at
 /// `commit`, submodules and all, is left alone and nothing is fetched, so a
-/// locked build works offline. A checkout that forge 0.3.0 left, and that is
-/// not as it should be, is moved aside first, with a warning on stderr.
+/// locked build works offline. A checkout that forge 0.3.0 left with changes
+/// in it is moved aside first, with a warning on stderr.
 pub fn checkout(
     root: &Path,
     name: &str,
@@ -715,7 +725,7 @@ mod tests {
             checkout(t.path(), "dep", &url, &two, &Interrupt::new()).unwrap();
             STARTED.take()
         };
-        let status = "status --porcelain --ignore-submodules=none";
+        let status = "status --porcelain --untracked-files=normal --ignore-submodules=none";
 
         let checked = again();
         assert!(checked.iter().any(|args| args == status), "{checked:?}");
@@ -748,22 +758,31 @@ mod tests {
     }
 
     #[test]
-    fn a_checkout_without_a_mark_at_another_commit_is_set_aside_and_cloned_again() {
+    fn a_clean_checkout_without_a_mark_at_another_commit_is_checked_out_in_place() {
         if !have_git() {
             return;
         }
         let t = tempfile::tempdir().unwrap();
         let (url, dir, one, two) = unmarked(t.path());
-        git(&["reset", "-q", "--hard", &one], &dir, &Interrupt::new()).unwrap();
+        let older = || git(&["reset", "-q", "--hard", &one], &dir, &Interrupt::new()).unwrap();
+        older();
         checkout(t.path(), "dep", &url, &two, &Interrupt::new()).unwrap();
-        assert!(!dir.join(".git/kept").exists());
+        assert!(dir.join(".git/kept").exists(), "cloned again");
         assert_eq!(read(dir.join("b")), "two");
         assert!(dir.with_extension("verified").exists());
-        let [backup] = &set_aside(t.path())[..] else {
-            panic!("{:?}", set_aside(t.path()));
+        assert_eq!(set_aside(t.path()), Vec::<PathBuf>::new());
+
+        // with an edit, the commit it is at changes nothing
+        older();
+        std::fs::remove_file(dir.with_extension("verified")).unwrap();
+        std::fs::write(dir.join("a"), "mine").unwrap();
+        checkout(t.path(), "dep", &url, &two, &Interrupt::new()).unwrap();
+        assert_eq!(read(dir.join("a")), "two");
+        let found = set_aside(t.path());
+        let [backup] = &found[..] else {
+            panic!("{found:?}");
         };
-        assert!(backup.join(".git/kept").exists());
-        assert_eq!(read(backup.join("b")), "one");
+        assert_eq!(read(backup.join("a")), "mine");
     }
 
     #[test]
@@ -789,8 +808,11 @@ mod tests {
         assert_eq!(read(backup.join("a")), "mine");
         assert!(backup.join(".git/kept").exists());
 
-        // a new file counts too, and no backup takes the place of another
+        // a new file counts too, whatever the user's git shows, and no backup
+        // takes the place of another
         std::fs::remove_file(dir.with_extension("verified")).unwrap();
+        let hide = ["config", "status.showUntrackedFiles", "no"];
+        git(&hide, &dir, &Interrupt::new()).unwrap();
         std::fs::write(dir.join("new"), "also mine").unwrap();
         checkout(t.path(), "dep", &url, &two, &Interrupt::new()).unwrap();
         assert!(!dir.join("new").exists());
