@@ -982,9 +982,9 @@ fn run_built(
     log: &CommandLog,
 ) -> Result<i32, Box<dyn Error>> {
     // Windows: forge stays while the program runs, and Ctrl-C is the
-    // program's, which gets it from the console and decides how to end. The
-    // guard comes before the check, so that no press falls between the check
-    // and the program's start.
+    // program's, which gets it from the console and decides how to end. A
+    // press never ends forge from here on; one that comes before the program
+    // exists still sets the flag, and it is not started (`run_bin`).
     #[cfg(windows)]
     let _program = project.interrupt.pass_through();
     let built = built.and_then(|()| {
@@ -1027,6 +1027,11 @@ fn run_bin(
     let exe = std::path::absolute(project.root.join(&relative))?;
     let mut program = Command::new(path_arg(&exe));
     program.args(args);
+    // The last look before the program exists. Once it does, Ctrl-C is its
+    // business and the flag is not looked at again.
+    if project.interrupt.is_set() {
+        return Err(NotRun.into());
+    }
     let code =
         start(&mut program).map_err(|e| format!("cannot run {}: {e}", relative.display()))?;
     Ok(code)
@@ -2617,22 +2622,32 @@ cxx = \"my-c++\"
                 }
                 // what the handler does for a Ctrl-C
                 let press = interrupt.press();
-                let set_by_it = interrupt.is_set();
-                // a flag set once the program runs stops nothing
-                interrupt.set();
                 fs::write(dir.join("go"), "").unwrap();
-                (press, set_by_it)
+                press
             })
         };
 
         let code = run_built(&project, "app", &args, Ok(()), &command).unwrap();
 
-        let (press, set_by_it) = presser.join().unwrap();
-        assert_eq!(press, interrupt::Press::Ignored);
-        assert!(!set_by_it);
+        assert_eq!(presser.join().unwrap(), interrupt::Press::PassedThrough);
+        // the flag set while the program ran stops nothing
+        assert!(interrupt.is_set());
         assert_eq!(code, 7);
         // the guard went with the program
-        assert_ne!(interrupt.press(), interrupt::Press::Ignored);
+        assert_ne!(interrupt.press(), interrupt::Press::PassedThrough);
+    }
+
+    #[test]
+    fn forge_run_creates_no_program_after_a_ctrl_c_it_passed_through() {
+        let (_t, root) = project_dir();
+        let mut project = host_project(&root, &no_log());
+        project.interrupt = Interrupt::new();
+        // as on Windows, where the guard is taken before the program exists
+        let _passing = project.interrupt.pass_through();
+        project.interrupt.press();
+        // nothing is built, so a try to start it would be another error
+        let e = run_bin(&project, "app", &[]).unwrap_err();
+        assert!(e.is::<NotRun>(), "{e}");
     }
 
     #[test]

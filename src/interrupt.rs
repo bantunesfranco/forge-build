@@ -1,8 +1,9 @@
 //! Ctrl-C (`docs/superpowers/specs/2026-12-25-ctrl-c-design.md`). The first
 //! press sets a flag that the loops which start work read through an
 //! [`Interrupt`]; a second press kills the registered test process groups and
-//! ends forge with code 130. Nothing changes until [`install`] is called, nor
-//! then if forge was started with `SIGINT` ignored.
+//! ends forge with code 130. While a [`PassThrough`] guard is alive a press
+//! only sets the flag. Nothing changes until [`install`] is called, nor then
+//! if forge was started with `SIGINT` ignored.
 //!
 //! On Unix the handler runs in signal context, so everything it reaches is
 //! limited to atomics, `kill` and `_exit`: no allocation, lock or output.
@@ -75,10 +76,10 @@ impl State {
     }
 
     fn press(&self) -> Press {
-        if self.pass_through.load(Ordering::SeqCst) > 0 {
-            return Press::Ignored;
-        }
         self.interrupted.store(true, Ordering::SeqCst);
+        if self.pass_through.load(Ordering::SeqCst) > 0 {
+            return Press::PassedThrough;
+        }
         if self.pressed.swap(true, Ordering::SeqCst) {
             Press::Second
         } else {
@@ -93,8 +94,9 @@ static PROCESS: State = State::new();
 /// What a press did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Press {
-    /// A [`PassThrough`] guard is alive: nothing happened.
-    Ignored,
+    /// A [`PassThrough`] guard is alive: it set the flag, and does not count
+    /// toward the press that ends the process.
+    PassedThrough,
     /// It set the flag.
     First,
     /// The flag was set already: the handler ends the process on this.
@@ -154,10 +156,11 @@ impl Interrupt {
         self.state().press()
     }
 
-    /// Ignores presses until the guard is dropped, for while `forge run`
-    /// waits for its program (Windows; on Unix forge becomes the program): the
-    /// program gets Ctrl-C from the console and decides. A flag that is set
-    /// already stays set.
+    /// Until the guard is dropped, presses only set the flag and never end
+    /// forge, for while `forge run` starts and waits for its program (Windows;
+    /// on Unix forge becomes the program): once the program runs, it gets
+    /// Ctrl-C from the console and decides. Before that, the flag says not to
+    /// start it.
     pub fn pass_through(&self) -> PassThrough {
         self.state().pass_through.fetch_add(1, Ordering::SeqCst);
         PassThrough(self.clone())
@@ -171,9 +174,9 @@ impl Default for Interrupt {
     }
 }
 
-/// Presses are ignored while this is alive ([`Interrupt::pass_through`]).
+/// Presses do not end forge while this is alive ([`Interrupt::pass_through`]).
 #[derive(Debug)]
-#[must_use = "presses are ignored only while the guard is alive"]
+#[must_use = "presses are passed through only while the guard is alive"]
 pub struct PassThrough(Interrupt);
 
 impl Drop for PassThrough {
@@ -512,18 +515,19 @@ mod tests {
     }
 
     #[test]
-    fn presses_are_ignored_while_passing_through() {
+    fn presses_while_passing_through_set_the_flag_and_none_is_the_second() {
         let interrupt = Interrupt::new();
         let outer = interrupt.pass_through();
         let inner = interrupt.clone().pass_through();
-        assert_eq!(interrupt.press(), Press::Ignored);
-        assert_eq!(interrupt.press(), Press::Ignored);
-        drop(inner);
-        assert_eq!(interrupt.press(), Press::Ignored);
         assert!(!interrupt.is_set());
+        assert_eq!(interrupt.press(), Press::PassedThrough);
+        assert!(interrupt.is_set());
+        assert_eq!(interrupt.press(), Press::PassedThrough);
+        drop(inner);
+        assert_eq!(interrupt.press(), Press::PassedThrough);
         drop(outer);
         assert_eq!(interrupt.press(), Press::First);
-        assert!(interrupt.is_set());
+        assert_eq!(interrupt.press(), Press::Second);
     }
 
     #[test]
@@ -531,7 +535,7 @@ mod tests {
         let interrupt = Interrupt::new();
         interrupt.press();
         let guard = interrupt.pass_through();
-        assert_eq!(interrupt.press(), Press::Ignored);
+        assert_eq!(interrupt.press(), Press::PassedThrough);
         assert!(interrupt.is_set());
         drop(guard);
         assert_eq!(interrupt.press(), Press::Second);
