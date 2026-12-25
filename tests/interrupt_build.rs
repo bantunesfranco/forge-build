@@ -283,6 +283,65 @@ fn nothing_starts_once_interrupted() {
     assert_eq!(interrupted(s.build(&exec, &interrupt)), (0, 0, 0));
 }
 
+#[cfg(unix)]
+fn make_fifo(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a C string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// Opens a FIFO to write, which returns once forge has opened it to read; forge
+/// then waits in that read until this handle is dropped.
+#[cfg(unix)]
+fn once_read(path: &std::path::Path) -> fs::File {
+    fs::OpenOptions::new().write(true).open(path).unwrap()
+}
+
+/// Unix: the second source is a FIFO, so that the Ctrl-C can come exactly while
+/// forge hashes the inputs of its compile.
+#[cfg(unix)]
+#[test]
+fn a_task_whose_inputs_were_being_hashed_at_the_interrupt_does_not_start() {
+    let s = Setup::new();
+    let [first, second, _] = s.order();
+    // Loaded while the source is still a file.
+    let project = s.project();
+    let graph = Graph::from_project(&project).unwrap();
+    let source = s.f.root.join(second);
+    fs::remove_file(&source).unwrap();
+    make_fifo(&source);
+    let interrupt = Interrupt::new();
+    let presser = {
+        let interrupt = interrupt.clone();
+        thread::spawn(move || {
+            // The planner's read. What the launch reads is a new FIFO, made
+            // while this one is still open, so the two cannot be mixed up.
+            let planning = once_read(&source);
+            fs::remove_file(&source).unwrap();
+            make_fifo(&source);
+            drop(planning);
+            let launching = once_read(&source);
+            interrupt.set();
+            drop(launching);
+        })
+    };
+    let exec = Fake::default();
+    let opts = BuildOptions {
+        jobs: 2,
+        ..BuildOptions::default()
+    };
+    let log = RunLog::disabled();
+    let result = build_logged(&project, &graph, &exec, opts, &log, &interrupt);
+    assert_eq!(interrupted(result), (1, 3, 0));
+    presser.join().unwrap();
+    // `recorded` loads the project again, which needs a file.
+    fs::remove_file(s.f.root.join(second)).unwrap();
+    s.f.touch(second);
+    assert_eq!(*exec.compiled.lock().unwrap(), [first]);
+    assert_eq!(s.recorded(), objects(&[first]));
+}
+
 #[test]
 fn a_failure_before_the_interrupt_is_still_a_failure() {
     let s = Setup::new();

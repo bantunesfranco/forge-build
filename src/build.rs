@@ -620,6 +620,18 @@ pub fn build_logged(
                     break;
                 }
 
+                // snapshot the inputs *before* the command can see them change
+                let launch = Launch {
+                    at: SystemTime::now(),
+                    inputs: database::states(root, task.all_inputs()),
+                    start_ms: log.elapsed_ms(),
+                };
+                // Ctrl-C can have come while they were hashed, and what starts
+                // from now on would not get it.
+                if interrupt.is_set() {
+                    break;
+                }
+
                 // `ar` adds to an existing archive and never drops members, so
                 // a removed or renamed source would stay in the library.
                 if task.kind == TaskKind::Archive
@@ -652,15 +664,7 @@ pub fn build_logged(
                         .line(format_args!("  {}", specs[id].display()));
                 }
 
-                // snapshot the inputs *before* the command can see them change
-                launched.insert(
-                    id,
-                    Launch {
-                        at: SystemTime::now(),
-                        inputs: database::states(root, task.all_inputs()),
-                        start_ms: log.elapsed_ms(),
-                    },
-                );
+                launched.insert(id, launch);
 
                 let spec = specs[id].clone();
                 let tx = tx.clone();
