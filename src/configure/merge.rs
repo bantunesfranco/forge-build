@@ -216,7 +216,7 @@ fn apply_remove(
 ) -> Result<(), ConfigError> {
     let items = array_of(table, entry)?;
     let name = &entry.key.name;
-    let vis = entry.key.visibility;
+    let searched = searched_visibilities(entry);
     let shared = applies_to_every_target(table);
     for item in items {
         let removal = sourced(table, entry, item, ctx)?;
@@ -225,20 +225,26 @@ fn apply_remove(
             toml::Value::String(s) => s.clone(),
             other => other.to_string(),
         };
-        let list = merged.lists.entry((name.clone(), vis)).or_default();
-        let before = list.len();
-        match want {
-            // Only raw flags take a sequence: the manifest rejects it elsewhere.
-            toml::Value::Array(sequence) => remove_sequence(list, sequence),
-            // A test's `args` loses one occurrence; a flag goes wherever it is.
-            _ if name == "args" => {
-                if let Some(at) = list.iter().position(|s| s.value == *want) {
-                    list.remove(at);
+        // Each list on its own: a sequence never spans two.
+        let mut found = false;
+        for &vis in searched {
+            let Some(list) = merged.lists.get_mut(&(name.clone(), vis)) else {
+                continue;
+            };
+            let before = list.len();
+            match want {
+                // Only raw flags take a sequence: the manifest rejects it elsewhere.
+                toml::Value::Array(sequence) => remove_sequence(list, sequence),
+                // A test's `args` loses one occurrence; a flag goes wherever it is.
+                _ if name == "args" => {
+                    if let Some(at) = list.iter().position(|s| s.value == *want) {
+                        list.remove(at);
+                    }
                 }
+                _ => list.retain(|s| s.value != *want),
             }
-            _ => list.retain(|s| s.value != *want),
+            found |= list.len() < before;
         }
-        let found = list.len() < before;
         if found {
             merged.removed.push(removal);
         }
@@ -256,8 +262,12 @@ fn apply_remove(
                 &table.origin,
                 &entry.raw_key,
                 format!(
-                    "`{shown}` is not present in `{name}` ({vis_name}) on {triplet}; {hint}",
-                    vis_name = vis.as_str(),
+                    "`{shown}` is not present in `{name}` ({vis_names}) on {triplet}; {hint}",
+                    vis_names = searched
+                        .iter()
+                        .map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" or "),
                     triplet = ctx.platform.triplet(),
                     hint = absent_hint(layers, entry, item),
                 ),
@@ -265,6 +275,18 @@ fn apply_remove(
         }
     }
     Ok(())
+}
+
+/// The visibilities whose lists a removal looks in. `remove.flags` and
+/// `remove.link_flags` that name none look in both; every other removal looks
+/// in the one of its key, private unless it says otherwise.
+fn searched_visibilities(remove: &Entry) -> &[Visibility] {
+    // `key.visibility` is private whether the key says so or not.
+    let named = matches!(remove.raw_key.split('.').nth(2), Some("private" | "public"));
+    match remove.key.name.as_str() {
+        "flags" | "link_flags" if !named => &[Visibility::Private, Visibility::Public],
+        _ => std::slice::from_ref(&remove.key.visibility),
+    }
 }
 
 /// Removes every occurrence of `sequence` as adjacent entries of `list`, left
@@ -291,13 +313,14 @@ fn applies_to_every_target(table: &Table) -> bool {
 /// What to do about a removal of a value that is not there: name the key that
 /// adds it under a condition when there is one.
 fn absent_hint(layers: &[Layer], remove: &Entry, item: &toml::Value) -> String {
+    let searched = searched_visibilities(remove);
     let adds = layers
         .iter()
         .flat_map(|l| l.table.entries.iter().map(move |e| (l.table, e)))
         .find(|(_, e)| {
             !e.key.remove
                 && e.key.name == remove.key.name
-                && e.key.visibility == remove.key.visibility
+                && searched.contains(&e.key.visibility)
                 && e.key.condition.is_some()
                 && e.value.as_array().is_some_and(|a| match item {
                     toml::Value::Array(sequence) => {
@@ -311,11 +334,17 @@ fn absent_hint(layers: &[Layer], remove: &Entry, item: &toml::Value) -> String {
             "`{}` adds it under a condition (`{}`), so use `remove.{}`",
             table.origin, e.raw_key, e.raw_key
         ),
-        None => format!(
-            "if it is only added under a condition, use the same condition on the remove key (e.g. `remove.{}.{}.windows`)",
-            remove.key.name,
-            remove.key.visibility.as_str()
-        ),
+        None => {
+            // A key that names a visibility would search that list only.
+            let visibility = match searched {
+                [one] => format!(".{}", one.as_str()),
+                _ => String::new(),
+            };
+            format!(
+                "if it is only added under a condition, use the same condition on the remove key (e.g. `remove.{}{visibility}.windows`)",
+                remove.key.name,
+            )
+        }
     }
 }
 
@@ -612,7 +641,7 @@ mod tests {
             .to_string();
         assert!(e.starts_with("lib.a: "), "{e}");
         assert!(
-            e.contains(r#"`["-isystem", "/a"]` is not present in `flags` (private)"#),
+            e.contains(r#"`["-isystem", "/a"]` is not present in `flags` (private or public)"#),
             "{e}"
         );
     }
@@ -642,6 +671,100 @@ mod tests {
             (r#"["-isystem", "/a"]"#, false)
         );
         assert!(m.removed.is_empty());
+    }
+
+    /// What is left of the private and the public list of `name` after `lib.a`
+    /// removes `remove` under `key`.
+    fn both_lists(name: &str, key: &str, remove: &str) -> [Vec<String>; 2] {
+        let public = format!("{name}.public");
+        let lib = table(
+            "lib.a",
+            &[
+                (name, r#"["-x", "-a"]"#),
+                (&public, r#"["-x", "-b"]"#),
+                (key, remove),
+            ],
+        );
+        let m = run(&[&lib], linux_clang(), &["flags", "link_flags"]).unwrap();
+        [Private, Public].map(|vis| {
+            strs(m.list(name, vis))
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_flag_removal_without_a_visibility_searches_both_lists() {
+        for (name, key) in [
+            ("flags", "remove.flags"),
+            ("flags", "remove.flags.linux"),
+            ("link_flags", "remove.link_flags"),
+        ] {
+            let left = both_lists(name, key, r#"["-x"]"#);
+            assert_eq!(left, [vec!["-a"], vec!["-b"]], "{key}");
+            // present in one list is present
+            let left = both_lists(name, key, r#"["-b"]"#);
+            assert_eq!(left, [vec!["-x", "-a"], vec!["-x"]], "{key}");
+        }
+    }
+
+    #[test]
+    fn a_flag_removal_with_a_visibility_searches_that_list() {
+        let left = both_lists("flags", "remove.flags.public", r#"["-x"]"#);
+        assert_eq!(left, [vec!["-x", "-a"], vec!["-b"]]);
+        let left = both_lists("flags", "remove.flags.private.linux", r#"["-x"]"#);
+        assert_eq!(left, [vec!["-a"], vec!["-x", "-b"]]);
+
+        let lib = table(
+            "lib.a",
+            &[("flags", r#"["-a"]"#), ("remove.flags.public", r#"["-a"]"#)],
+        );
+        let e = run(&[&lib], linux_clang(), LIST_KEYS)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`-a` is not present in `flags` (public)"), "{e}");
+    }
+
+    #[test]
+    fn a_sequence_does_not_span_the_private_and_public_lists() {
+        let lib = table(
+            "lib.a",
+            &[
+                ("flags", r#"["-isystem"]"#),
+                ("flags.public", r#"["/a"]"#),
+                ("remove.flags", r#"[["-isystem", "/a"]]"#),
+            ],
+        );
+        let e = run(&[&lib], linux_clang(), LIST_KEYS)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(r#"`["-isystem", "/a"]` is not present in `flags` (private or public)"#),
+            "{e}"
+        );
+        assert!(e.contains("`remove.flags.windows`"), "{e}");
+    }
+
+    #[test]
+    fn an_absent_flag_hints_a_condition_of_either_list() {
+        let ws = table("workspace", &[("flags.public.windows", r#"["-W"]"#)]);
+        let lib = table("lib.a", &[("remove.flags", r#"["-W"]"#)]);
+        let e = run(&[&ws, &lib], linux_clang(), LIST_KEYS)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`remove.flags.public.windows`"), "{e}");
+    }
+
+    #[test]
+    fn a_workspace_flag_removal_counts_what_it_finds_in_the_public_list() {
+        let ws = table("workspace", &[("remove.flags", r#"["-a"]"#)]);
+        let lib = table("lib.a", &[("flags.public", r#"["-a"]"#)]);
+        let m = merged_on(&[&ws, &lib], linux_clang());
+        assert!(m.list("flags", Public).is_empty());
+        assert!(m.shared_removals[0].removed);
+        assert_eq!(m.shared_removals.len(), 1);
+        assert_eq!(m.removed.len(), 1);
     }
 
     #[test]
