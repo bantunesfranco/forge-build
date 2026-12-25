@@ -4,17 +4,15 @@
 #![cfg(unix)]
 
 use std::{
-    os::unix::process::CommandExt,
-    path::Path,
-    process::{Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    ffi::OsStr,
+    os::unix::process::{CommandExt, ExitStatusExt},
+    process::{Child, Command, ExitStatus, Output, Stdio},
 };
 
 use forge_build::interrupt::{self, Interrupt};
 
-/// Set for the child only: where it writes the id of the group it registered.
-const PGID_FILE: &str = "FORGE_TEST_INTERRUPT_PGID_FILE";
+/// Set for the child only: the id of the group it is to register.
+const PGID: &str = "FORGE_TEST_INTERRUPT_PGID";
 
 /// Set for the child that starts with `SIGINT` ignored: the file it creates
 /// once it has checked that the ignore was kept.
@@ -37,11 +35,16 @@ fn sigint_action() -> libc::sighandler_t {
 
 /// Runs `helper` alone in a child that starts with `SIGINT` set to
 /// `disposition`, whatever this process inherited.
-fn run_helper(helper: &str, env: &str, file: &Path, disposition: libc::sighandler_t) -> Output {
+fn run_helper(
+    helper: &str,
+    env: &str,
+    value: impl AsRef<OsStr>,
+    disposition: libc::sighandler_t,
+) -> Output {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", helper, "--nocapture"])
-        .env(env, file);
+        .env(env, value);
     // SAFETY: the closure runs between fork and exec, where only
     // async-signal-safe calls are allowed; `signal` is one.
     unsafe {
@@ -55,66 +58,81 @@ fn run_helper(helper: &str, env: &str, file: &Path, disposition: libc::sighandle
     command.output().unwrap()
 }
 
-/// Whether any process of the group is left.
-fn group_exists(pgid: i32) -> bool {
-    // SAFETY: `kill` takes plain integers; signal 0 only checks for existence.
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+/// A process in a group of its own, for a helper to register. It is a child
+/// of the test and not of the helper: the helper ends without reaping, and a
+/// killed process that nobody reaps looks like a running one.
+struct Sleep(Child);
+
+impl Sleep {
+    fn start() -> Sleep {
+        let child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Sleep(child)
+    }
+
+    /// The id of its group, as a helper gets it.
+    fn pgid(&self) -> String {
+        self.0.id().to_string()
+    }
+
+    /// Waits for it: killed, or by itself after its 30 seconds.
+    fn wait(mut self) -> ExitStatus {
+        self.0.wait().unwrap()
+    }
+}
+
+impl Drop for Sleep {
+    /// Leaves nothing behind a failed test.
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The group the test that runs this helper passed to it.
+fn passed_group() -> Option<i32> {
+    Some(std::env::var(PGID).ok()?.parse().unwrap())
+}
+
+/// Raises `SIGINT`, which the installed handler takes before this returns.
+fn press() {
+    // SAFETY: `raise` takes a plain integer.
+    unsafe { libc::raise(libc::SIGINT) };
 }
 
 #[test]
 fn a_second_press_kills_the_registered_groups_and_exits_130() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("pgid");
-    let child = run_helper("helper_that_presses_twice", PGID_FILE, &file, libc::SIG_DFL);
-    let pgid: i32 = std::fs::read_to_string(&file).unwrap().parse().unwrap();
-
-    // Killed, the group lingers until whoever adopted it has reaped it.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while group_exists(pgid) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    let left = group_exists(pgid);
-    if left {
-        // SAFETY: as above; do not leave the group behind a failed test.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    }
+    let sleep = Sleep::start();
+    let child = run_helper(
+        "helper_that_presses_twice",
+        PGID,
+        sleep.pgid(),
+        libc::SIG_DFL,
+    );
     assert_eq!(child.status.code(), Some(130), "{child:?}");
-    assert!(!left, "the registered group outlived the second press");
+    assert_eq!(sleep.wait().signal(), Some(libc::SIGKILL));
 }
 
 /// Does nothing unless run by the test above.
 #[test]
 fn helper_that_presses_twice() {
-    let Some(file) = std::env::var_os(PGID_FILE) else {
+    let Some(pgid) = passed_group() else {
         return;
     };
     interrupt::install().unwrap();
     interrupt::install().unwrap();
-    let mut sleep = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        // Not the parent's pipes: a survivor would hold them open.
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let pgid = sleep.id() as i32;
     let _registered = interrupt::register_group(pgid);
-    std::fs::write(file, pgid.to_string()).unwrap();
 
     assert!(!Interrupt::process().is_set());
-    // SAFETY: `raise` takes a plain integer; the handler installed above runs
-    // on this thread before it returns.
-    unsafe { libc::raise(libc::SIGINT) };
+    press();
     assert!(Interrupt::process().is_set());
-    assert!(group_exists(pgid), "the first press killed the group");
-    // SAFETY: as above.
-    unsafe { libc::raise(libc::SIGINT) };
-    // Only reached if that press did not end the process.
-    let _ = sleep.kill();
-    let _ = sleep.wait();
+    press();
     panic!("the second press did not end the process");
 }
 
