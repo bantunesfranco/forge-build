@@ -10,13 +10,13 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{ErrorKind, Read},
+    io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{config::vocab::Os, deps::cache::nanos_since_epoch};
+use crate::config::vocab::Os;
 
 /// What `xcode-select -s` changes.
 pub const XCODE_SELECT_LINK: &str = "/var/db/xcode_select_link";
@@ -67,22 +67,35 @@ pub struct Host<'a> {
     pub xcode_link: Option<&'a Path>,
 }
 
-/// A file's size and modification time, or that there is none.
+/// What tells a file as it is from what it was, or from what replaces it: its
+/// size and times, and which file of which volume it is. Or that there is none.
+///
+/// The size and modification time alone do not: every file of an OSTree system
+/// has the time 0, and `cp -p` and `rsync -a` carry the time over.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum FileStamp {
     Missing,
-    Present { size: u64, mtime_ns: i128 },
+    Present {
+        size: u64,
+        mtime_ns: i128,
+        /// When the file or what is known of it last changed (`ctime`, or
+        /// NTFS's change time), which no copy can set.
+        ctime_ns: i128,
+        /// `st_dev`, or the volume's serial number.
+        device: u64,
+        /// `st_ino`, or the file's index on the volume.
+        inode: u64,
+        /// The creation time on Windows; 0 elsewhere.
+        created_ns: i128,
+    },
 }
 
 impl FileStamp {
     /// What `path` is like now; `None` if that cannot be told, as a change
     /// could then not be seen.
     pub fn of(path: &Path) -> Option<FileStamp> {
-        match fs::metadata(path) {
-            Ok(meta) => Some(FileStamp::Present {
-                size: meta.len(),
-                mtime_ns: nanos_since_epoch(meta.modified().ok()?),
-            }),
+        match present(path) {
+            Ok(stamp) => Some(stamp),
             // `NotADirectory`: a file where a folder of the path should be
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 Some(FileStamp::Missing)
@@ -90,6 +103,71 @@ impl FileStamp {
             Err(_) => None,
         }
     }
+}
+
+/// The stamp of the file at `path`, links followed.
+#[cfg(unix)]
+fn present(path: &Path) -> io::Result<FileStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::metadata(path)?;
+    let nanos = |seconds: i64, nanos: i64| i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+    Ok(FileStamp::Present {
+        size: meta.len(),
+        mtime_ns: nanos(meta.mtime(), meta.mtime_nsec()),
+        ctime_ns: nanos(meta.ctime(), meta.ctime_nsec()),
+        device: meta.dev(),
+        inode: meta.ino(),
+        created_ns: 0,
+    })
+}
+
+/// The stamp of the file at `path`, links followed. std gives neither the
+/// change time nor the file's index, so the file is asked by a handle that
+/// reads its attributes only, which no sharing mode refuses.
+#[cfg(windows)]
+fn present(path: &Path) -> io::Result<FileStamp> {
+    use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FileBasicInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        // a directory is opened only with this
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut id = BY_HANDLE_FILE_INFORMATION::default();
+    let mut times = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open while `file` is, and each pointer is valid for
+    // writes of the structure, or of the length passed with it
+    let told = unsafe {
+        GetFileInformationByHandle(file.as_raw_handle(), &mut id) != 0
+            && GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::from_mut(&mut times).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+    };
+    if !told {
+        return Err(io::Error::last_os_error());
+    }
+    let wide = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
+    Ok(FileStamp::Present {
+        size: wide(id.nFileSizeHigh, id.nFileSizeLow),
+        mtime_ns: unix_nanos(times.LastWriteTime),
+        ctime_ns: unix_nanos(times.ChangeTime),
+        device: id.dwVolumeSerialNumber.into(),
+        inode: wide(id.nFileIndexHigh, id.nFileIndexLow),
+        created_ns: unix_nanos(times.CreationTime),
+    })
+}
+
+/// A Windows file time (100 ns since 1601) as nanoseconds from the Unix epoch.
+#[cfg(windows)]
+fn unix_nanos(ticks: i64) -> i128 {
+    (i128::from(ticks) - 116_444_736_000_000_000) * 100
 }
 
 /// The Xcode that the macOS tool shims run.
@@ -933,34 +1011,62 @@ mod tests {
         let config = root.join("clang.cfg");
         let installed = root.join("real/clang");
         let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let path = search(&[&root.join("bin")]);
+        let linux = host(Os::Linux, &root, &path);
+        let output = clang_output(&root.join("real"), &[&config]);
+        // the files as they were, and the key taken of them
         let reset = || {
             for file in [&binary, &config, &installed] {
                 tool(file, "old");
                 set_mtime(file, then);
             }
+            let key = ToolKey::new("clang", &output, &linux).unwrap();
+            assert!(key.holds("clang", &linux));
+            key
         };
-        reset();
-        let path = search(&[&root.join("bin")]);
-        let linux = host(Os::Linux, &root, &path);
-        let output = clang_output(&root.join("real"), &[&config]);
-        let key = ToolKey::new("clang", &output, &linux).unwrap();
-        assert!(key.holds("clang", &linux));
 
         for file in [&binary, &config, &installed] {
             // the size, at the same time
+            let key = reset();
             fs::write(file, "longer").unwrap();
             set_mtime(file, then);
             assert!(!key.holds("clang", &linux), "size of {file:?}");
-            reset();
-            assert!(key.holds("clang", &linux));
             // the time, by a nanosecond-scale step the filesystem keeps
+            let key = reset();
             set_mtime(file, then + Duration::from_micros(1));
             assert!(!key.holds("clang", &linux), "time of {file:?}");
-            reset();
+            let key = reset();
             fs::remove_file(file).unwrap();
             assert!(!key.holds("clang", &linux), "removal of {file:?}");
-            reset();
         }
+    }
+
+    /// As an OSTree update (every time is 0) or `cp -p` may: neither the size
+    /// nor the modification time tells.
+    #[test]
+    fn a_replacement_with_the_same_size_and_time_makes_the_key_stale() {
+        let (_t, root) = temp();
+        let binary = root.join("gcc");
+        let then = SystemTime::UNIX_EPOCH;
+        tool(&binary, "14.2.1");
+        set_mtime(&binary, then);
+        let path = search(&[&root]);
+        let linux = host(Os::Linux, &root, &path);
+
+        // another file moved over it
+        let key = ToolKey::new("gcc", "", &linux).unwrap();
+        let new = root.join("new");
+        tool(&new, "14.2.2");
+        set_mtime(&new, then);
+        fs::rename(&new, &binary).unwrap();
+        assert!(!key.holds("gcc", &linux), "another file");
+
+        // written over, a clock tick or more later
+        let key = ToolKey::new("gcc", "", &linux).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&binary, "14.2.3").unwrap();
+        set_mtime(&binary, then);
+        assert!(!key.holds("gcc", &linux), "the same file");
     }
 
     #[test]
