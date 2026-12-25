@@ -2141,6 +2141,10 @@ cxx = \"my-c++\"
             ),
         ];
         for (args, profile) in cases {
+            // `forge test` refuses up front to run what this host cannot
+            if args[0] == "test" && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                continue;
+            }
             let (_t, root) = project_dir();
             fs::write(root.join("t.c"), "").unwrap();
             fs::write(
