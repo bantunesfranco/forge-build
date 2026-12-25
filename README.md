@@ -89,7 +89,7 @@ variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries
 | --- | --- |
 | `forge build [NAME] [-j N] [-v] [--refresh-deps]` | Build all libraries and bins, or the named target and its dependency closure. Test programs are built only when named. `-v` prints each command and why it runs. |
 | `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [--refresh-deps] [-- ARGS...]` | Build the selected test programs and run them in parallel. See Tests below. |
-| `forge run [NAME] [-j N] [-v] [--refresh-deps] [-- ARGS...]` | Build the bin (and its dependency closure, like `forge build NAME`), then run it. Without a name, the manifest's only bin; with several bins you must name one. Arguments after `--` go to the program unchanged. It runs in the directory you started `forge` from, with your environment and standard streams, and `forge` exits with its exit code (128 plus the signal number on Unix when a signal killed it). A `Running <path>` line and the build progress (`Compiling ...`, `Build is up to date`) go to stderr, so stdout holds only the program's output. If the build fails the program is not run. With `--target` for another platform it builds but refuses to run. |
+| `forge run [NAME] [-j N] [-v] [--refresh-deps] [-- ARGS...]` | Build the bin (and its dependency closure, like `forge build NAME`), then run it. Without a name, the manifest's only bin; with several bins you must name one. Arguments after `--` go to the program unchanged. It runs in the directory you started `forge` from, with your environment and standard streams. On Unix `forge` becomes the program, so the exit status is the program's own, death by a signal included (a shell shows 128 plus the signal number); on Windows `forge` waits for it and exits with its exit code. A `Running <path>` line and the build progress (`Compiling ...`, `Build is up to date`) go to stderr, so stdout holds only the program's output. If the build fails the program is not run. With `--target` for another platform it builds but refuses to run. |
 | `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-j N] [-v] [--refresh-deps]` | Build the libraries and bins (or the named ones) in the `release` profile and copy them, their public headers and a `pkg-config` file per library to a prefix. See Installing below. |
 | `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. A new project also gets `tests/smoke.cpp` (or `.c`), a test with plain asserts, and a `[test.smoke]` table for it; for existing sources it does so only when there is no `tests/` directory and the generated globs would not match the file. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
 | `forge compdb` | Write `compile_commands.json` for editors without building anything (see Editor support). |
@@ -117,6 +117,36 @@ parent; the nearest wins, and the search stops at a directory containing `.git`.
 The directory holding the manifest is the project root. Every relative path means
 the same thing wherever you run the command, and compilers run with the root as
 their working directory.
+
+### Ctrl-C
+
+Stopping `build`, `test`, `run` or `install` with Ctrl-C keeps the work already done.
+The compiles that are running get the same Ctrl-C and stop, nothing new starts, and
+the tasks that finished are recorded, so the next build redoes only the rest. `forge`
+prints what it kept, for example `Build interrupted: kept 12 finished task(s)`, and
+exits with code 130.
+
+- **`forge test`** starts no further test and kills the running ones, with every
+  process they started. The summary is `Test run interrupted: P passed, F failed, N
+  not run`.
+- **`forge install`** stops like a build while it is building. While it is copying, it
+  stops after the current file and says how many it installed.
+- **`forge run`** stops like a build while it is building, and the program is not run.
+  Once the program runs, Ctrl-C is the program's business. On Unix `forge` replaces
+  itself with the program (as `cargo run` does), so it keeps forge's process id, and
+  `kill -INT <pid>` and other signals reach it directly. On Windows `forge` waits,
+  leaves Ctrl-C and Ctrl-Break to the program, and exits with its code.
+- **A second Ctrl-C** ends `forge` at once, also with code 130, and saves nothing
+  more: during a build, what that build had finished is not recorded. Use it if
+  something ignores the first one. Running tests are still killed.
+- **A signal sent to `forge` alone** (`kill -INT <forge pid>`, as some IDEs and CI
+  runners do) does not reach the compilers: those already running finish, and are
+  kept, before `forge` stops.
+- If `forge` is started with `SIGINT` ignored, for example by `forge build &` in a
+  script, it stays ignored.
+
+On Windows, Ctrl-Break does the same as Ctrl-C. `SIGTERM` and `SIGHUP` are not
+handled: they end `forge` at once.
 
 ## Editor support
 
@@ -475,14 +505,14 @@ build/<profile>/logs/20261223T190512Z/
 - **`build.log`** starts with the forge version, the command line, the profile, the
   target platform and the start time. Then come the finished tasks in the order they
   finished: `== Compiling <output> (1.23s, ok)` (or `Archiving`, `Linking`, `Copying`;
-  `FAILED (exit 1)` for a failed one), the command that ran after a `$`, and its full
+  `FAILED (exit 1)` for a failed one, `interrupted` for one that Ctrl-C stopped), the command that ran after a `$`, and its full
   stdout and stderr. A task skipped by early cutoff is `== Skipped <output> (rebuilt
   inputs are unchanged)`. A dependency step is one line, for example
   `== cmake build glfw (0.19s, ok) -> deps/glfw-build.log`, or `(cached)` when its
   result was reused. A build with nothing to do says `Build is up to date`. The last
   line is `== done (<seconds>s, ok)`, `== done (<seconds>s, FAILED: <error>)` or, after
-  Ctrl-C, `== done (<seconds>s, interrupted)`.
-  Tasks that were up to date are not listed.
+  Ctrl-C, `== done (<seconds>s, interrupted)` (`interrupted, FAILED: <what failed>` if
+  something had failed before). Tasks that were up to date are not listed.
 - **`timings.tsv`** has one tab-separated row per task or dependency step that was
   considered, written as it finishes, after the header
   `start_ms	duration_ms	kind	name	result`. `start_ms` counts from the start of the
@@ -494,7 +524,8 @@ build/<profile>/logs/20261223T190512Z/
 - **`deps/`** holds the complete output of each CMake configure and build and of each
   system probe, which a failure message only excerpts.
 - **`test.log`** (`forge test`) has each program's `PASS` or `FAIL` line and its full
-  output, passing programs too, then the summary. Each program is also a `test` row in
+  output, passing programs too, then the summary. A program that Ctrl-C stopped is
+  listed as `INTERRUPTED`. Each program is also a `test` row in
   `timings.tsv`.
 
 `forge run` logs its build; the program's own output is not logged.
@@ -746,8 +777,6 @@ Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, 
   detected. Make and Ninja share this limit.
 - **A small timing window:** a header edited within milliseconds after its compile
   starts can be recorded as clean.
-- **Ctrl-C is not handled specially.** A partially written output is caught on the
-  next build, because its hash will not match the record.
 - **Deferred features** are listed in section 15 of the [manifest specification](docs/manifest-spec.md).
 
 ## Roadmap

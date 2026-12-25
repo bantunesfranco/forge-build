@@ -4,6 +4,11 @@
 
 ### Added
 
+- **Ctrl-C** stops `forge build`, `test`, `run` and `install` cleanly, and keeps the work already done. Before, interrupting a build at 90% redid everything that had finished.
+  - The tasks that finished are recorded in `forge.db`, so the next build redoes only the rest. `forge` prints one line saying what it kept, ends the run log as `interrupted` and exits with code 130.
+  - `forge test` kills the running tests with every process they started, so none outlives `forge`, and reports how many passed, failed and did not run.
+  - `forge install` stops after the file it is copying and says how many it installed.
+  - A second Ctrl-C ends `forge` at once. A `SIGINT` that was ignored when `forge` started stays ignored. See Ctrl-C in the README.
 - Release archives have a build provenance attestation, made by the release workflow. Verify a download with `gh attestation verify <archive> --repo bantunesfranco/forge-build`, next to its `.sha256` file.
 - The workflows pin every action to a full commit SHA, and actionlint to an image digest; Dependabot keeps both current.
 - CI checks the licenses and sources of the dependencies with `cargo deny check licenses bans sources` (`deny.toml`).
@@ -16,6 +21,7 @@
 
 ### Changed
 
+- On Unix, `forge run` replaces itself with the program once it is built, as `cargo run` does. The program keeps forge's process id and gets the signals sent to it, and a program killed by a signal is now reported as killed by that signal, not as exit code 128 plus its number (shells show 128 plus the number as before). On Windows `forge` still waits for the program, leaves Ctrl-C to it and exits with its code.
 - CI runs everything for macOS in one job, and the release builds both macOS archives in one job, so each needs one macOS runner. A new `CI result` check passes when every job succeeds; a macOS job cancelled because no runner was available only warns, and one that fails fails it. CI also lints the workflow files with actionlint.
 - System and dependency headers are now tracked for gcc, clang, Apple clang and `clang-cl`, which compile with `-MD` (`/clang:-MD`) instead of `-MMD`. Before, an edit to such a header, including a dependency's header passed with `-isystem` or `/external:I`, rebuilt nothing. Because the command changed, the first build after upgrading rebuilds those compiles once. `cl` already tracked these headers, and its builds rebuild nothing. `dev/test_examples.py` checks a dependency header edit against the real compilers in CI.
 - The `headers:` line of `forge explain` lists only the headers in the project directory or in an include directory of the compile. Standard and system headers are tracked but not listed, and a rebuild reason still names one that changed.
@@ -25,6 +31,7 @@
 
 ### Fixed
 
+- A git dependency whose clone or checkout was interrupted is no longer reused as if it were complete: it is cloned again on the next run. A partial checkout left by an earlier version is not detected; delete `build/deps/<name>` if you suspect one.
 - Repeated entries in `flags` and `link_flags` are no longer dropped one by one, which split value-taking flags like `-isystem /a -isystem /b` into `-isystem /a /b`. Each list, as one key of one table writes it or as `pkg-config` or CMake answers for a dependency, is now kept whole, and a command takes it once however many ways it reaches it: the `link_flags` of `[workspace]` are on a link line once, not once per lib. Two lists with the same entries both count. This also applies to the `.pc` files of `forge install` and to `forge explain`. `remove.flags` and `remove.link_flags` still remove a value wherever it appears. A command that changes because of this runs again on the first build after upgrading.
 
 ## 0.3.0
