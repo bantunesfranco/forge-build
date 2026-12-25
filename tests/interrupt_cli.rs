@@ -200,6 +200,53 @@ fn interrupt_group(child: &Child) {
     assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
 }
 
+/// Whether the process `pid` has ended. One that nothing has reaped yet, a
+/// zombie, has: `kill` still finds it, and for good where PID 1 does not reap.
+#[cfg(target_os = "linux")]
+fn has_ended(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // the state follows the name, which is in brackets and may hold any
+        // character
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z')),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// As on Linux, asking `ps` for the state.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn has_ended(pid: i32) -> bool {
+    // SAFETY: `kill` takes plain integers; signal 0 only asks whether it is
+    // there.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return true;
+    }
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("cannot run ps");
+    String::from_utf8_lossy(&ps.stdout)
+        .trim_start()
+        .starts_with('Z')
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_has_ended_before_it_is_reaped() {
+    let mut child = Command::new("sleep").arg("600").spawn().unwrap();
+    let pid = child.id() as i32;
+    assert!(!has_ended(pid));
+    child.kill().unwrap();
+    let give_up = Instant::now() + PATIENCE;
+    while !has_ended(pid) {
+        assert!(Instant::now() < give_up, "a zombie counts as running");
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.wait().unwrap();
+    assert!(has_ended(pid));
+}
+
 /// Waits until the slow compile of `source`, which forge has started, is no
 /// more. Nothing here started it, so there is no child to wait for.
 #[cfg(unix)]
@@ -207,9 +254,7 @@ fn wait_until_gone(root: &Path, source: &str) {
     let pid = fs::read_to_string(root.join(format!("started-{source}"))).unwrap();
     let pid: i32 = pid.trim().parse().unwrap();
     let give_up = Instant::now() + PATIENCE;
-    // SAFETY: `kill` takes plain integers; signal 0 only asks whether it is
-    // there.
-    while unsafe { libc::kill(pid, 0) } == 0 {
+    while !has_ended(pid) {
         assert!(
             Instant::now() < give_up,
             "the compile of {source} still runs"
