@@ -1045,7 +1045,14 @@ mod tests {
                 .trim()
                 .parse()
                 .unwrap();
-            let while_running = recorded_children();
+            // the child can write this before `output` has recorded it
+            let while_running = loop {
+                let found = recorded_children();
+                if found.contains(&pid) || std::time::Instant::now() >= give_up {
+                    break found;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
             std::fs::write(dir.path().join("go"), "").unwrap();
             assert!(while_running.contains(&pid), "{pid} {while_running:?}");
             let out = run.join().unwrap().unwrap();
