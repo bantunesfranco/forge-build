@@ -1,8 +1,9 @@
 //! What the cached answer of a tool program's probe (`--version`, or `cl /Bv`)
-//! depends on: the files that running it reads and, on macOS, the selected
-//! Xcode and toolchain. While these stay as they were, the probe would print
-//! what it printed before, so it need not run. A launcher's answer is never
-//! kept: it may run a compiler that none of these show.
+//! depends on: the files that running it reads, the variables that change what
+//! clang prints and, on macOS, the selected Xcode and toolchain. While these
+//! stay as they were, the probe would print what it printed before, so it need
+//! not run. A launcher's answer is never kept: it may run a compiler that none
+//! of these show.
 //!
 //! Nothing here runs a process or reads forge's environment: the caller passes
 //! the environment in as a [`Host`].
@@ -70,6 +71,11 @@ pub struct Host<'a> {
     pub toolchains: Option<&'a str>,
     /// The target of [`XCODE_SELECT_LINK`], only read on macOS.
     pub xcode_link: Option<&'a Path>,
+    /// `CLANG_NO_DEFAULT_CONFIG`: clang then reads no default configuration
+    /// file, and names none.
+    pub clang_no_default_config: Option<&'a str>,
+    /// `CCC_OVERRIDE_OPTIONS`, edits clang makes to its own arguments.
+    pub ccc_override_options: Option<&'a str>,
 }
 
 /// What tells a file as it is from what it was, or from what replaces it: its
@@ -240,6 +246,10 @@ pub struct ToolKey {
     pub files: Vec<(PathBuf, FileStamp)>,
     /// `Some` exactly on macOS.
     pub xcode: Option<Xcode>,
+    /// `CLANG_NO_DEFAULT_CONFIG`.
+    pub clang_no_default_config: Option<String>,
+    /// `CCC_OVERRIDE_OPTIONS`.
+    pub ccc_override_options: Option<String>,
 }
 
 /// The file that running `program` starts, symlinks followed; `None` if there
@@ -486,6 +496,8 @@ impl ToolKey {
             found,
             files,
             xcode: xcode(host),
+            clang_no_default_config: host.clang_no_default_config.map(str::to_string),
+            ccc_override_options: host.ccc_override_options.map(str::to_string),
         })
     }
 
@@ -512,8 +524,9 @@ impl ToolKey {
     }
 
     /// Whether everything is still as it was: `program` is found by the same
-    /// path and resolves to the same binary, no file has changed and, on macOS, the same Xcode and toolchain
-    /// are selected.
+    /// path and resolves to the same binary, no file has changed, the variables
+    /// clang reads are the same and, on macOS, the same Xcode and toolchain are
+    /// selected.
     pub fn holds(&self, program: &str, host: &Host) -> bool {
         let Some(found) = find(program, host) else {
             return false;
@@ -524,6 +537,8 @@ impl ToolKey {
         self.found == found
             && self.files.first().is_some_and(|(path, _)| *path == binary)
             && self.xcode == xcode(host)
+            && self.clang_no_default_config.as_deref() == host.clang_no_default_config
+            && self.ccc_override_options.as_deref() == host.ccc_override_options
             && self
                 .files
                 .iter()
@@ -578,6 +593,8 @@ mod tests {
             developer_dir: None,
             toolchains: None,
             xcode_link: None,
+            clang_no_default_config: None,
+            ccc_override_options: None,
         }
     }
 
@@ -1148,6 +1165,33 @@ mod tests {
         assert!(!key.holds("cc", &unlinked));
     }
 
+    #[test]
+    fn the_variables_that_change_what_clang_prints_are_part_of_the_key() {
+        let (_t, root) = temp();
+        tool(&root.join("cc"), "");
+        let path = search(&[&root]);
+        let unset = host(Os::Linux, &root, &path);
+        let no_config = Host {
+            clang_no_default_config: Some("1"),
+            ..unset
+        };
+        let overridden = Host {
+            ccc_override_options: Some("+-v"),
+            ..unset
+        };
+        let empty = Host {
+            ccc_override_options: Some(""),
+            ..unset
+        };
+        let all = [unset, no_config, overridden, empty];
+        for (i, before) in all.iter().enumerate() {
+            let key = ToolKey::new("cc", "", before).unwrap();
+            for (j, now) in all.iter().enumerate() {
+                assert_eq!(key.holds("cc", now), i == j, "{i} {j}");
+            }
+        }
+    }
+
     fn set_mtime(path: &Path, time: SystemTime) {
         File::options()
             .write(true)
@@ -1242,6 +1286,8 @@ mod tests {
                 ),
             ],
             xcode: None,
+            clang_no_default_config: None,
+            ccc_override_options: None,
         };
         let start = 7 * SECOND + 500;
         for (mtime, ctime, changed) in [
@@ -1275,6 +1321,8 @@ mod tests {
                 found: file.clone(),
                 files: vec![(file.clone(), stamp)],
                 xcode: None,
+                clang_no_default_config: None,
+                ccc_override_options: None,
             };
             assert!(key.changed_since(start), "{round}");
         }

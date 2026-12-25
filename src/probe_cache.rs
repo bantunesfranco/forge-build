@@ -46,6 +46,8 @@ pub(crate) struct Surroundings {
     pub developer_dir: Option<String>,
     pub toolchains: Option<String>,
     pub xcode_link: Option<PathBuf>,
+    pub clang_no_default_config: Option<String>,
+    pub ccc_override_options: Option<String>,
 }
 
 impl Surroundings {
@@ -66,6 +68,8 @@ impl Surroundings {
             developer_dir: text("DEVELOPER_DIR"),
             toolchains: text("TOOLCHAINS"),
             xcode_link: fs::read_link(XCODE_SELECT_LINK).ok(),
+            clang_no_default_config: text("CLANG_NO_DEFAULT_CONFIG"),
+            ccc_override_options: text("CCC_OVERRIDE_OPTIONS"),
         }
     }
 
@@ -95,6 +99,8 @@ impl Surroundings {
             developer_dir: self.developer_dir.as_deref(),
             toolchains: self.toolchains.as_deref(),
             xcode_link: self.xcode_link.as_deref(),
+            clang_no_default_config: self.clang_no_default_config.as_deref(),
+            ccc_override_options: self.ccc_override_options.as_deref(),
         }
     }
 }
@@ -565,6 +571,8 @@ mod tests {
                 developer_dir: None,
                 toolchains: None,
                 xcode_link: None,
+                clang_no_default_config: None,
+                ccc_override_options: None,
             }
         }
 
@@ -909,6 +917,27 @@ mod tests {
             mac("/d", Some("swift-latest"), "/b"),
             mac("/d", Some(""), "/b"),
             mac("/d", None, "/b"),
+        ] {
+            f.build(around);
+            assert_eq!(f.exec.take(), all_once());
+        }
+    }
+
+    #[test]
+    fn a_changed_clang_variable_probes_again() {
+        let f = Fixture::new();
+        f.build(f.surroundings());
+        f.exec.take();
+        for around in [
+            Surroundings {
+                clang_no_default_config: Some("1".into()),
+                ..f.surroundings()
+            },
+            Surroundings {
+                ccc_override_options: Some("+-v".into()),
+                ..f.surroundings()
+            },
+            f.surroundings(),
         ] {
             f.build(around);
             assert_eq!(f.exec.take(), all_once());
