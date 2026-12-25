@@ -368,11 +368,12 @@ fn failed_before_interrupt(error: &(dyn Error + 'static)) -> Option<usize> {
 #[error("Run interrupted: the program was not run")]
 struct NotRun;
 
-/// The exit code of a command that ended in an error. After Ctrl-C it is 130,
-/// whatever else went wrong.
+/// The exit code of a command that ended in an error. After an interrupt it is
+/// [`Interrupt::exit_code`] (130 for Ctrl-C), whatever else went wrong.
 pub fn failure_code(interrupt: &Interrupt) -> u8 {
     if interrupt.is_set() {
-        interrupt::EXIT_CODE as u8
+        // 128 plus a signal number
+        interrupt.exit_code() as u8
     } else {
         1
     }
@@ -742,9 +743,9 @@ struct TestRequest {
 }
 
 /// `forge test`: selects the programs, then (unless only listing) builds
-/// exactly those and runs them. Returns 0 if they all passed, 130 if Ctrl-C
-/// ended the run, else 1; errors before running (selection, build) are errors
-/// like in any command.
+/// exactly those and runs them. Returns 0 if they all passed,
+/// [`Interrupt::exit_code`] if an interrupt ended the run, else 1; errors before
+/// running (selection, build) are errors like in any command.
 fn test_project(
     project: &mut Project,
     request: TestRequest,
@@ -782,8 +783,8 @@ fn test_project(
     let why = format!("FAILED: {failed} test program(s) failed");
     let (result, code) = match summary.interrupted {
         None => (why, 1),
-        Some(_) if failed == 0 => ("interrupted".to_string(), interrupt::EXIT_CODE),
-        Some(_) => (format!("interrupted, {why}"), interrupt::EXIT_CODE),
+        Some(_) if failed == 0 => ("interrupted".to_string(), project.interrupt.exit_code()),
+        Some(_) => (format!("interrupted, {why}"), project.interrupt.exit_code()),
     };
     log.done(&result);
     // With nothing failed there is nothing to look up.
@@ -2321,15 +2322,18 @@ cxx = \"my-c++\"
     // `forge test` runs what it built, so only where `pinned` is the host.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    fn an_interrupted_test_run_exits_130_and_its_log_says_so() {
+    fn an_interrupted_test_run_exits_128_plus_the_signal_and_its_log_says_so() {
         use std::time::{Duration, Instant};
         let table = |name: &str, script: &str| {
             format!("[test.{name}]\nsources = [\"t.c\"]\nargs = [\"-c\", \"{script}\"]\n")
         };
-        for (first, result) in [
-            ("exit 0", "s, interrupted)"),
+        // Ctrl-C and `SIGTERM`
+        for (first, signal, exit_code, result) in [
+            ("exit 0", 2, 130, "s, interrupted)"),
             (
                 "exit 3",
+                15,
+                143,
                 "s, interrupted, FAILED: 1 test program(s) failed)",
             ),
         ] {
@@ -2348,7 +2352,7 @@ cxx = \"my-c++\"
                     while !started.exists() && Instant::now() < give_up {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    interrupt.set();
+                    interrupt.receive(signal);
                     Instant::now()
                 })
             };
@@ -2357,7 +2361,7 @@ cxx = \"my-c++\"
             let code = run_reporting_to(command, &ShellPrograms, &mut Vec::new()).unwrap();
             let pressed = presser.join().unwrap();
             assert!(pressed.elapsed() < Duration::from_secs(10), "{first}");
-            assert_eq!(code, 130, "{first}");
+            assert_eq!(code, exit_code, "{first}");
             let run = only_run(&root, "debug");
             let lines = lines_of(&run.join("build.log"));
             assert!(lines.last().unwrap().ends_with(result), "{lines:?}");
@@ -2562,8 +2566,16 @@ cxx = \"my-c++\"
             return;
         }
         // SAFETY: `signal` takes plain integers; no handler of ours is lost.
-        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
         interrupt::install().unwrap();
+        // each is handled, but for the one that was ignored
+        assert!(![libc::SIG_DFL, libc::SIG_IGN].contains(&disposition(libc::SIGINT)));
+        assert!(![libc::SIG_DFL, libc::SIG_IGN].contains(&disposition(libc::SIGTERM)));
+        assert_eq!(disposition(libc::SIGHUP), libc::SIG_IGN);
         let (_t, root) = project_dir();
         let log = Arc::new(RunLog::pending());
         let mut project = host_project(&root, &log);
@@ -2572,12 +2584,20 @@ cxx = \"my-c++\"
         let command = CommandLog::start(&project, Stream::Stderr, false);
         run_built(&project, "app", &[], Ok(()), &command).unwrap_err();
 
+        assert_eq!(disposition(libc::SIGINT), libc::SIG_DFL);
+        assert_eq!(disposition(libc::SIGTERM), libc::SIG_DFL);
+        assert_eq!(disposition(libc::SIGHUP), libc::SIG_IGN);
+    }
+
+    /// What `signal` does to this process.
+    #[cfg(unix)]
+    fn disposition(signal: libc::c_int) -> libc::sighandler_t {
         // SAFETY: zero is valid for the struct; no new action is passed.
         let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: `current` is ours to write.
-        let rc = unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) };
+        let rc = unsafe { libc::sigaction(signal, std::ptr::null(), &mut current) };
         assert_eq!(rc, 0);
-        assert_eq!(current.sa_sigaction, libc::SIG_DFL);
+        current.sa_sigaction
     }
 
     /// The program of the test below: this test binary, copied to where the
@@ -2660,6 +2680,11 @@ cxx = \"my-c++\"
         assert_eq!(failure_code(&interrupt), 1);
         interrupt.set();
         assert_eq!(failure_code(&interrupt), 130);
+        for (signal, code) in [(15, 143), (1, 129)] {
+            let interrupt = Interrupt::new();
+            interrupt.receive(signal);
+            assert_eq!(failure_code(&interrupt), code);
+        }
     }
 
     #[test]

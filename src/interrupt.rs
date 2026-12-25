@@ -1,9 +1,13 @@
-//! Ctrl-C (`docs/superpowers/specs/2026-12-25-ctrl-c-design.md`). The first
-//! press sets a flag that the loops which start work read through an
-//! [`Interrupt`]; a second press kills the processes forge has started, the
-//! test programs with all theirs, and ends forge with code 130. While a [`PassThrough`] guard is alive a press
-//! only sets the flag. Nothing changes until [`install`] is called, nor then
-//! if forge was started with `SIGINT` ignored.
+//! Ctrl-C (`docs/superpowers/specs/2026-12-25-ctrl-c-design.md`), and on Unix
+//! `SIGTERM` and `SIGHUP`. The first signal sets a flag that the loops which
+//! start work read through an [`Interrupt`], and is sent on to the processes
+//! forge has started: one sent to forge alone would not reach them. A second
+//! `SIGINT` kills them, the test programs with all theirs, and ends forge. A
+//! second `SIGTERM` or `SIGHUP` is ignored, as one request to stop often arrives
+//! as two signals. forge exits with 128 plus the number of the first signal.
+//! While a [`PassThrough`] guard is alive a signal only sets the flag. Nothing
+//! changes until [`install`] is called, nor then for a signal that forge was
+//! started with ignored.
 //!
 //! On Unix the handler runs in signal context, so everything it reaches is
 //! limited to atomics, `kill` and `_exit`: no allocation, lock or output.
@@ -13,16 +17,14 @@ use std::{
     process::{Command, ExitStatus, Output, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     },
 };
 
-#[cfg(unix)]
-use std::sync::atomic::AtomicI32;
-
 use crate::executor::exit_signal;
 
-/// The exit code of an interrupted forge: what shells report for `SIGINT`.
+/// The exit code of a forge that `SIGINT` interrupted, or that was stopped
+/// with no signal to go by: what shells report for `SIGINT`.
 pub const EXIT_CODE: i32 = 130;
 
 /// The exit code Windows gives a process that Ctrl-C ended.
@@ -64,12 +66,15 @@ pub(crate) fn recorded_children() -> Vec<i32> {
     found
 }
 
-/// What the presses of one flag have come to.
+/// What the signals that one flag has had come to. [`Interrupt::set`] is not
+/// one.
 #[derive(Debug)]
 struct State {
     interrupted: AtomicBool,
-    /// Whether there was a press: [`Interrupt::set`] does not count as one.
-    pressed: AtomicBool,
+    /// The number of the first signal; 0 before there is one.
+    first: AtomicI32,
+    /// Whether there was a `SIGINT`: the next one ends forge.
+    sigint: AtomicBool,
     /// How many [`PassThrough`] guards are alive.
     pass_through: AtomicUsize,
 }
@@ -78,20 +83,36 @@ impl State {
     const fn new() -> State {
         State {
             interrupted: AtomicBool::new(false),
-            pressed: AtomicBool::new(false),
+            first: AtomicI32::new(0),
+            sigint: AtomicBool::new(false),
             pass_through: AtomicUsize::new(0),
         }
     }
 
-    fn press(&self) -> Press {
-        self.interrupted.store(true, Ordering::SeqCst);
+    fn receive(&self, signal: i32) -> Press {
         if self.pass_through.load(Ordering::SeqCst) > 0 {
+            self.interrupted.store(true, Ordering::SeqCst);
             return Press::PassedThrough;
         }
-        if self.pressed.swap(true, Ordering::SeqCst) {
+        let first = self
+            .first
+            .compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        // After the number, so that whoever sees the flag sees it too.
+        self.interrupted.store(true, Ordering::SeqCst);
+        if signal == SIGINT && self.sigint.swap(true, Ordering::SeqCst) {
             Press::Second
-        } else {
+        } else if first {
             Press::First
+        } else {
+            Press::Ignored
+        }
+    }
+
+    fn exit_code(&self) -> i32 {
+        match self.first.load(Ordering::SeqCst) {
+            0 => EXIT_CODE,
+            signal => 128 + signal,
         }
     }
 }
@@ -99,16 +120,18 @@ impl State {
 /// The flag the installed handler sets.
 static PROCESS: State = State::new();
 
-/// What a press did.
+/// What a signal did: a press of Ctrl-C, or on Unix a `SIGTERM` or `SIGHUP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Press {
     /// A [`PassThrough`] guard is alive: it set the flag, and does not count
     /// toward the press that ends the process.
     PassedThrough,
-    /// It set the flag.
+    /// The first: it set the flag.
     First,
-    /// The flag was set already: the handler ends the process on this.
+    /// A `SIGINT` after a `SIGINT`: the handler ends the process on this.
     Second,
+    /// Any other after the first: it changes nothing.
+    Ignored,
 }
 
 /// A handle on an "interrupted" flag. Clones share the flag.
@@ -158,10 +181,21 @@ impl Interrupt {
         }
     }
 
-    /// What one Ctrl-C does to the flag; the handler calls this. It never
-    /// ends the process itself: on [`Press::Second`] that is the caller's job.
+    /// What one Ctrl-C does to the flag: [`Interrupt::receive`] of `SIGINT`.
     pub fn press(&self) -> Press {
-        self.state().press()
+        self.receive(SIGINT)
+    }
+
+    /// What the signal numbered `signal` does to the flag. It never ends the
+    /// process itself: on [`Press::Second`] that is the caller's job.
+    pub fn receive(&self, signal: i32) -> Press {
+        self.state().receive(signal)
+    }
+
+    /// The exit code of a forge that this flag stopped: 128 plus the number
+    /// of the first signal, [`EXIT_CODE`] if there was none.
+    pub fn exit_code(&self) -> i32 {
+        self.state().exit_code()
     }
 
     /// Until the guard is dropped, presses only set the flag and never end
@@ -251,7 +285,7 @@ impl Drop for Slot {
     }
 }
 
-/// What forge has started and the second press kills, and what it has to know
+/// What forge has started and the handler signals, and what it has to know
 /// about what is still to be recorded.
 #[cfg(unix)]
 struct Processes {
@@ -277,8 +311,35 @@ impl Processes {
         }
     }
 
-    /// Kills every group and child with `kill`, which takes what `kill(2)`
-    /// does.
+    /// What the handler does with `signal`, `kill` taking what `kill(2)`
+    /// does. True if forge is to end at once.
+    fn on_signal(&self, state: &State, signal: i32, mut kill: impl FnMut(i32, i32)) -> bool {
+        match state.receive(signal) {
+            // A test runner sees the flag and kills the groups itself.
+            Press::First => {
+                self.children.for_each(|pid| kill(pid, signal));
+                false
+            }
+            Press::Second => self.second_press(kill),
+            Press::PassedThrough | Press::Ignored => false,
+        }
+    }
+
+    /// Records a child that has just been started. A signal that came before
+    /// was not sent to it, so it is now. The handler can have sent it too: a
+    /// child in forge's group gets a terminal's Ctrl-C twice over as it is.
+    fn record(&'static self, state: &State, pid: i32, mut kill: impl FnMut(i32, i32)) -> Slot {
+        // In this order, against the handler's: the number, then the table.
+        // So one of the two sends it.
+        let slot = self.children.take(pid);
+        let signal = state.first.load(Ordering::SeqCst);
+        if signal != 0 {
+            kill(pid, signal);
+        }
+        slot
+    }
+
+    /// Kills every group and child with `kill`.
     fn kill_all(&self, mut kill: impl FnMut(i32, i32)) {
         self.groups.for_each(|pgid| kill(-pgid, libc::SIGKILL));
         self.children.for_each(|pid| kill(pid, libc::SIGKILL));
@@ -375,7 +436,7 @@ pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
     let spawning = spawning();
     let child = command.spawn()?;
     #[cfg(unix)]
-    let recorded = PROCESSES.children.take(child.id() as i32);
+    let recorded = PROCESSES.record(&PROCESS, child.id() as i32, send);
     drop(spawning);
     let out = child.wait_with_output();
     // Right after the wait has reaped it, its id is free for another process.
@@ -394,23 +455,24 @@ fn send(target: i32, signal: i32) {
 /// Ends forge as the second press does. Safe to call from the signal handler.
 #[cfg(unix)]
 fn end_at_once() -> ! {
+    let code = PROCESS.exit_code();
     // SAFETY: `_exit` takes a plain integer and, unlike `exit`, is safe to
     // call from a signal handler.
-    unsafe { libc::_exit(EXIT_CODE) }
+    unsafe { libc::_exit(code) }
 }
 
 /// Installs the Ctrl-C handler; calling it again changes nothing. Unix:
-/// `SIGINT`, unless it is ignored (as for `cmd &` in a script): then the
-/// ignore is kept, as make does, and the flag is never set. Windows: Ctrl-C
-/// and Ctrl-Break.
+/// `SIGINT`, `SIGTERM` and `SIGHUP`, each unless it is ignored (as `SIGINT` is
+/// for `cmd &` in a script, `SIGHUP` under `nohup`): then the ignore is kept, as
+/// make does. Windows: Ctrl-C and Ctrl-Break.
 pub fn install() -> io::Result<()> {
     handler::install()
 }
 
-/// Puts `SIGINT` back to its default action, for just before `exec`: from
-/// here on a Ctrl-C ends the process, and one that came earlier has set the
-/// flag, so a look at the flag after this misses none. An inherited ignore is
-/// kept, as by [`install`].
+/// Puts `SIGINT`, `SIGTERM` and `SIGHUP` back to their default action, for
+/// just before `exec`: from here on one ends the process, and one that came
+/// earlier has set the flag, so a look at the flag after this misses none. An
+/// inherited ignore is kept, as by [`install`].
 #[cfg(unix)]
 pub fn restore_default() -> io::Result<()> {
     handler::restore_default()
@@ -420,35 +482,71 @@ pub fn restore_default() -> io::Result<()> {
 mod handler {
     use std::{io, mem, ptr};
 
-    use super::{PROCESS, PROCESSES, Press, end_at_once, send};
+    use super::{PROCESS, PROCESSES, end_at_once, send};
+
+    /// The signals that ask forge to stop.
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+    use libc::__errno as errno_location;
+    #[cfg(any(target_os = "linux", target_os = "emscripten"))]
+    use libc::__errno_location as errno_location;
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    use libc::__error as errno_location;
+
+    /// Where there is no knowing where `errno` is, somewhere harmless.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "emscripten",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    unsafe fn errno_location() -> *mut libc::c_int {
+        static NONE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+        NONE.as_ptr()
+    }
 
     /// Runs in signal context: atomics, `kill` and `_exit` only.
-    extern "C" fn on_sigint(_signal: libc::c_int) {
-        if PROCESS.press() == Press::Second && PROCESSES.second_press(send) {
+    extern "C" fn on_signal(signal: libc::c_int) {
+        // What was interrupted may be about to read `errno`, which `kill`
+        // writes.
+        // SAFETY: it is this thread's `errno`, there as long as the thread.
+        let errno = unsafe { *errno_location() };
+        if PROCESSES.on_signal(&PROCESS, signal, send) {
             end_at_once();
         }
+        // SAFETY: as above.
+        unsafe { *errno_location() = errno };
     }
 
     pub fn install() -> io::Result<()> {
-        unless_ignored(on_sigint as extern "C" fn(libc::c_int) as libc::sighandler_t)
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        SIGNALS
+            .iter()
+            .try_for_each(|&signal| unless_ignored(signal, handler))
     }
 
     pub fn restore_default() -> io::Result<()> {
-        unless_ignored(libc::SIG_DFL)
+        SIGNALS
+            .iter()
+            .try_for_each(|&signal| unless_ignored(signal, libc::SIG_DFL))
     }
 
-    /// Makes `to` (`on_sigint` or `SIG_DFL`) what `SIGINT` does, unless it
-    /// is ignored.
-    fn unless_ignored(to: libc::sighandler_t) -> io::Result<()> {
+    /// Makes `to` (`on_signal` or `SIG_DFL`) what `signal` does, unless it is
+    /// ignored.
+    fn unless_ignored(signal: libc::c_int, to: libc::sighandler_t) -> io::Result<()> {
         // SAFETY: the struct is integers, a signal set and an optional
         // pointer, for all of which zero is valid.
         let mut current: libc::sigaction = unsafe { mem::zeroed() };
         // SAFETY: no new action is passed and `current` is ours to write.
-        if unsafe { libc::sigaction(libc::SIGINT, ptr::null(), &mut current) } != 0 {
+        if unsafe { libc::sigaction(signal, ptr::null(), &mut current) } != 0 {
             return Err(io::Error::last_os_error());
         }
         // Whoever ignored it meant this process, and what it starts, not to
-        // be stopped by Ctrl-C.
+        // be stopped by it.
         if current.sa_sigaction == libc::SIG_IGN {
             return Ok(());
         }
@@ -462,7 +560,7 @@ mod handler {
         // SAFETY: `action` is filled in and outlives the call, `to` is the
         // default or a handler that is async-signal-safe, and the old action
         // is not asked for.
-        let rc = unsafe { libc::sigaction(libc::SIGINT, &action, ptr::null_mut()) };
+        let rc = unsafe { libc::sigaction(signal, &action, ptr::null_mut()) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -488,14 +586,14 @@ mod handler {
         core::BOOL,
     };
 
-    use super::{EXIT_CODE, PROCESS, Press};
+    use super::{EXIT_CODE, Interrupt, Press};
 
     /// Runs on a thread Windows starts for the event.
     unsafe extern "system" fn on_console_event(event: u32) -> BOOL {
         if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
             return FALSE;
         }
-        if PROCESS.press() == Press::Second {
+        if Interrupt::process().press() == Press::Second {
             // SAFETY: plain Win32 call without pointers. The job objects close
             // with the process, which kills the tests.
             unsafe { ExitProcess(EXIT_CODE as u32) };
@@ -600,6 +698,128 @@ mod tests {
         assert!(interrupt.is_set());
         drop(guard);
         assert_eq!(interrupt.press(), Press::Second);
+    }
+
+    #[test]
+    fn the_exit_code_is_128_plus_the_first_signal() {
+        for (signal, code) in [(2, 130), (15, 143), (1, 129)] {
+            let interrupt = Interrupt::new();
+            assert_eq!(interrupt.exit_code(), 130, "before any");
+            assert_eq!(interrupt.receive(signal), Press::First);
+            assert!(interrupt.is_set());
+            assert_eq!(interrupt.exit_code(), code);
+            for later in [2, 15, 1] {
+                interrupt.receive(later);
+                assert_eq!(interrupt.exit_code(), code, "{signal}, then {later}");
+            }
+        }
+        // a child that reported the Ctrl-C first
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        assert_eq!(interrupt.exit_code(), 130);
+    }
+
+    #[test]
+    fn only_a_second_sigint_is_the_second_press() {
+        for stop in [15, 1] {
+            let interrupt = Interrupt::new();
+            assert_eq!(interrupt.receive(stop), Press::First);
+            assert_eq!(interrupt.receive(stop), Press::Ignored);
+            assert_eq!(interrupt.receive(15), Press::Ignored);
+            assert_eq!(interrupt.receive(1), Press::Ignored);
+            // the first Ctrl-C, whatever came before it
+            assert_eq!(interrupt.press(), Press::Ignored);
+            assert_eq!(interrupt.receive(stop), Press::Ignored);
+            assert_eq!(interrupt.press(), Press::Second);
+        }
+        let interrupt = Interrupt::new();
+        assert_eq!(interrupt.press(), Press::First);
+        assert_eq!(interrupt.receive(15), Press::Ignored);
+        assert_eq!(interrupt.receive(1), Press::Ignored);
+        assert_eq!(interrupt.press(), Press::Second);
+    }
+
+    /// What the handler sends for each of `signals`, and after which it ends
+    /// forge.
+    #[cfg(unix)]
+    fn handled(
+        processes: &Processes,
+        state: &State,
+        signals: &[i32],
+    ) -> Vec<(Vec<(i32, i32)>, bool)> {
+        signals
+            .iter()
+            .map(|&signal| {
+                let mut sent = Vec::new();
+                let end = processes.on_signal(state, signal, |target, signal| {
+                    sent.push((target, signal));
+                });
+                (sent, end)
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_handler_sends_the_first_signal_to_the_children_and_no_other() {
+        use libc::{SIGHUP, SIGINT, SIGTERM};
+        for first in [SIGINT, SIGTERM, SIGHUP] {
+            static TABLE: Processes = Processes::new();
+            let _group = TABLE.groups.take(100);
+            let _children = [TABLE.children.take(200), TABLE.children.take(201)];
+            let state = State::new();
+            assert_eq!(
+                handled(&TABLE, &state, &[first, SIGTERM, SIGHUP]),
+                [
+                    (vec![(200, first), (201, first)], false),
+                    (vec![], false),
+                    (vec![], false),
+                ]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_handler_kills_all_and_ends_forge_on_a_second_sigint_only() {
+        use libc::{SIGINT, SIGKILL, SIGTERM};
+        static TABLE: Processes = Processes::new();
+        let _group = TABLE.groups.take(100);
+        let _child = TABLE.children.take(200);
+        let all = vec![(-100, SIGKILL), (200, SIGKILL)];
+        assert_eq!(
+            handled(&TABLE, &State::new(), &[SIGINT, SIGINT]),
+            [(vec![(200, SIGINT)], false), (all.clone(), true)]
+        );
+        static AGAIN: Processes = Processes::new();
+        let _group = AGAIN.groups.take(100);
+        let _child = AGAIN.children.take(200);
+        assert_eq!(
+            handled(&AGAIN, &State::new(), &[SIGTERM, SIGINT, SIGTERM, SIGINT]),
+            [
+                (vec![(200, SIGTERM)], false),
+                (vec![], false),
+                (vec![], false),
+                (all, true),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_recorded_after_the_signal_is_sent_it() {
+        static TABLE: Processes = Processes::new();
+        let state = State::new();
+        let mut sent = Vec::new();
+        let early = TABLE.record(&state, 100, |pid, signal| sent.push((pid, signal)));
+        assert!(sent.is_empty(), "nothing has come");
+        state.receive(libc::SIGTERM);
+        // a later one does not change what is sent
+        state.receive(libc::SIGHUP);
+        let _late = TABLE.record(&state, 200, |pid, signal| sent.push((pid, signal)));
+        assert_eq!(sent, [(200, libc::SIGTERM)]);
+        assert_eq!(held(&TABLE.children), [100, 200]);
+        drop(early);
     }
 
     #[cfg(unix)]
