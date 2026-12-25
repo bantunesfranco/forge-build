@@ -30,9 +30,9 @@ use crate::{
 /// The file's name in the build root.
 pub(crate) const FILE: &str = "tools.db";
 
-/// Bump when the layout changes. It leads the file, and a file of any other
-/// version is not read.
-const VERSION: u32 = 3;
+/// Bump when the layout or what is kept changes. It leads the file, and a file
+/// of any other version is not read.
+const VERSION: u32 = 4;
 
 /// What of this process's surroundings decides which file a program name runs
 /// and what that file says it is. The fields are those of [`Host`].
@@ -166,6 +166,19 @@ fn can_be_written(key: &ToolKey) -> bool {
     files.chain(xcode).all(|path| path.to_str().is_some())
 }
 
+/// Whether `probe` was answered as asked. `cl /Bv` ends with an error, as it
+/// is given no source file, so its answer counts if it names the compiler's
+/// passes; a negative code is a crash or a library that would not load.
+fn succeeded(probe: &CommandSpec, outcome: &Outcome) -> bool {
+    outcome.success()
+        || probe.args == ["/Bv"]
+            && outcome.code.is_some_and(|code| code >= 0)
+            && [&outcome.stdout, &outcome.stderr]
+                .into_iter()
+                .flat_map(|text| text.lines())
+                .any(|line| tool_cache::cl_pass(line).is_some())
+}
+
 /// Answers any probe with what was kept.
 struct Answer(Outcome);
 
@@ -240,11 +253,11 @@ impl ProbeCache {
     }
 
     /// The answer to `probe`: the kept one, else what `exec` gives, which is
-    /// not asked once forge is interrupted. Whatever a
-    /// program that exited answered is kept, with an error too (Apple's `ar`
-    /// has no `--version`): the key covers the program, so it would answer the
-    /// same again. A launcher has no key, and one that a signal ended may do
-    /// better next time.
+    /// not asked once forge is interrupted. Only the answer of a probe that
+    /// [`succeeded`] is kept: what makes one fail (a licence not accepted, a
+    /// library not found) may change while no file of the key does, and the
+    /// key, built from what a failure printed, may miss what an upgrade
+    /// replaces. A launcher has no key.
     fn run<E: Executor + ?Sized>(&self, probe: &CommandSpec, exec: &E) -> io::Result<Outcome> {
         if let Some(outcome) = self.hit(probe) {
             return Ok(outcome);
@@ -264,7 +277,7 @@ impl ProbeCache {
         }
 
         // Ctrl-C can end a program with an exit code too (Windows does).
-        if outcome.code.is_some()
+        if succeeded(probe, &outcome)
             && !self.interrupt.is_set()
             && let Some(before) = before
             && let said = format!("{}\n{}", outcome.stdout, outcome.stderr)
@@ -632,41 +645,137 @@ mod tests {
         assert_eq!(f.exec.take(), []);
     }
 
-    /// Answers `cl /Bv`, or any probe, with this on stderr and an error.
-    struct Banner(&'static str, AtomicUsize);
+    /// Answers any probe with `code` and `text` on stderr, and counts them.
+    struct Banner {
+        code: i32,
+        text: String,
+        asked: AtomicUsize,
+    }
+
+    impl Banner {
+        fn new(code: i32, text: &str) -> Banner {
+            Banner {
+                code,
+                text: text.into(),
+                asked: AtomicUsize::new(0),
+            }
+        }
+
+        /// What `cl /Bv` answers: its passes, and an error for want of a
+        /// source file.
+        fn cl() -> Banner {
+            Banner::new(
+                2,
+                "Compiler Passes:\n C:\\VC\\cl.exe:        Version 19.40.33811.0\n\
+                 \x20C:\\VC\\c2.dll:        Version 19.40.33811.0\n\
+                 cl : Command line error D8003 : missing source filename\n",
+            )
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::Relaxed)
+        }
+    }
+
     impl Executor for Banner {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
-            self.1.fetch_add(1, Ordering::Relaxed);
+            self.asked.fetch_add(1, Ordering::Relaxed);
             Ok(Outcome {
                 signal: None,
-                code: Some(2),
+                code: Some(self.code),
                 stdout: String::new(),
-                stderr: self.0.into(),
+                stderr: self.text.clone(),
             })
         }
     }
 
+    /// The identity of `program` as a command of its own finds it, asking
+    /// `exec` for what was not kept.
+    fn identity_in_a_command(f: &Fixture, program: &str, exec: &dyn Executor) -> String {
+        let cache = ProbeCache::load(f.database(), f.surroundings());
+        let identity = compiler_identity(&cache.through(exec), program, &f.root);
+        cache.save();
+        identity
+    }
+
     #[test]
-    fn what_cl_answers_is_kept_even_when_it_is_nothing() {
+    fn the_banner_of_cl_is_kept_though_it_exits_with_an_error() {
         let f = Fixture::new();
         tool(&f.bin(), "cl", "tool");
-        let identity = |banner: &Banner| {
-            let cache = ProbeCache::load(f.database(), f.surroundings());
-            let identity = compiler_identity(&cache.through(banner), "cl", &f.root);
-            cache.save();
-            identity
-        };
+        let banner = Banner::cl();
+        let fresh = compiler_identity(&banner, "cl", &f.root);
+        assert!(!fresh.contains("unavailable"), "{fresh}");
+        banner.asked.store(0, Ordering::Relaxed);
+        assert_eq!(identity_in_a_command(&f, "cl", &banner), fresh);
+        assert_eq!(identity_in_a_command(&f, "cl", &banner), fresh);
+        assert_eq!(banner.asked(), 1);
+    }
 
-        for text in ["", "Version 19.40 for x64"] {
-            let banner = Banner(text, AtomicUsize::new(0));
-            let fresh = compiler_identity(&banner, "cl", &f.root);
-            assert_eq!(fresh.contains("unavailable"), text.is_empty());
-            banner.1.store(0, Ordering::Relaxed);
-            assert_eq!(identity(&banner), fresh);
-            assert_eq!(identity(&banner), fresh);
-            assert_eq!(banner.1.load(Ordering::Relaxed), 1, "{text:?}");
-            fs::remove_file(f.database()).unwrap();
+    /// A loader or a crash gives an exit code on Windows, not a signal.
+    #[test]
+    fn a_probe_that_failed_is_not_kept() {
+        const DLL_NOT_FOUND: i32 = 0xC000_0135_u32 as i32;
+        let f = Fixture::new();
+        tool(&f.bin(), "cl", "tool");
+        let passes = Banner::cl().text;
+        for (program, code, text) in [
+            ("clang", 1, "clang version 17.0.0"),
+            ("clang", 69, "You have not agreed to the licence"),
+            ("clang", 127, "error while loading shared libraries"),
+            ("clang", DLL_NOT_FOUND, ""),
+            // only `cl /Bv` fails as a matter of course
+            ("clang", 2, passes.as_str()),
+            ("cl", 2, ""),
+            ("cl", 1, "cl : something is wrong"),
+            ("cl", DLL_NOT_FOUND, passes.as_str()),
+        ] {
+            let banner = Banner::new(code, text);
+            let fresh = compiler_identity(&banner, program, &f.root);
+            banner.asked.store(0, Ordering::Relaxed);
+            assert_eq!(identity_in_a_command(&f, program, &banner), fresh);
+            assert_eq!(identity_in_a_command(&f, program, &banner), fresh);
+            assert_eq!(banner.asked(), 2, "{program} {code} {text:?}");
+            assert!(!f.database().exists(), "{program} {code} {text:?}");
         }
+    }
+
+    /// A shim that runs the compiler in its `InstalledDir`, unless it refuses
+    /// to, as `/usr/bin/clang` does until Xcode's licence is accepted.
+    struct Shim {
+        compiler: Tools,
+        refuses: bool,
+    }
+
+    impl Executor for Shim {
+        fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+            if self.refuses {
+                return Banner::new(69, "You have not agreed to the licence").run(spec);
+            }
+            self.compiler.run(spec)
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_is_lifted_does_not_hide_later_upgrades() {
+        let f = Fixture::new();
+        let real = f.root.join("real");
+        let mut shim = Shim {
+            compiler: Tools::at(&real),
+            refuses: false,
+        };
+        let version = |shim: &Shim| identity_in_a_command(&f, "clang", shim);
+
+        tool(&real, "clang", "17");
+        assert!(version(&shim).contains("17.0.0"));
+        tool(&real, "clang", "updated");
+        shim.refuses = true;
+        assert!(version(&shim).contains("unavailable"));
+        // nothing changes but the shim's mind
+        shim.refuses = false;
+        assert!(version(&shim).contains("17.0.0"));
+        tool(&real, "clang", "upgraded to 18");
+        shim.compiler.upgrades = 1;
+        assert!(version(&shim).contains("18.0.0"));
     }
 
     /// Answers as its [`Banner`] does, with a Ctrl-C while it runs.
@@ -682,13 +791,13 @@ mod tests {
     fn what_a_probe_answers_once_interrupted_is_not_kept() {
         let f = Fixture::new();
         tool(&f.bin(), "cl", "tool");
-        let banner = Banner("Version 19.40 for x64", AtomicUsize::new(0));
+        let banner = Banner::cl();
         let mut cache = ProbeCache::load(f.database(), f.surroundings());
         cache.interrupt = Interrupt::new();
-        // A probe that Ctrl-C ended may look like any other error.
+        // A probe that Ctrl-C ended may look like any other answer.
         let pressed = Pressed(cache.interrupt.clone(), &banner);
         compiler_identity(&cache.through(&pressed), "cl", &f.root);
-        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
+        assert_eq!(banner.asked(), 1);
         cache.save();
         assert!(!f.database().exists());
     }
@@ -698,7 +807,7 @@ mod tests {
         let f = Fixture::new();
         tool(&f.bin(), "cl", "tool");
         tool(&f.bin(), "clang", "another tool");
-        let banner = Banner("Version 19.40 for x64", AtomicUsize::new(0));
+        let banner = Banner::cl();
         let mut cache = ProbeCache::load(f.database(), f.surroundings());
         cache.interrupt = Interrupt::new();
         let kept = compiler_identity(&cache.through(&banner), "cl", &f.root);
@@ -708,7 +817,7 @@ mod tests {
         assert_eq!(again, kept);
         let unasked = compiler_identity(&cache.through(&banner), "clang", &f.root);
         assert_eq!(unasked, "clang\n<version unavailable>");
-        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
+        assert_eq!(banner.asked(), 1);
     }
 
     /// A probe that `SIGINT` ended.
@@ -831,41 +940,36 @@ mod tests {
 
     /// As Apple's `ar` does with `--version`.
     #[test]
-    fn a_probe_that_exits_with_an_error_is_kept_and_reused() {
+    fn a_tool_whose_probe_fails_is_asked_by_every_command() {
         let mut f = Fixture::new();
         f.exec.broken = true;
         let first = f.build(f.surroundings());
-        assert_eq!(f.exec.take(), all_once());
+        // nothing was kept, so detection and the identities each ask
+        assert_eq!(f.exec.take(), nothing_kept());
         let hashes = f.prepare(&first).hashes;
+        f.exec.take();
 
-        let second = f.build(f.surroundings());
+        let second = f.load(f.surroundings());
         let plan = f.prepare(&second);
-        assert_eq!(f.exec.take(), []);
+        assert!(plan.dirty.is_empty(), "{:?}", plan.dirty);
         assert_eq!(plan.hashes, hashes);
-        // and it reads as the failed probe it was
-        let project = &second.project;
-        let cached = project.probes.through(&f.exec);
-        for (spec, hash) in plan.specs.iter().zip(&plan.hashes) {
-            let identity = compiler_identity(&cached, &spec.program, &project.root);
-            assert_eq!(identity, format!("{}\n<version unavailable>", spec.program));
-            assert_eq!(*hash, command_hash(spec, &identity));
-        }
-        assert_eq!(f.exec.take(), []);
+        assert_eq!(f.exec.take(), nothing_kept());
+        assert!(!f.database().exists());
     }
 
     #[test]
     fn a_kept_answer_that_tells_no_compiler_gives_the_same_error() {
         let f = Fixture::new();
         tool(&f.bin(), "tc", "tool");
-        let banner = Banner("tc: no such option", AtomicUsize::new(0));
+        let banner = Banner::new(0, "tc: no such option");
         let fresh = detect_compiler(&banner, "tc", &f.root).unwrap_err();
-        banner.1.store(0, Ordering::Relaxed);
+        banner.asked.store(0, Ordering::Relaxed);
         let cache = ProbeCache::load(f.database(), f.surroundings());
         for _ in 0..2 {
             let error = detect_compiler(&cache.through(&banner), "tc", &f.root).unwrap_err();
             assert_eq!(error.to_string(), fresh.to_string());
         }
-        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
+        assert_eq!(banner.asked(), 1);
     }
 
     /// Cannot start any program, and counts the attempts.
@@ -963,11 +1067,15 @@ mod tests {
         assert_eq!(u32::from(good[0]), VERSION);
         let mut other = good.clone();
         other[0] += 1;
+        // version 3 kept the answers of probes that failed
+        let mut old = good.clone();
+        old[0] = 3;
         for bytes in [
             &b"not a tool cache"[..],
             &[],
             &good[..good.len() / 2],
             &other,
+            &old,
         ] {
             fs::write(f.database(), bytes).unwrap();
             f.build(f.surroundings());
