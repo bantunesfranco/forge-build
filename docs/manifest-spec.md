@@ -172,8 +172,11 @@ remove.flags   = ["-Wshadow", ["-isystem", "third_party/old"]]
 ```
 
 `remove.*` is applied after merging, to the merged list of the same key and
-visibility: `remove.flags` does not look in `flags.public`, and no removal
-reaches what a dependency passes on. Each entry of the list is one removal:
+visibility, private where the key names none. `remove.flags` and
+`remove.link_flags` are the exception: without `.private` or `.public` they
+search both lists, each on its own, so a sequence never spans the two; with one
+of them they search only that list. No removal reaches what a dependency passes
+on. Each entry of the list is one removal:
 
 - A **string** removes every entry equal to it, wherever it appears: removing
   `-isystem` removes every `-isystem`. From a test's `args` it removes only the
@@ -190,9 +193,10 @@ An array in any other `remove.*` key, an empty array and an array with an entry
 that is not a string are errors.
 
 In a target's own table a removal may only name a value or sequence that is
-present, and removing one that is not is an error. In `workspace` or a profile,
-a removal applies to every target, so a target that does not have it is skipped
-instead; one that no target has is warned about.
+present (in any of the lists it searches), and removing one that is not is an
+error. In `workspace` or a profile, a removal applies to every target, so a
+target that does not have it is skipped instead; one that no target has is
+warned about.
 
 ### 4.5 Lookups
 

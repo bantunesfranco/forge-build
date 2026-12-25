@@ -33,7 +33,7 @@ The tests run on Linux, macOS, Windows and under Wine, and must pass on all of t
 - A test of a plan or of command lines pins the platform (`--target`) and gives its fixture a toolchain file (`Fixture::with_toolchain` in `tests/common`), so every host gets the same result.
 - Do not hard-code `/`, `.exe` or `.so`. Join paths with `Path::join` and use the helpers in `tests/common`.
 - Forge shows paths through `path_arg`, which drops the Windows `\\?\` prefix. Compare a displayed path through it too.
-- A test that needs a real compiler, CMake or git skips itself when the tool is missing.
+- A test that needs a real compiler, CMake or git skips itself when the tool is missing. One that needs `rustc` (the Ctrl-C tests build a helper with it) fails instead, unless `FORGE_TEST_NO_RUSTC=1` is set, as CI does under Wine.
 
 ## Pull requests
 
