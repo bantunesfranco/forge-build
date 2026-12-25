@@ -976,9 +976,15 @@ fn run_built(
     // and the program's start.
     #[cfg(windows)]
     let _program = project.interrupt.pass_through();
-    let built = built.and_then(|()| match project.interrupt.is_set() {
-        true => Err(NotRun.into()),
-        false => Ok(()),
+    let built = built.and_then(|()| {
+        // Unix: forge is about to become the program. From here on a press
+        // ends it by the default action; an earlier one is seen just below.
+        #[cfg(unix)]
+        interrupt::restore_default()?;
+        match project.interrupt.is_set() {
+            true => Err(NotRun.into()),
+            false => Ok(()),
+        }
     });
     log.finish(built)?;
     run_bin(project, name, args)
@@ -2504,6 +2510,53 @@ cxx = \"my-c++\"
         let project = host_project(&root, &no_log());
         let e = run_bin(&project, "app", &[]).unwrap_err().to_string();
         assert!(e.starts_with("cannot run "), "{e}");
+    }
+
+    /// Set for the child of the test below only.
+    #[cfg(unix)]
+    const HANDLING: &str = "FORGE_TEST_RUN_HANDLING_CTRL_C";
+
+    /// `exec` resets a handled signal by itself, so only the disposition
+    /// before it shows that `forge run` gives up the handler ahead of its last
+    /// look at the flag. Read in a child, as the handler is process-wide.
+    #[cfg(unix)]
+    #[test]
+    fn forge_run_gives_up_the_handler_before_it_looks_at_the_flag() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli::tests::helper_that_runs_with_the_handler"])
+            .env(HANDLING, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// Does nothing unless run by the test above. The flag is set, so the run
+    /// stops after the look at it and no program is started.
+    #[cfg(unix)]
+    #[test]
+    fn helper_that_runs_with_the_handler() {
+        if std::env::var_os(HANDLING).is_none() {
+            return;
+        }
+        // SAFETY: `signal` takes plain integers; no handler of ours is lost.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        interrupt::install().unwrap();
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let mut project = host_project(&root, &log);
+        project.interrupt = Interrupt::new();
+        project.interrupt.set();
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+        run_built(&project, "app", &[], Ok(()), &command).unwrap_err();
+
+        // SAFETY: zero is valid for the struct; no new action is passed.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: `current` is ours to write.
+        let rc = unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) };
+        assert_eq!(rc, 0);
+        assert_eq!(current.sa_sigaction, libc::SIG_DFL);
     }
 
     /// The program of the test below: this test binary, copied to where the

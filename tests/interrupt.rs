@@ -20,6 +20,21 @@ const PGID_FILE: &str = "FORGE_TEST_INTERRUPT_PGID_FILE";
 /// once it has checked that the ignore was kept.
 const IGNORED_FILE: &str = "FORGE_TEST_INTERRUPT_IGNORED_FILE";
 
+/// Set for the child that gives the handler up again: the file it creates
+/// just before the press that is to end it.
+const RESTORED_FILE: &str = "FORGE_TEST_INTERRUPT_RESTORED_FILE";
+
+/// What `SIGINT` does in this process.
+fn sigint_action() -> libc::sighandler_t {
+    // SAFETY: the struct is integers, a signal set and an optional pointer,
+    // for all of which zero is valid.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: no new action is passed and `current` is ours to write.
+    let rc = unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) };
+    assert_eq!(rc, 0);
+    current.sa_sigaction
+}
+
 /// Runs `helper` alone in a child that starts with `SIGINT` set to
 /// `disposition`, whatever this process inherited.
 fn run_helper(helper: &str, env: &str, file: &Path, disposition: libc::sighandler_t) -> Output {
@@ -125,18 +140,44 @@ fn helper_that_inherits_an_ignore() {
     };
     interrupt::install().unwrap();
     interrupt::install().unwrap();
+    interrupt::restore_default().unwrap();
     // SAFETY: `raise` takes a plain integer. An ignored signal does nothing,
     // and a handled one runs the handler on this thread before it returns.
     unsafe { libc::raise(libc::SIGINT) };
     // SAFETY: as above; a handler would take this one for the second press.
     unsafe { libc::raise(libc::SIGINT) };
     assert!(!Interrupt::process().is_set());
-    // SAFETY: the struct is integers, a signal set and an optional pointer,
-    // for all of which zero is valid.
-    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
-    // SAFETY: no new action is passed and `current` is ours to write.
-    let rc = unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) };
-    assert_eq!(rc, 0);
-    assert_eq!(current.sa_sigaction, libc::SIG_IGN);
+    assert_eq!(sigint_action(), libc::SIG_IGN);
     std::fs::write(file, "").unwrap();
+}
+
+#[test]
+fn after_restoring_the_default_a_press_ends_the_process() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("restored");
+    let child = run_helper(
+        "helper_that_restores_the_default",
+        RESTORED_FILE,
+        &file,
+        libc::SIG_DFL,
+    );
+    assert!(file.exists(), "the helper did not get there: {child:?}");
+    assert_eq!(child.status.signal(), Some(libc::SIGINT), "{child:?}");
+}
+
+/// Does nothing unless run by the test above.
+#[test]
+fn helper_that_restores_the_default() {
+    let Some(file) = std::env::var_os(RESTORED_FILE) else {
+        return;
+    };
+    interrupt::install().unwrap();
+    assert_ne!(sigint_action(), libc::SIG_DFL);
+    interrupt::restore_default().unwrap();
+    assert_eq!(sigint_action(), libc::SIG_DFL);
+    std::fs::write(file, "").unwrap();
+    // SAFETY: `raise` takes a plain integer.
+    unsafe { libc::raise(libc::SIGINT) };
+    panic!("the press did not end the process");
 }

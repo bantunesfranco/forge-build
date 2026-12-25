@@ -264,6 +264,15 @@ pub fn install() -> io::Result<()> {
     handler::install()
 }
 
+/// Puts `SIGINT` back to its default action, for just before `exec`: from
+/// here on a Ctrl-C ends the process, and one that came earlier has set the
+/// flag, so a look at the flag after this misses none. An inherited ignore is
+/// kept, as by [`install`].
+#[cfg(unix)]
+pub fn restore_default() -> io::Result<()> {
+    handler::restore_default()
+}
+
 #[cfg(unix)]
 mod handler {
     use std::{io, mem, ptr};
@@ -285,6 +294,16 @@ mod handler {
     }
 
     pub fn install() -> io::Result<()> {
+        unless_ignored(on_sigint as extern "C" fn(libc::c_int) as libc::sighandler_t)
+    }
+
+    pub fn restore_default() -> io::Result<()> {
+        unless_ignored(libc::SIG_DFL)
+    }
+
+    /// Makes `to` (`on_sigint` or `SIG_DFL`) what `SIGINT` does, unless it
+    /// is ignored.
+    fn unless_ignored(to: libc::sighandler_t) -> io::Result<()> {
         // SAFETY: the struct is integers, a signal set and an optional
         // pointer, for all of which zero is valid.
         let mut current: libc::sigaction = unsafe { mem::zeroed() };
@@ -299,13 +318,14 @@ mod handler {
         }
         // SAFETY: as for `current`.
         let mut action: libc::sigaction = unsafe { mem::zeroed() };
-        action.sa_sigaction = on_sigint as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_sigaction = to;
         // Interrupted calls are restarted rather than failing with `EINTR`.
         action.sa_flags = libc::SA_RESTART;
         // SAFETY: the set is ours to write.
         unsafe { libc::sigemptyset(&mut action.sa_mask) };
-        // SAFETY: `action` is filled in and outlives the call, the handler is
-        // async-signal-safe, and the old action is not asked for.
+        // SAFETY: `action` is filled in and outlives the call, `to` is the
+        // default or a handler that is async-signal-safe, and the old action
+        // is not asked for.
         let rc = unsafe { libc::sigaction(libc::SIGINT, &action, ptr::null_mut()) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
