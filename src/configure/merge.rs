@@ -69,6 +69,8 @@ pub struct Merged {
     pub scalars: BTreeMap<String, Sourced>,
     /// The removals of tables that apply to every target, in the order applied.
     pub shared_removals: Vec<SharedRemoval>,
+    /// The removals that removed something, as written, for `explain`.
+    pub removed: Vec<Sourced>,
 }
 
 impl Merged {
@@ -217,22 +219,29 @@ fn apply_remove(
     let vis = entry.key.visibility;
     let shared = applies_to_every_target(table);
     for item in items {
-        let want = sourced(table, entry, item, ctx)?.value;
-        let shown = match &want {
+        let removal = sourced(table, entry, item, ctx)?;
+        let want = &removal.value;
+        let shown = match want {
             toml::Value::String(s) => s.clone(),
             other => other.to_string(),
         };
         let list = merged.lists.entry((name.clone(), vis)).or_default();
         let before = list.len();
-        // A test's `args` loses one occurrence; a flag goes wherever it is.
-        if name == "args" {
-            if let Some(at) = list.iter().position(|s| s.value == want) {
-                list.remove(at);
+        match want {
+            // Only raw flags take a sequence: the manifest rejects it elsewhere.
+            toml::Value::Array(sequence) => remove_sequence(list, sequence),
+            // A test's `args` loses one occurrence; a flag goes wherever it is.
+            _ if name == "args" => {
+                if let Some(at) = list.iter().position(|s| s.value == *want) {
+                    list.remove(at);
+                }
             }
-        } else {
-            list.retain(|s| s.value != want);
+            _ => list.retain(|s| s.value != *want),
         }
         let found = list.len() < before;
+        if found {
+            merged.removed.push(removal);
+        }
         if shared {
             merged.shared_removals.push(SharedRemoval {
                 origin: table.origin.clone(),
@@ -258,6 +267,21 @@ fn apply_remove(
     Ok(())
 }
 
+/// Removes every occurrence of `sequence` as adjacent entries of `list`, left
+/// to right, without overlap. The entries of one may come from several tables:
+/// the command sees them next to each other.
+fn remove_sequence(list: &mut Vec<Sourced>, sequence: &[toml::Value]) {
+    let mut at = 0;
+    while !sequence.is_empty() && at + sequence.len() <= list.len() {
+        let here = &list[at..at + sequence.len()];
+        if here.iter().map(|s| &s.value).eq(sequence) {
+            list.drain(at..at + sequence.len());
+        } else {
+            at += 1;
+        }
+    }
+}
+
 /// `workspace` and the profiles are inherited by every target, so a removal
 /// written there cannot know which target has the value (spec 4.4).
 fn applies_to_every_target(table: &Table) -> bool {
@@ -275,7 +299,12 @@ fn absent_hint(layers: &[Layer], remove: &Entry, item: &toml::Value) -> String {
                 && e.key.name == remove.key.name
                 && e.key.visibility == remove.key.visibility
                 && e.key.condition.is_some()
-                && e.value.as_array().is_some_and(|a| a.contains(item))
+                && e.value.as_array().is_some_and(|a| match item {
+                    toml::Value::Array(sequence) => {
+                        !sequence.is_empty() && a.windows(sequence.len()).any(|w| w == sequence)
+                    }
+                    _ => a.contains(item),
+                })
         });
     match adds {
         Some((table, e)) => format!(
@@ -315,10 +344,10 @@ fn sourced(
             format!("`{}`: {message}", entry.raw_key),
         )
     })?;
-    let template = match (value, &expanded) {
-        (toml::Value::String(before), toml::Value::String(after)) if before != after => {
-            Some(before.clone())
-        }
+    let template = match value {
+        _ if *value == expanded => None,
+        toml::Value::String(before) => Some(before.clone()),
+        toml::Value::Array(_) => Some(value.to_string()),
         _ => None,
     };
     Ok(Sourced {
@@ -493,6 +522,126 @@ mod tests {
             strs(m.list("flags", Private)),
             ["-Wall", "-I", "a", "-I", "b", "-Wall"]
         );
+    }
+
+    /// The `flags` left after `lib.a` removes `remove` from its own `flags`.
+    fn flags_after(flags: &str, remove: &str) -> Vec<String> {
+        let lib = table("lib.a", &[("flags", flags), ("remove.flags", remove)]);
+        let m = merged_on(&[&lib], linux_clang());
+        strs(m.list("flags", Private))
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_sequence_is_removed_only_where_it_appears_whole() {
+        assert_eq!(
+            flags_after(
+                r#"["-isystem", "/a", "-isystem", "/b", "/a"]"#,
+                r#"[["-isystem", "/a"]]"#
+            ),
+            ["-isystem", "/b", "/a"]
+        );
+        // A string still goes wherever it is.
+        assert_eq!(
+            flags_after(r#"["-isystem", "/a", "-isystem", "/b"]"#, r#"["-isystem"]"#),
+            ["/a", "/b"]
+        );
+    }
+
+    #[test]
+    fn every_occurrence_of_a_sequence_is_removed() {
+        assert_eq!(
+            flags_after(r#"["-I", "a", "-Wall", "-I", "a"]"#, r#"[["-I", "a"]]"#),
+            ["-Wall"]
+        );
+    }
+
+    #[test]
+    fn occurrences_do_not_overlap() {
+        assert_eq!(flags_after(r#"["x", "x", "x"]"#, r#"[["x", "x"]]"#), ["x"]);
+        // What a removal brings together was not written next to each other.
+        assert_eq!(
+            flags_after(r#"["a", "a", "b", "b"]"#, r#"[["a", "b"]]"#),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn a_sequence_may_span_two_layers() {
+        let ws = table("workspace", &[("flags", r#"["-Wall", "-isystem"]"#)]);
+        let lib = table(
+            "lib.a",
+            &[
+                ("flags", r#"["/a", "-pipe"]"#),
+                ("remove.flags", r#"[["-isystem", "/${os}"]]"#),
+            ],
+        );
+        let e = run(&[&ws, &lib], linux_clang(), LIST_KEYS)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(r#"`["-isystem", "/linux"]` is not present"#),
+            "{e}"
+        );
+
+        let lib = table(
+            "lib.a",
+            &[
+                ("flags", r#"["/linux", "-pipe"]"#),
+                ("remove.flags", r#"[["-isystem", "/${os}"]]"#),
+            ],
+        );
+        let m = merged_on(&[&ws, &lib], linux_clang());
+        assert_eq!(strs(m.list("flags", Private)), ["-Wall", "-pipe"]);
+    }
+
+    #[test]
+    fn an_absent_sequence_in_a_target_table_is_an_error() {
+        // Both entries are there, but not in this order.
+        let lib = table(
+            "lib.a",
+            &[
+                ("flags", r#"["/a", "-isystem"]"#),
+                ("remove.flags", r#"[["-isystem", "/a"]]"#),
+            ],
+        );
+        let e = run(&[&lib], linux_clang(), LIST_KEYS)
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("lib.a: "), "{e}");
+        assert!(
+            e.contains(r#"`["-isystem", "/a"]` is not present in `flags` (private)"#),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_absent_sequence_hints_the_condition_that_adds_it() {
+        let ws = table(
+            "workspace",
+            &[("flags.windows", r#"["-W", "-isystem", "/a"]"#)],
+        );
+        let lib = table("lib.a", &[("remove.flags", r#"[["-isystem", "/a"]]"#)]);
+        let e = run(&[&ws, &lib], linux_clang(), LIST_KEYS)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`remove.flags.windows`"), "{e}");
+    }
+
+    #[test]
+    fn a_workspace_sequence_is_skipped_where_it_is_absent() {
+        let ws = table("workspace", &[("remove.flags", r#"[["-isystem", "/a"]]"#)]);
+        let lib = table("lib.a", &[("flags", r#"["-isystem", "/b"]"#)]);
+        let m = merged_on(&[&ws, &lib], linux_clang());
+        assert_eq!(strs(m.list("flags", Private)), ["-isystem", "/b"]);
+        let r = &m.shared_removals[0];
+        assert_eq!(
+            (r.value.as_str(), r.removed),
+            (r#"["-isystem", "/a"]"#, false)
+        );
+        assert!(m.removed.is_empty());
     }
 
     #[test]

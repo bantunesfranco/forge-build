@@ -326,3 +326,77 @@ fn a_repeated_private_abi_flag_is_warned_about_once() {
         .count();
     assert_eq!(warnings, 1, "{:?}", p.diagnostics.items);
 }
+
+#[test]
+fn removing_a_sequence_keeps_the_same_flag_with_another_value() {
+    let manifest = format!(
+        "{HEAD}flags = [\"-isystem\", \"/a\", \"-isystem\", \"/b\"]\n\
+link_flags = [\"-Xlinker\", \"-s\", \"-Xlinker\", \"-x\"]\n\
+[bin.app]\nsources = [\"main.c\"]\n\
+remove.flags = [[\"-isystem\", \"/a\"]]\n\
+remove.link_flags = [[\"-Xlinker\", \"-s\"]]\n"
+    );
+    let (_f, p, g) = project(&manifest, &["main.c"]);
+    let args = compile_args_of(&p, &g, "main.c");
+    assert_eq!(
+        only(&args, &["-isystem", "/a", "/b"]),
+        ["-isystem", "/b"],
+        "{args:?}"
+    );
+    let args = link_args(&p, &g, "app");
+    assert_eq!(
+        only(&args, &["-Xlinker", "-s", "-x"]),
+        ["-Xlinker", "-x"],
+        "{args:?}"
+    );
+
+    let text = explain_config(&p, "app").unwrap();
+    for line in [
+        r#"["-isystem", "/a"]       bin.app (remove.flags)"#,
+        r#"["-Xlinker", "-s"]       bin.app (remove.link_flags)"#,
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+}
+
+#[test]
+fn a_workspace_sequence_no_target_has_warns_with_the_array() {
+    let manifest = format!(
+        "{HEAD}remove.flags = [[\"-isystem\", \"/a\"]]\n\
+[bin.app]\nsources = [\"main.c\"]\nflags = [\"-isystem\", \"/b\"]\n"
+    );
+    let (_f, p, _g) = project(&manifest, &["main.c"]);
+    let warnings: Vec<&str> = p
+        .diagnostics
+        .items
+        .iter()
+        .map(|(_, m)| m.as_str())
+        .collect();
+    let expected = r#"remove.flags value `["-isystem", "/a"]` is not present in any target"#;
+    assert!(
+        warnings.iter().any(|w| w.contains(expected)),
+        "{warnings:?}"
+    );
+    let text = explain_config(&p, "app").unwrap();
+    assert!(!text.contains("removed:"), "{text}");
+}
+
+#[test]
+fn a_bad_sequence_is_reported_at_its_line() {
+    let f = Fixture::new(&format!(
+        "{HEAD}[bin.app]\nsources = [\"main.c\"]\nremove.defines = [[\"A\"]]\n"
+    ));
+    f.touch("main.c");
+    let e = f.error();
+    assert!(
+        e.contains(":7") && e.contains("`remove.defines`") && e.contains(r#"`["A"]`"#),
+        "{e}"
+    );
+
+    let f = Fixture::new(&format!(
+        "{HEAD}[bin.app]\nsources = [\"main.c\"]\nremove.flags = [[\"-isystem\", \"a b\"]]\n"
+    ));
+    f.touch("main.c");
+    let e = f.error();
+    assert!(e.contains("`a b` contains whitespace"), "{e}");
+}

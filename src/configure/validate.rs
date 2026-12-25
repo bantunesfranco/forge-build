@@ -123,6 +123,12 @@ impl Names<'_> {
                 format!("`{}` must be an array", e.raw_key),
             )
         })?;
+        // A removal of raw flags may write a sequence, whose shape the schema
+        // checked: each entry of it is checked like an entry written alone.
+        let items = items.iter().flat_map(|item| match item {
+            toml::Value::Array(sequence) if e.key.remove => sequence.as_slice(),
+            _ => std::slice::from_ref(item),
+        });
         for item in items {
             let s = sourced(item);
             let text = want_str(&s)?;
