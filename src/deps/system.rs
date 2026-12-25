@@ -62,6 +62,28 @@ fn is_link_option(token: &str) -> bool {
     token.starts_with("-Wl,") || token == "-rdynamic"
 }
 
+/// The side of a build that a flag and its separate value are for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Compile,
+    Link,
+    Both,
+}
+
+/// The side of `token` when it is a flag that takes the next token as its
+/// value, and the two are passed on as they are. `-I`, `-isystem`, `-D`, `-L`,
+/// `-l` and `-framework` are not here: what they name is read.
+pub(super) fn value_flag(token: &str) -> Option<Side> {
+    match token {
+        "-include" | "-imacros" | "-iquote" | "-idirafter" | "-iprefix" | "-iwithprefix"
+        | "-iwithprefixbefore" | "-isysroot" | "-x" | "-target" | "--sysroot" | "-Xclang"
+        | "-Xpreprocessor" | "-MF" | "-MT" | "-MQ" => Some(Side::Compile),
+        "-Xlinker" | "-weak_framework" | "-rpath" | "-u" | "-T" => Some(Side::Link),
+        "-arch" => Some(Side::Both),
+        _ => None,
+    }
+}
+
 /// The value of a flag written as `-X value` or `-Xvalue`, when `token` is
 /// that flag.
 fn flag_value(
@@ -123,8 +145,9 @@ pub fn shell_words(text: &str) -> Vec<String> {
 
 /// Sorts the tokens of a `pkg-config` or `cmake --find-package` answer.
 /// `-I`, `-L`, `-l` and `-D` accept their value as the next token, `-isystem`
-/// always does, and `-framework` keeps both tokens together. A bare token is a
-/// library file and goes to the linker.
+/// always does, and `-framework` keeps both tokens together. A flag of
+/// `value_flag` keeps the next token with it, on its side. Any other bare token
+/// is a library file and goes to the linker.
 pub fn split_flags(tokens: &str) -> Found {
     split_tokens(shell_words(tokens))
 }
@@ -154,6 +177,14 @@ pub fn split_tokens(tokens: Vec<String>) -> Found {
             if let Some(name) = it.next() {
                 found.ldflags.push(token.to_owned());
                 found.ldflags.push(name);
+            }
+        } else if let Some(side) = value_flag(token) {
+            let pair: Vec<String> = std::iter::once(token.to_owned()).chain(it.next()).collect();
+            if side != Side::Link {
+                found.cflags.extend_from_slice(&pair);
+            }
+            if side != Side::Compile {
+                found.ldflags.extend(pair);
             }
         } else if token == "-static" {
             // Not forwarded: see `is_link_option`.
@@ -480,6 +511,12 @@ pub fn to_prepared(
     }
     let mut it = found.ldflags.iter();
     while let Some(flag) = it.next() {
+        // A value is its flag's, whatever it looks like.
+        if value_flag(flag).is_some() {
+            link_flags.push(flag.clone());
+            link_flags.extend(it.next().cloned());
+            continue;
+        }
         // A framework is a library, not a flag: as a `SystemLib` it is kept
         // apart from its neighbours and rendered by the link step.
         let framework = (flag == "-framework").then(|| it.next()).flatten();
@@ -1377,6 +1414,90 @@ mod tests {
         );
         assert!(!p.extra.link_flags.iter().any(|f| f == "-framework"));
         assert!(diags.items.is_empty());
+    }
+
+    /// The compile and the link side of a `pkg-config` answer.
+    fn sides(answer: &str) -> (Vec<String>, Vec<String>) {
+        let found = split_flags(answer);
+        (found.cflags, found.ldflags)
+    }
+
+    #[test]
+    fn a_compile_flag_keeps_its_separate_value_on_the_compile_side() {
+        for flag in [
+            "-include",
+            "-imacros",
+            "-iquote",
+            "-idirafter",
+            "-iprefix",
+            "-iwithprefix",
+            "-iwithprefixbefore",
+            "-isysroot",
+            "-x",
+            "-target",
+            "--sysroot",
+            "-Xclang",
+            "-Xpreprocessor",
+            "-MF",
+            "-MT",
+            "-MQ",
+        ] {
+            let (cflags, ldflags) = sides(&format!("{flag} value -Wall"));
+            assert_eq!(cflags, [flag, "value", "-Wall"], "{flag}");
+            assert!(ldflags.is_empty(), "{flag}: {ldflags:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_flag_keeps_its_separate_value_on_the_link_side() {
+        for flag in ["-Xlinker", "-weak_framework", "-rpath", "-u", "-T"] {
+            let (cflags, ldflags) = sides(&format!("{flag} value -Wl,x"));
+            assert_eq!(ldflags, [flag, "value", "-Wl,x"], "{flag}");
+            assert!(cflags.is_empty(), "{flag}: {cflags:?}");
+        }
+    }
+
+    #[test]
+    fn arch_and_its_value_go_to_both_sides() {
+        let (cflags, ldflags) = sides("-arch arm64 -arch x86_64");
+        assert_eq!(cflags, ["-arch", "arm64", "-arch", "x86_64"]);
+        assert_eq!(ldflags, ["-arch", "arm64", "-arch", "x86_64"]);
+    }
+
+    #[test]
+    fn the_value_is_taken_even_when_it_looks_like_a_flag() {
+        let (cflags, ldflags) = sides("-Xlinker --no-undefined -Xclang -DX -Xlinker -lfoo");
+        assert_eq!(cflags, ["-Xclang", "-DX"]);
+        assert_eq!(ldflags, ["-Xlinker", "--no-undefined", "-Xlinker", "-lfoo"]);
+    }
+
+    #[test]
+    fn a_value_taking_flag_at_the_end_is_kept_alone_on_its_side() {
+        assert_eq!(sides("-include"), (vec!["-include".into()], vec![]));
+        assert_eq!(sides("-Xlinker"), (vec![], vec!["-Xlinker".into()]));
+        assert_eq!(sides("-arch"), (vec!["-arch".into()], vec!["-arch".into()]));
+    }
+
+    #[test]
+    fn a_joined_form_takes_no_value() {
+        let (cflags, ldflags) = sides("-iquotedir -xc++ -Ttext=0 --sysroot=/sdk lib.a");
+        assert_eq!(
+            cflags,
+            ["-iquotedir", "-xc++", "-Ttext=0", "--sysroot=/sdk"]
+        );
+        assert_eq!(ldflags, ["lib.a"]);
+    }
+
+    #[test]
+    fn a_frameworks_name_after_xlinker_stays_with_its_xlinker() {
+        let found = split_flags("-Xlinker -framework -Xlinker Cocoa");
+        let mut diags = Diagnostics::default();
+        let p = to_prepared(&found, false, false, "dep", &mut diags);
+        assert_eq!(
+            p.extra.link_flags.to_vec(),
+            ["-Xlinker", "-framework", "-Xlinker", "Cocoa"]
+        );
+        assert!(p.extra.system.is_empty(), "{:?}", p.extra.system);
     }
 
     #[test]
