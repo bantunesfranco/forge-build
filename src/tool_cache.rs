@@ -227,6 +227,9 @@ pub struct Xcode {
 /// probe output named are watched there; `forge clean --all` forces a new probe.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct ToolKey {
+    /// The path the program was found by, links not followed: clang names its
+    /// directory as `InstalledDir`, and looks there for its tools.
+    pub found: PathBuf,
     /// The resolved binary first, then the files its probe output leads to,
     /// each once, in the output's order.
     pub files: Vec<(PathBuf, FileStamp)>,
@@ -240,12 +243,21 @@ pub struct ToolKey {
 /// The key must stamp the file that runs, so this mirrors how
 /// `std::process::Command` picks it, as of std 1.100.1.
 pub fn resolve(program: &str, host: &Host) -> Option<PathBuf> {
-    let found = if host.os == Os::Windows {
+    followed(&find(program, host)?)
+}
+
+/// The path that running `program` starts it by.
+fn find(program: &str, host: &Host) -> Option<PathBuf> {
+    if host.os == Os::Windows {
         find_on_windows(program, host)
     } else {
         find_on_unix(program, host)
-    };
-    let binary = fs::canonicalize(found?).ok()?;
+    }
+}
+
+/// The file that `found` leads to.
+fn followed(found: &Path) -> Option<PathBuf> {
+    let binary = fs::canonicalize(found).ok()?;
     binary.is_file().then_some(binary)
 }
 
@@ -436,7 +448,8 @@ impl ToolKey {
     /// The key of `program`, whose probe printed `probe_output`. `None` if it
     /// cannot be cached, as when it is a launcher.
     pub fn new(program: &str, probe_output: &str, host: &Host) -> Option<ToolKey> {
-        let binary = resolve(program, host)?;
+        let found = find(program, host)?;
+        let binary = followed(&found)?;
         if is_launcher(&binary) {
             return None;
         }
@@ -445,6 +458,7 @@ impl ToolKey {
             .map(|path| FileStamp::of(&path).map(|stamp| (path, stamp)))
             .collect::<Option<_>>()?;
         Some(ToolKey {
+            found,
             files,
             xcode: xcode(host),
         })
@@ -472,14 +486,18 @@ impl ToolKey {
         })
     }
 
-    /// Whether everything is still as it was: `program` resolves to the same
-    /// binary, no file has changed and, on macOS, the same Xcode and toolchain
+    /// Whether everything is still as it was: `program` is found by the same
+    /// path and resolves to the same binary, no file has changed and, on macOS, the same Xcode and toolchain
     /// are selected.
     pub fn holds(&self, program: &str, host: &Host) -> bool {
-        let Some(binary) = resolve(program, host) else {
+        let Some(found) = find(program, host) else {
             return false;
         };
-        self.files.first().is_some_and(|(path, _)| *path == binary)
+        let Some(binary) = followed(&found) else {
+            return false;
+        };
+        self.found == found
+            && self.files.first().is_some_and(|(path, _)| *path == binary)
             && self.xcode == xcode(host)
             && self
                 .files
@@ -801,6 +819,25 @@ mod tests {
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(root.join("gcc-13"), &link).unwrap();
         assert!(!key.holds("cc", &linux));
+    }
+
+    /// Clang 18 names the directory it was run from as `InstalledDir`, and
+    /// looks there for tools such as `ld.lld`.
+    #[cfg(unix)]
+    #[test]
+    fn another_link_to_the_same_binary_makes_the_key_stale() {
+        let (_t, root) = temp();
+        tool(&root.join("llvm/clang"), "");
+        for dir in ["a", "b"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            std::os::unix::fs::symlink(root.join("llvm/clang"), root.join(dir).join("clang"))
+                .unwrap();
+        }
+        let a = search(&[&root.join("a")]);
+        let b = search(&[&root.join("b")]);
+        let key = ToolKey::new("clang", "", &host(Os::Linux, &root, &a)).unwrap();
+        assert!(key.holds("clang", &host(Os::Linux, &root, &a)));
+        assert!(!key.holds("clang", &host(Os::Linux, &root, &b)));
     }
 
     #[test]
@@ -1136,6 +1173,7 @@ mod tests {
     fn a_file_changed_at_or_after_a_time_is_told() {
         const SECOND: i128 = 1_000_000_000;
         let key = |mtime_ns, ctime_ns| ToolKey {
+            found: "tool".into(),
             files: vec![
                 ("gone".into(), FileStamp::Missing),
                 (
@@ -1181,6 +1219,7 @@ mod tests {
             tool(&file, "new");
             let stamp = FileStamp::of(&file).unwrap();
             let key = ToolKey {
+                found: file.clone(),
                 files: vec![(file.clone(), stamp)],
                 xcode: None,
             };

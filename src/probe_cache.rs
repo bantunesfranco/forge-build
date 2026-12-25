@@ -163,7 +163,10 @@ fn decode(bytes: &[u8]) -> Option<Entries> {
 fn can_be_written(key: &ToolKey) -> bool {
     let files = key.files.iter().map(|(path, _)| path);
     let xcode = key.xcode.iter().flat_map(|x| &x.select_link);
-    files.chain(xcode).all(|path| path.to_str().is_some())
+    files
+        .chain(xcode)
+        .chain([&key.found])
+        .all(|path| path.to_str().is_some())
 }
 
 /// Whether `probe` was answered as asked. `cl /Bv` ends with an error, as it
