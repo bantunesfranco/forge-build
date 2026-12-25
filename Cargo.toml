@@ -7,7 +7,6 @@ description = "An incremental C/C++ build system with explainable rebuilds"
 license = "MIT OR Apache-2.0"
 authors = ["Bruno Franco"]
 repository = "https://github.com/bantunesfranco/forge-build"
-homepage = "https://github.com/bantunesfranco/forge-build"
 categories = ["development-tools::build-utils"]
 keywords = ["build-system", "c", "cpp", "incremental", "make"]
 readme = "README.md"
