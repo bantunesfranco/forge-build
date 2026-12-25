@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
+    time::{Duration, SystemTime},
 };
 
 use common::{Fixture, VersionStub};
@@ -387,18 +388,24 @@ fn skipping_is_silent_without_verbose() {
     assert!(!stdout.contains("Skipping"), "{stdout}");
 }
 
-/// Rewrites `util.h` as `util.c` compiles, as an editor saving would, right
-/// after the launch and after the compiler has read the header.
-struct Saving<'a>(&'a Fake);
+/// Lists `util.h` among the headers `util.c` reads. With `writes`, it also
+/// rewrites it as `util.c` compiles, as an editor saving would, right after the
+/// launch and after the compiler has read the header.
+struct Saving<'a> {
+    fake: &'a Fake,
+    writes: bool,
+}
 
 impl Executor for Saving<'_> {
     fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
         let compile = spec.args.iter().any(|a| a == "-c");
         if !compile || arg_after(&spec.args, "-c") != "util.c" {
-            return self.0.run(spec);
+            return self.fake.run(spec);
         }
-        fs::write(spec.cwd.join("util.h"), "#define UTIL 2\n").unwrap();
-        let outcome = self.0.run(spec)?;
+        if self.writes {
+            fs::write(spec.cwd.join("util.h"), "#define UTIL 2\n").unwrap();
+        }
+        let outcome = self.fake.run(spec)?;
         let out = arg_after(&spec.args, "-o");
         let depfile = spec.cwd.join(arg_after(&spec.args, "-MF"));
         fs::write(depfile, format!("{out}: util.c util.h\n")).unwrap();
@@ -415,13 +422,26 @@ fn a_header_written_as_its_compile_starts_is_compiled_again() {
     p.f.write("util.h", "#define UTIL 1\n");
     let project = p.f.load_with(&p.f.invocation(), &VersionStub).unwrap();
     let graph = Graph::from_project(&project).unwrap();
-    for _ in 0..5 {
-        let saving = Saving(&p.exec);
+    let run = |writes| {
+        let saving = Saving {
+            fake: &p.exec,
+            writes,
+        };
         build(&project, &graph, &saving, common::jobs(1)).unwrap();
-        let ran = p.exec.take();
+        p.exec.take()
+    };
+    for _ in 0..5 {
+        let ran = run(true);
         assert!(ran.iter().any(|r| r == compile_util()), "{ran:?}");
     }
-    assert!(p.run().iter().any(|r| r == compile_util()));
+    // the last write is now well before any later launch
+    fs::File::options()
+        .write(true)
+        .open(p.f.root.join("util.h"))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    assert!(run(false).iter().any(|r| r == compile_util()));
     // a header that is not touched is trusted
-    assert!(!p.run().iter().any(|r| r == compile_util()));
+    assert!(!run(false).iter().any(|r| r == compile_util()));
 }
