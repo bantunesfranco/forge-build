@@ -724,8 +724,9 @@ struct TestRequest {
 }
 
 /// `forge test`: selects the programs, then (unless only listing) builds
-/// exactly those and runs them. Returns 0 if they all passed, else 1; errors
-/// before running (selection, build) are errors like in any command.
+/// exactly those and runs them. Returns 0 if they all passed, 130 if Ctrl-C
+/// ended the run, else 1; errors before running (selection, build) are errors
+/// like in any command.
 fn test_project(
     project: &mut Project,
     request: TestRequest,
@@ -757,14 +758,21 @@ fn test_project(
     if summary.success() {
         return log.finish(Ok(0));
     }
-    log.done(&format!(
-        "FAILED: {} test program(s) failed",
-        summary.failed.len()
-    ));
-    if let Some(dir) = log.log.dir() {
+    let failed = summary.failed.len();
+    let why = format!("FAILED: {failed} test program(s) failed");
+    let (result, code) = match summary.interrupted {
+        None => (why, 1),
+        Some(_) if failed == 0 => ("interrupted".to_string(), interrupt::EXIT_CODE),
+        Some(_) => (format!("interrupted, {why}"), interrupt::EXIT_CODE),
+    };
+    log.done(&result);
+    // With nothing failed there is nothing to look up.
+    if failed > 0
+        && let Some(dir) = log.log.dir()
+    {
         eprintln!("{}", log_note(&dir.join(TEST_LOG)));
     }
-    Ok(1)
+    Ok(code)
 }
 
 /// Builds the programs and runs them, printing the report to stdout.
@@ -794,7 +802,7 @@ fn build_and_run_tests(
         extra_args: request.args,
     };
     let mut stdout = std::io::stdout().lock();
-    let summary = run_tests_logged(runs, &run_opts, &mut stdout, log);
+    let summary = run_tests_logged(runs, &run_opts, &mut stdout, log, &project.interrupt);
     let _ = std::io::Write::flush(&mut stdout);
     Ok(summary)
 }
@@ -2208,6 +2216,79 @@ cxx = \"my-c++\"
             ["Build interrupted: kept 0 finished task(s)"]
         );
         assert_eq!(failure_code(&interrupt), 130);
+    }
+
+    /// [`Tools`], but what it links is the shell, so that the programs of
+    /// `forge test` run, as `sh` with the table's `args`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    struct ShellPrograms;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    impl Executor for ShellPrograms {
+        fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+            let outcome = Tools { fail: None }.run(spec)?;
+            let compiles = spec.args.iter().any(|a| a == "-c");
+            if let Some(i) = spec.args.iter().position(|a| a == "-o")
+                && !compiles
+            {
+                let program = spec.cwd.join(&spec.args[i + 1]);
+                fs::remove_file(&program)?;
+                std::os::unix::fs::symlink("/bin/sh", program)?;
+            }
+            Ok(outcome)
+        }
+    }
+
+    // `forge test` runs what it built, so only where `pinned` is the host.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn an_interrupted_test_run_exits_130_and_its_log_says_so() {
+        use std::time::{Duration, Instant};
+        let table = |name: &str, script: &str| {
+            format!("[test.{name}]\nsources = [\"t.c\"]\nargs = [\"-c\", \"{script}\"]\n")
+        };
+        for (first, result) in [
+            ("exit 0", "s, interrupted)"),
+            (
+                "exit 3",
+                "s, interrupted, FAILED: 1 test program(s) failed)",
+            ),
+        ] {
+            let (_t, root) = project_dir();
+            fs::write(root.join("t.c"), "").unwrap();
+            // in this order, one at a time
+            let tables = table("a", first) + &table("b", ": > started; exec sleep 30.713");
+            fs::write(root.join("project.toml"), format!("{MANIFEST}{tables}")).unwrap();
+            let interrupt = Interrupt::new();
+            let mut command = pinned(&root, &["test", "-j", "1"]);
+            command.interrupt = interrupt.clone();
+            let presser = {
+                let (interrupt, started) = (interrupt.clone(), root.join("started"));
+                std::thread::spawn(move || {
+                    let give_up = Instant::now() + Duration::from_secs(20);
+                    while !started.exists() && Instant::now() < give_up {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    interrupt.set();
+                    Instant::now()
+                })
+            };
+
+            let code = run_with(command, &ShellPrograms).unwrap();
+            let pressed = presser.join().unwrap();
+            assert!(pressed.elapsed() < Duration::from_secs(10), "{first}");
+            assert_eq!(code, 130, "{first}");
+            let run = only_run(&root, "debug");
+            let lines = lines_of(&run.join("build.log"));
+            assert!(lines.last().unwrap().ends_with(result), "{lines:?}");
+            let report = lines_of(&run.join("test.log"));
+            assert!(
+                report
+                    .iter()
+                    .any(|l| l.starts_with("Test run interrupted: ")),
+                "{report:?}"
+            );
+        }
     }
 
     #[test]

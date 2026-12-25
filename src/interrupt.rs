@@ -47,6 +47,14 @@ pub(crate) fn sigint_is_ignored() -> bool {
     rc == 0 && current.sa_sigaction == libc::SIG_IGN
 }
 
+/// The registered process groups, for the tests of what registers them.
+#[cfg(all(test, unix))]
+pub(crate) fn registered_groups() -> Vec<i32> {
+    let mut found = Vec::new();
+    GROUPS.for_each(|pgid| found.push(pgid));
+    found
+}
+
 /// What the presses of one flag have come to.
 #[derive(Debug)]
 struct State {
