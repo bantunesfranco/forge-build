@@ -219,9 +219,23 @@ fn is_launcher(binary: &Path) -> bool {
     }
 }
 
+/// The file that a line of `cl /Bv`'s banner names with its version, as in
+/// `C:\...\c2.dll:        Version 19.40.33811.0`. The word before the version
+/// is in the compiler's language.
+pub(crate) fn cl_pass(line: &str) -> Option<&str> {
+    let (file, rest) = line.trim().split_once(": ")?;
+    let extension = Path::new(file).extension()?;
+    let version = rest.split_whitespace().last()?;
+    ((extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("dll"))
+        && version.contains('.')
+        && version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    .then_some(file)
+}
+
 /// The files that decide what `probe_output` says about `binary`, which was
-/// run as `program`: the binary, the configuration files the output names and,
-/// for clang (the output has an `InstalledDir`), in that directory:
+/// run as `program`: the binary, the configuration files the output names, the
+/// compiler passes `cl /Bv` names and, for clang (the output has an
+/// `InstalledDir`), in that directory:
 ///
 /// - the binary of the same name and the clang driver, which is what a launcher
 ///   runs;
@@ -271,6 +285,8 @@ fn files_read(binary: &Path, program: &str, probe_output: &str, host: &Host) -> 
             }
         } else if let Some(file) = line.strip_prefix("Configuration file:") {
             add(host.cwd.join(file.trim()));
+        } else if let Some(file) = cl_pass(line) {
+            add(host.cwd.join(file));
         }
     }
     files
@@ -706,6 +722,34 @@ mod tests {
             paths(&key),
             ["clang", "clang.cfg", "clang++.cfg"].map(|f| root.join(f))
         );
+    }
+
+    #[test]
+    fn the_passes_cl_names_are_stamped() {
+        let (_t, root) = temp();
+        let bin = root.join("bin");
+        let passes = ["cl.exe", "c1.dll", "c1xx.dll", "c2.dll"];
+        for file in passes {
+            tool(&bin.join(file), "old");
+        }
+        let path = search(&[&bin]);
+        let windows = host(Os::Windows, &root, &path);
+        // the word before the version is in the compiler's language
+        for word in ["Version", "バージョン"] {
+            let mut banner = "Microsoft (R) C/C++ Optimizing Compiler Version 19.40 for x64\r\n\
+                              \r\nCompiler Passes:\r\n"
+                .to_string();
+            for file in passes {
+                let file = bin.join(file);
+                banner += &format!(" {}:        {word} 19.40.33811.0\r\n", file.display());
+            }
+            banner += "cl : Command line error D8003 : missing source filename\r\n";
+            let key = ToolKey::new("cl", &banner, &windows).unwrap();
+            assert_eq!(paths(&key), passes.map(|file| bin.join(file)), "{word}");
+            assert!(key.holds("cl", &windows));
+            tool(&bin.join("c2.dll"), "a new back end");
+            assert!(!key.holds("cl", &windows), "{word}");
+        }
     }
 
     #[test]
