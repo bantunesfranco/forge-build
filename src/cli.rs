@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    build::{BuildOptions, Stream, build_logged},
+    build::{BuildError, BuildOptions, Stream, build_logged},
     compdb,
     config::{self, ConfigError, Diagnostics, Level, find_manifest, flat::Locations},
     configure::{
@@ -23,6 +23,7 @@ use crate::{
     graph::Graph,
     init,
     install::{self, InstallDirs, InstallError, InstallPlan},
+    interrupt::{self, Interrupt},
     lang::Lang,
     pkgconfig::pc_files,
     platform::host_os_arch,
@@ -58,6 +59,10 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
+
+    /// What stops the command; [`run`] gives it the flag that Ctrl-C sets.
+    #[arg(skip)]
+    interrupt: Interrupt,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -253,6 +258,20 @@ fn dependency_flags(command: Option<&Commands>) -> (bool, Option<Stream>) {
     }
 }
 
+/// Whether the command stops cleanly on Ctrl-C: the ones that build. The
+/// others keep the default, which ends forge.
+fn stops_on_interrupt(command: Option<&Commands>) -> bool {
+    matches!(
+        command,
+        Some(
+            Commands::Build { .. }
+                | Commands::Run { .. }
+                | Commands::Test { .. }
+                | Commands::Install { .. }
+        )
+    )
+}
+
 /// Loads the project for this invocation. `--opt` values are written to the
 /// option cache once configure accepted them, so later runs reuse them.
 fn load_project(
@@ -280,6 +299,7 @@ fn load_project(
         log: Some(log),
         refresh_deps,
         verbose,
+        interrupt: args.interrupt.clone(),
     };
     let project = if prepare {
         Project::load(manifest, &inv, exec)?
@@ -327,10 +347,36 @@ fn log_note(path: &Path) -> String {
     format!("note: full output in {}", path_arg(path))
 }
 
+/// For the error of a command that Ctrl-C stopped, how many tasks had failed
+/// before that; `None` for any other error.
+fn failed_before_interrupt(error: &(dyn Error + 'static)) -> Option<usize> {
+    let error = error
+        .downcast_ref::<LoggedError>()
+        .map_or(error, |logged| logged.error.as_ref());
+    if let Some(&BuildError::Interrupted { failed, .. }) = error.downcast_ref() {
+        return Some(failed);
+    }
+    matches!(error.downcast_ref(), Some(ConfigError::Interrupted)).then_some(0)
+}
+
+/// The exit code of a command that ended in an error. After Ctrl-C it is 130,
+/// whatever else went wrong.
+pub fn failure_code(interrupt: &Interrupt) -> u8 {
+    if interrupt.is_set() {
+        interrupt::EXIT_CODE as u8
+    } else {
+        1
+    }
+}
+
 /// The lines `forge` prints to stderr for the error of a command: the error,
 /// then, if the command had a run log that is still being written, where to
-/// find the full output.
+/// find the full output. A command that Ctrl-C stopped with nothing failed
+/// gets one line that says so.
 pub fn error_report(error: &(dyn Error + 'static)) -> Vec<String> {
+    if failed_before_interrupt(error) == Some(0) {
+        return vec![error.to_string()];
+    }
     let mut lines = vec![format!("error: {error}")];
     if let Some(logged) = error.downcast_ref::<LoggedError>() {
         lines.push(log_note(&logged.log));
@@ -379,7 +425,8 @@ impl CommandLog {
     /// Ends the log with the result of the command. After a success,
     /// `--verbose` says where the logs are; an error carries the path of the
     /// log with the full output out to [`error_report`]: that of the dependency
-    /// step that failed, else `build.log`.
+    /// step that failed, else `build.log`. A command that Ctrl-C stopped with
+    /// nothing failed points at no log.
     fn finish<T>(&self, result: Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
         match result {
             Ok(value) => {
@@ -392,7 +439,14 @@ impl CommandLog {
                 Ok(value)
             }
             Err(error) => {
-                self.done(&format!("FAILED: {error}"));
+                match failed_before_interrupt(error.as_ref()) {
+                    Some(0) => {
+                        self.done("interrupted");
+                        return Err(error);
+                    }
+                    Some(n) => self.done(&format!("interrupted, FAILED: {n} task(s) failed")),
+                    None => self.done(&format!("FAILED: {error}")),
+                }
                 let log = self.log.failed_step_log().or(self.log.build_log_path());
                 Err(match log {
                     Some(log) => Box::new(LoggedError { error, log }),
@@ -407,7 +461,15 @@ impl CommandLog {
 /// 0, except that `forge run` exits with the program's own code. Failures are
 /// errors.
 pub fn run() -> Result<i32, Box<dyn Error>> {
-    run_with(Cli::parse(), &ProcessExecutor)
+    let mut args = Cli::parse();
+    // Before any work, so that no Ctrl-C ends forge with tasks unrecorded.
+    if stops_on_interrupt(args.command.as_ref())
+        && let Err(e) = interrupt::install()
+    {
+        eprintln!("warning: cannot handle Ctrl-C: {e}");
+    }
+    args.interrupt = Interrupt::process();
+    run_with(args, &ProcessExecutor)
 }
 
 fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Error>> {
@@ -436,12 +498,21 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
     });
     let mut project: Project = match load_project(&manifest, &args, exec, log.clone()) {
         Ok(project) => project,
-        // A failure while the dependencies were prepared has attached the log
-        // (`Project::load`): end it and name where the full output is.
-        Err(error) if log.dir().is_some() => {
-            return Err(CommandLog::failed_load(log, error));
+        Err(error) => {
+            // Ctrl-C also ends the tools that loading runs: whatever they
+            // report then is its doing.
+            let error = if args.interrupt.is_set() {
+                Box::new(ConfigError::Interrupted)
+            } else {
+                error
+            };
+            // A failure while the dependencies were prepared has attached the
+            // log (`Project::load`): end it and name where the full output is.
+            return Err(match log.dir() {
+                Some(_) => CommandLog::failed_load(log, error),
+                None => error,
+            });
         }
-        Err(error) => return Err(error),
     };
     let printed = print_diagnostics(&project.diagnostics, &project.locations, 0);
 
@@ -613,7 +684,7 @@ fn build_project(
         Some(name) => all.select_target(project, name)?,
         None => Graph::from_project(project)?,
     };
-    build_logged(project, &graph, exec, opts, &log.log)?;
+    build_logged(project, &graph, exec, opts, &log.log, &project.interrupt)?;
     Ok(())
 }
 
@@ -714,7 +785,7 @@ fn build_and_run_tests(
     prepare_build(project, opts.jobs, printed, exec)?;
     let programs: Vec<&str> = names.iter().map(String::as_str).collect();
     let graph = Graph::for_programs(project, &programs)?;
-    build_logged(project, &graph, exec, opts, log)?;
+    build_logged(project, &graph, exec, opts, log, &project.interrupt)?;
 
     let runs = runs_for(project, names)?;
     let run_opts = RunOptions {
@@ -795,7 +866,7 @@ fn build_and_install(
         .map(Path::to_path_buf)
         .collect();
     let graph = Graph::for_outputs(project, &outputs)?;
-    build_logged(project, &graph, exec, opts, log)?;
+    build_logged(project, &graph, exec, opts, log, &project.interrupt)?;
 
     let mut stdout = std::io::stdout().lock();
     let result = install::install_files(&plan, &pcs, &mut stdout);
@@ -2022,5 +2093,175 @@ cxx = \"my-c++\"
             "{lines:?}"
         );
         assert!(lines.last().unwrap().contains("FAILED: dependency.glfw"));
+    }
+
+    /// [`Tools`], pressing Ctrl-C at the command that has `at` among its
+    /// arguments, which then succeeds.
+    struct Interrupting {
+        at: &'static str,
+        interrupt: Interrupt,
+    }
+
+    impl Executor for Interrupting {
+        fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+            if spec.args.iter().any(|a| a == self.at) {
+                self.interrupt.set();
+            }
+            Tools { fail: None }.run(spec)
+        }
+    }
+
+    /// The error of the command `args`, interrupted at `at`.
+    fn interrupted_at(root: &Path, args: &[&str], at: &'static str) -> (Box<dyn Error>, Interrupt) {
+        let interrupt = Interrupt::new();
+        let mut command = pinned(root, args);
+        command.interrupt = interrupt.clone();
+        let tools = Interrupting {
+            at,
+            interrupt: interrupt.clone(),
+        };
+        (run_with(command, &tools).unwrap_err(), interrupt)
+    }
+
+    #[test]
+    fn an_interrupted_command_prints_one_line_and_exits_130() {
+        let stage = tempfile::tempdir().unwrap();
+        let stage = stage.path().to_str().unwrap();
+        let cases: [(&[&str], &str); 4] = [
+            (&["build"], "debug"),
+            // the program is not run: that would be another error
+            (&["run"], "debug"),
+            (&["test"], "debug"),
+            (
+                &["install", "--prefix", "/opt/x", "--destdir", stage],
+                "release",
+            ),
+        ];
+        for (args, profile) in cases {
+            let (_t, root) = project_dir();
+            fs::write(root.join("t.c"), "").unwrap();
+            fs::write(
+                root.join("project.toml"),
+                format!("{MANIFEST}[test.unit]\nsources = [\"t.c\"]\n"),
+            )
+            .unwrap();
+            let source = if args[0] == "test" { "t.c" } else { "a.c" };
+            let (e, interrupt) = interrupted_at(&root, args, source);
+            assert_eq!(
+                error_report(e.as_ref()),
+                ["Build interrupted: kept 1 finished task(s)"],
+                "{args:?}"
+            );
+            assert_eq!(failure_code(&interrupt), 130, "{args:?}");
+            let lines = lines_of(&only_run(&root, profile).join("build.log"));
+            let last = lines.last().unwrap();
+            assert!(
+                last.starts_with("== done (") && last.ends_with("s, interrupted)"),
+                "{args:?}: {last}"
+            );
+        }
+        assert_eq!(fs::read_dir(stage).unwrap().count(), 0, "nothing installed");
+    }
+
+    #[test]
+    fn a_command_interrupted_while_loading_says_the_same() {
+        let (_t, root) = project_dir();
+        let (e, interrupt) = interrupted_at(&root, &["build"], "--version");
+        assert_eq!(
+            error_report(e.as_ref()),
+            ["Build interrupted: kept 0 finished task(s)"]
+        );
+        assert_eq!(failure_code(&interrupt), 130);
+        let lines = lines_of(&only_run(&root, "debug").join("build.log"));
+        assert!(
+            lines.last().unwrap().ends_with("s, interrupted)"),
+            "{lines:?}"
+        );
+    }
+
+    /// Every probe fails with the Ctrl-C that it presses.
+    struct Killed(Interrupt);
+
+    impl Executor for Killed {
+        fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
+            self.0.set();
+            Err(io::Error::other("interrupted"))
+        }
+    }
+
+    #[test]
+    fn a_compiler_probe_ended_by_ctrl_c_is_not_an_error() {
+        let (_t, root) = project_dir();
+        let interrupt = Interrupt::new();
+        let mut command = pinned(&root, &["build"]);
+        command.interrupt = interrupt.clone();
+        let e = run_with(command, &Killed(interrupt.clone())).unwrap_err();
+        assert_eq!(
+            error_report(e.as_ref()),
+            ["Build interrupted: kept 0 finished task(s)"]
+        );
+        assert_eq!(failure_code(&interrupt), 130);
+    }
+
+    #[test]
+    fn an_interrupt_wins_the_exit_code() {
+        let interrupt = Interrupt::new();
+        assert_eq!(failure_code(&interrupt), 1);
+        interrupt.set();
+        assert_eq!(failure_code(&interrupt), 130);
+    }
+
+    #[test]
+    fn a_failure_before_the_interrupt_is_reported_as_one() {
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let project = loaded_with(&root, &log);
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+        let error = BuildError::Interrupted {
+            kept: 2,
+            not_run: 1,
+            failed: 1,
+        };
+        let e = command.finish::<()>(Err(Box::new(error))).unwrap_err();
+
+        let log = only_run(&root, "debug").join("build.log");
+        assert_eq!(
+            error_report(e.as_ref()),
+            [
+                "error: 1 task(s) failed; build interrupted: kept 2 finished task(s)".to_string(),
+                format!("note: full output in {}", path_arg(&log))
+            ]
+        );
+        let lines = lines_of(&log);
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .ends_with("s, interrupted, FAILED: 1 task(s) failed)"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_commands_that_build_handle_ctrl_c() {
+        for (args, want) in [
+            (&["build"][..], true),
+            (&["run"], true),
+            (&["test"], true),
+            (&["install"], true),
+            (&["graph"], false),
+            (&["explain"], false),
+            (&["compdb"], false),
+            (&["clean"], false),
+            (&["init"], false),
+            (&["update"], false),
+            (&[], false),
+        ] {
+            assert_eq!(
+                stops_on_interrupt(cli(args).command.as_ref()),
+                want,
+                "{args:?}"
+            );
+        }
     }
 }

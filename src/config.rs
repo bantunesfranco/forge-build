@@ -34,6 +34,9 @@ pub enum ConfigError {
     },
     #[error("could not find project.toml in {} or any parent directory", start.display())]
     NotFound { start: PathBuf },
+    /// Ctrl-C stopped the dependency steps.
+    #[error("{}", crate::build::interrupted_line(0, 0))]
+    Interrupted,
 }
 
 /// A table of the manifest, or one of its keys as written (`defines.public.windows`).

@@ -27,6 +27,7 @@ use crate::{
     },
     executor::path_arg,
     flags::{archiver, cmake_build_type, position_independent, profile_args},
+    interrupt::Interrupt,
     lang::Lang,
     platform::Toolchains,
     run_log::{RunLog, TimingKind},
@@ -731,10 +732,33 @@ fn step_output(args: &[String], run: &CmakeRun) -> String {
 
 /// Runs one `cmake` step of dependency `name` (`kind` says which), records it
 /// in the run log and turns a failure into the error to report.
-fn cmake_step(kind: TimingKind, name: &str, args: &[String], log: &RunLog) -> Result<(), String> {
+fn cmake_step(
+    kind: TimingKind,
+    name: &str,
+    args: &[String],
+    log: &RunLog,
+    interrupt: &Interrupt,
+) -> Result<(), String> {
+    cmake_step_with(kind, name, args, log, interrupt, run_cmake)
+}
+
+/// [`cmake_step`] with `run` in place of running `cmake`. Once interrupted it
+/// does not run, and a run that ends then is an error however it ended.
+fn cmake_step_with(
+    kind: TimingKind,
+    name: &str,
+    args: &[String],
+    log: &RunLog,
+    interrupt: &Interrupt,
+    run: impl FnOnce(&[String]) -> Result<CmakeRun, String>,
+) -> Result<(), String> {
+    let interrupted = || Err("cmake was interrupted".to_string());
+    if interrupt.is_set() {
+        return interrupted();
+    }
     let start_ms = log.elapsed_ms();
     let began = Instant::now();
-    let ran = run_cmake(args);
+    let ran = run(args);
     let duration = began.elapsed();
     let (end, output, error) = match &ran {
         Err(message) => (
@@ -749,6 +773,7 @@ fn cmake_step(kind: TimingKind, name: &str, args: &[String], log: &RunLog) -> Re
             Some(failure_message(args, run)),
         ),
     };
+    let stopped = interrupt.is_set();
     let path = record_step(
         log,
         &Step {
@@ -756,10 +781,13 @@ fn cmake_step(kind: TimingKind, name: &str, args: &[String], log: &RunLog) -> Re
             name,
             start_ms,
             duration,
-            end,
+            end: if stopped { StepEnd::Interrupted } else { end },
             output: &output,
         },
     );
+    if stopped {
+        return interrupted();
+    }
     match error {
         None => Ok(()),
         // A `cmake` that did not start has no output to point at.
@@ -770,11 +798,11 @@ fn cmake_step(kind: TimingKind, name: &str, args: &[String], log: &RunLog) -> Re
 
 /// What a configuration depends on besides its arguments: the commit of a git
 /// dependency, or the location of a path dependency.
-fn source_identity(c: &Configured, unit: usize) -> Result<String, String> {
+fn source_identity(c: &Configured, unit: usize, interrupt: &Interrupt) -> Result<String, String> {
     let dep = c.units[unit].dep.as_ref().ok_or("not a dependency")?;
     let dir = dep.source_dir.as_deref().ok_or("has no source directory")?;
     match &dep.source {
-        DepSource::Git { .. } => git::head_commit(dir),
+        DepSource::Git { .. } => git::head_commit(dir, interrupt),
         _ => Ok(path_arg(
             &dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
         )),
@@ -841,6 +869,7 @@ pub fn build_cmake(
     jobs: Option<usize>,
     diags: &mut Diagnostics,
     log: &RunLog,
+    interrupt: &Interrupt,
     cache: &mut DepCache,
 ) -> Result<Option<Prepared>, String> {
     let u = &c.units[unit];
@@ -890,7 +919,7 @@ pub fn build_cmake(
         &dep.cmake_options,
     );
 
-    let identity = source_identity(c, unit)?;
+    let identity = source_identity(c, unit, interrupt)?;
     // CMake obeys `CMAKE_GENERATOR` itself, so its value belongs to the stamp.
     let generator = std::env::var("CMAKE_GENERATOR").unwrap_or_default();
     let probe_text = probe.as_deref().unwrap_or_default();
@@ -931,7 +960,7 @@ pub fn build_cmake(
         // A failed configure must not leave a stamp that vouches for it.
         let _ = std::fs::remove_file(&stamp_file);
         reset_configuration(&build).map_err(|e| io("reset", &build, e))?;
-        cmake_step(TimingKind::CmakeConfigure, &u.name, &args, log)?;
+        cmake_step(TimingKind::CmakeConfigure, &u.name, &args, log, interrupt)?;
         std::fs::write(&stamp_file, &stamp).map_err(|e| io("write", &stamp_file, e))?;
     }
 
@@ -944,7 +973,7 @@ pub fn build_cmake(
             dep.source_dir
                 .as_deref()
                 .ok_or_else(|| "has no source directory".to_string())
-                .and_then(git::work_tree_state)
+                .and_then(|dir| git::work_tree_state(dir, interrupt))
         })
         .transpose();
     let checkout = match checkout {
@@ -975,6 +1004,7 @@ pub fn build_cmake(
                 jobs.max(1).to_string(),
             ],
             log,
+            interrupt,
         )?;
     }
 
@@ -1115,7 +1145,7 @@ fn read_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::configure::system_libs::SystemLib;
+    use crate::{configure::system_libs::SystemLib, run_log::RunHeader};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -1149,6 +1179,42 @@ mod tests {
 
     fn framework(name: &str) -> SystemLib {
         SystemLib::Framework(name.into())
+    }
+
+    #[test]
+    fn a_cmake_step_that_ends_after_ctrl_c_neither_succeeds_nor_fails() {
+        let args = ["--build".to_string(), "/b".to_string()];
+        for code in [Some(0), Some(1), None] {
+            let tmp = tempfile::tempdir().unwrap();
+            let log = RunLog::start(tmp.path(), RunHeader::new("forge build", "debug", "x"));
+            let interrupt = Interrupt::new();
+            let run = |_: &[String]| {
+                interrupt.set();
+                Ok(CmakeRun {
+                    code,
+                    stdout: "half way\n".into(),
+                    stderr: String::new(),
+                })
+            };
+            let kind = TimingKind::CmakeBuild;
+            cmake_step_with(kind, "glfw", &args, &log, &interrupt, run).unwrap_err();
+
+            let build = std::fs::read_to_string(log.build_log_path().unwrap()).unwrap();
+            assert!(
+                build.contains("s, interrupted) -> deps/glfw-build.log"),
+                "{build}"
+            );
+            assert!(!build.contains("FAILED"), "{build}");
+            assert_eq!(log.failed_step_log(), None);
+        }
+
+        // None starts once interrupted.
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        let run = |_: &[String]| panic!("cmake was started");
+        let log = RunLog::disabled();
+        let kind = TimingKind::CmakeConfigure;
+        cmake_step_with(kind, "glfw", &args, &log, &interrupt, run).unwrap_err();
     }
 
     #[test]

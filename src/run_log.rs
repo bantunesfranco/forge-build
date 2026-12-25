@@ -109,6 +109,8 @@ pub enum TimingResult {
     Cutoff,
     /// A dependency result that was reused.
     Cached,
+    /// Stopped by Ctrl-C.
+    Interrupted,
 }
 
 impl TimingResult {
@@ -118,6 +120,7 @@ impl TimingResult {
             TimingResult::Failed => "failed",
             TimingResult::Cutoff => "cutoff",
             TimingResult::Cached => "cached",
+            TimingResult::Interrupted => "interrupted",
         }
     }
 }

@@ -480,7 +480,8 @@ build/<profile>/logs/20261223T190512Z/
   inputs are unchanged)`. A dependency step is one line, for example
   `== cmake build glfw (0.19s, ok) -> deps/glfw-build.log`, or `(cached)` when its
   result was reused. A build with nothing to do says `Build is up to date`. The last
-  line is `== done (<seconds>s, ok)` or `== done (<seconds>s, FAILED: <error>)`.
+  line is `== done (<seconds>s, ok)`, `== done (<seconds>s, FAILED: <error>)` or, after
+  Ctrl-C, `== done (<seconds>s, interrupted)`.
   Tasks that were up to date are not listed.
 - **`timings.tsv`** has one tab-separated row per task or dependency step that was
   considered, written as it finishes, after the header
@@ -488,7 +489,8 @@ build/<profile>/logs/20261223T190512Z/
   command. `kind` is `compile`, `archive`, `link`, `copy`, `cmake-configure`,
   `cmake-build`, `probe` or `test`; `name` is the output path, or the name of the
   dependency or test program; `result` is `ok`, `failed`, `cutoff` (skipped by early
-  cutoff) or `cached` (a dependency result that was reused).
+  cutoff), `cached` (a dependency result that was reused) or `interrupted` (stopped by
+  Ctrl-C).
 - **`deps/`** holds the complete output of each CMake configure and build and of each
   system probe, which a failure message only excerpts.
 - **`test.log`** (`forge test`) has each program's `PASS` or `FAIL` line and its full

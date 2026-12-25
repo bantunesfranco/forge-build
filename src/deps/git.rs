@@ -10,6 +10,7 @@ use crate::{
     config::{ConfigError, Diagnostics},
     deps::lockfile::{LockEntry, Lockfile},
     executor::path_arg,
+    interrupt::Interrupt,
 };
 
 /// Where the checkout of dependency `name` lives, relative to the project root.
@@ -29,21 +30,41 @@ fn default_ssh_command(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
 
 /// Runs `git <args>` in `cwd` and returns its stdout. A failure carries the
 /// command line and git's stderr.
-fn git(args: &[&str], cwd: &Path) -> Result<String, String> {
-    git_with(args, cwd, &[])
+fn git(args: &[&str], cwd: &Path, interrupt: &Interrupt) -> Result<String, String> {
+    git_with(args, cwd, &[], interrupt)
 }
 
-fn git_with(args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<String, String> {
-    git_raw(args, cwd, env).map(|out| out.trim().to_string())
+fn git_with(
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, String)],
+    interrupt: &Interrupt,
+) -> Result<String, String> {
+    git_raw(args, cwd, env, interrupt).map(|out| out.trim().to_string())
 }
 
 /// Like [`git_with`], and the output is as git wrote it.
-fn git_raw(args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<String, String> {
-    git_bytes(args, cwd, env).map(|out| String::from_utf8_lossy(&out).into_owned())
+fn git_raw(
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, String)],
+    interrupt: &Interrupt,
+) -> Result<String, String> {
+    git_bytes(args, cwd, env, interrupt).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Like [`git_raw`], without turning the output into text.
-fn git_bytes(args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<Vec<u8>, String> {
+/// Like [`git_raw`], without turning the output into text. No git starts once
+/// `interrupt` is set, and one that ends then is an error however it ended.
+fn git_bytes(
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, String)],
+    interrupt: &Interrupt,
+) -> Result<Vec<u8>, String> {
+    let interrupted = || Err(format!("git {} was interrupted", args.join(" ")));
+    if interrupt.is_set() {
+        return interrupted();
+    }
     let mut command = Command::new("git");
     command
         .args(["-c", "advice.detachedHead=false"])
@@ -58,6 +79,9 @@ fn git_bytes(args: &[&str], cwd: &Path, env: &[(&str, String)]) -> Result<Vec<u8
     let out = command
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
+    if interrupt.is_set() {
+        return interrupted();
+    }
     if out.status.success() {
         return Ok(out.stdout);
     }
@@ -85,7 +109,13 @@ fn locate(root: &Path, url: &str) -> String {
 /// an annotated tag points at), a branch or any other ref is looked up with
 /// `git ls-remote`, and a 7 to 39 digit abbreviation is expanded in the
 /// dependency's own checkout directory (cloned here, so `checkout` reuses it).
-pub fn resolve_rev(root: &Path, name: &str, url: &str, rev: &str) -> Result<String, String> {
+pub fn resolve_rev(
+    root: &Path,
+    name: &str,
+    url: &str,
+    rev: &str,
+    interrupt: &Interrupt,
+) -> Result<String, String> {
     if is_hex(rev, 40..=40) {
         return Ok(rev.to_string());
     }
@@ -97,6 +127,7 @@ pub fn resolve_rev(root: &Path, name: &str, url: &str, rev: &str) -> Result<Stri
     let listing = git(
         &["ls-remote", url, &tag, &peeled, &head, rev],
         Path::new("."),
+        interrupt,
     )
     .map_err(|e| format!("cannot look up `{rev}` in {url}: {e}"))?;
 
@@ -113,7 +144,7 @@ pub fn resolve_rev(root: &Path, name: &str, url: &str, rev: &str) -> Result<Stri
     }
 
     if is_hex(rev, 7..=39) {
-        return expand_abbreviation(root, name, url, rev);
+        return expand_abbreviation(root, name, url, rev, interrupt);
     }
     Err(format!(
         "cannot resolve `{rev}` in {url}: no tag, branch or commit with that name"
@@ -122,20 +153,35 @@ pub fn resolve_rev(root: &Path, name: &str, url: &str, rev: &str) -> Result<Stri
 
 /// Expands an abbreviated hash. Only a clone knows the objects, so this clones
 /// into the dependency's checkout directory, where `checkout` finds it next.
-fn expand_abbreviation(root: &Path, name: &str, url: &str, rev: &str) -> Result<String, String> {
+fn expand_abbreviation(
+    root: &Path,
+    name: &str,
+    url: &str,
+    rev: &str,
+    interrupt: &Interrupt,
+) -> Result<String, String> {
     // `url` is already located.
     let dir = source_dir(root, name);
-    ensure_clone(&dir, url)?;
-    git(&["rev-parse", &format!("{rev}^{{commit}}")], &dir)
-        .map_err(|e| format!("cannot resolve `{rev}` in {url}: {e}"))
+    ensure_clone(&dir, url, interrupt)?;
+    git(
+        &["rev-parse", &format!("{rev}^{{commit}}")],
+        &dir,
+        interrupt,
+    )
+    .map_err(|e| format!("cannot resolve `{rev}` in {url}: {e}"))
 }
 
 /// Makes `dir` a git work tree whose `origin` is `url`: keeps a valid one,
 /// replaces anything else (an interrupted clone leaves a directory that git
 /// refuses to clone into).
-fn ensure_clone(dir: &Path, url: &str) -> Result<(), String> {
-    if is_work_tree(dir) {
-        return git(&["remote", "set-url", "origin", url], dir).map(drop);
+fn ensure_clone(dir: &Path, url: &str, interrupt: &Interrupt) -> Result<(), String> {
+    if is_work_tree(dir, interrupt) {
+        return git(&["remote", "set-url", "origin", url], dir, interrupt).map(drop);
+    }
+    // A git that Ctrl-C stopped cannot say that this is no checkout, so it
+    // must not be removed.
+    if interrupt.is_set() {
+        return Err(format!("interrupted before cloning {url}"));
     }
     if dir.exists() {
         let removed = if dir.is_dir() {
@@ -148,9 +194,13 @@ fn ensure_clone(dir: &Path, url: &str) -> Result<(), String> {
     let parent = dir.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("cannot create {}: {e}", path_arg(parent)))?;
-    git(&["clone", "--quiet", url, &path_arg(dir)], parent)
-        .map(drop)
-        .map_err(|e| format!("cannot clone {url}: {e}"))
+    git(
+        &["clone", "--quiet", url, &path_arg(dir)],
+        parent,
+        interrupt,
+    )
+    .map(drop)
+    .map_err(|e| format!("cannot clone {url}: {e}"))
 }
 
 /// Git looks for a repository in the parent directories when `.git` is
@@ -162,10 +212,10 @@ fn ceiling(dir: &Path) -> Vec<(&'static str, String)> {
         .unwrap_or_default()
 }
 
-fn is_work_tree(dir: &Path) -> bool {
+fn is_work_tree(dir: &Path, interrupt: &Interrupt) -> bool {
+    let args = ["rev-parse", "--is-inside-work-tree"];
     dir.join(".git").exists()
-        && git_with(&["rev-parse", "--is-inside-work-tree"], dir, &ceiling(dir))
-            .is_ok_and(|out| out == "true")
+        && git_with(&args, dir, &ceiling(dir), interrupt).is_ok_and(|out| out == "true")
 }
 
 /// A hash of the state of the work tree at `dir`: what `git status` lists as
@@ -174,23 +224,26 @@ fn is_work_tree(dir: &Path) -> bool {
 /// untracked file. A checkout that is as it was cloned, and checked out at its
 /// commit, gives the same hash and costs one `git status`. An untracked file
 /// that cannot be read is an error.
-pub fn work_tree_state(dir: &Path) -> Result<String, String> {
+pub fn work_tree_state(dir: &Path, interrupt: &Interrupt) -> Result<String, String> {
     let ceiling = ceiling(dir);
     let status = git_bytes(
         &["status", "--porcelain", "--untracked-files=all", "-z"],
         dir,
         &ceiling,
+        interrupt,
     )?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(&status);
     if status.is_empty() {
         return Ok(hasher.finalize().to_hex().to_string());
     }
-    hasher.update(&git_bytes(&["diff", "HEAD", "--binary"], dir, &ceiling)?);
+    let diff = ["diff", "HEAD", "--binary"];
+    hasher.update(&git_bytes(&diff, dir, &ceiling, interrupt)?);
     let untracked = git_bytes(
         &["ls-files", "--others", "--exclude-standard", "-z"],
         dir,
         &ceiling,
+        interrupt,
     )?;
     for name in untracked.split(|&b| b == 0).filter(|n| !n.is_empty()) {
         let relative = String::from_utf8_lossy(name);
@@ -217,39 +270,41 @@ pub fn work_tree_state(dir: &Path) -> Result<String, String> {
 }
 
 /// Whether `dir` is a work tree of `url` that is already at `commit`.
-fn is_at(dir: &Path, url: &str, commit: &str) -> bool {
-    is_work_tree(dir)
-        && git(&["rev-parse", "HEAD"], dir).is_ok_and(|head| head == commit)
-        // The configured value: `remote get-url` applies `url.*.insteadOf`.
-        && git(&["config", "--get", "remote.origin.url"], dir).is_ok_and(|origin| origin == url)
+fn is_at(dir: &Path, url: &str, commit: &str, interrupt: &Interrupt) -> bool {
+    // The configured value: `remote get-url` applies `url.*.insteadOf`.
+    let origin = ["config", "--get", "remote.origin.url"];
+    is_work_tree(dir, interrupt)
+        && git(&["rev-parse", "HEAD"], dir, interrupt).is_ok_and(|head| head == commit)
+        && git(&origin, dir, interrupt).is_ok_and(|origin| origin == url)
 }
 
 /// The commit a checkout is at.
-pub fn head_commit(dir: &Path) -> Result<String, String> {
-    git(&["rev-parse", "HEAD"], dir)
+pub fn head_commit(dir: &Path, interrupt: &Interrupt) -> Result<String, String> {
+    git(&["rev-parse", "HEAD"], dir, interrupt)
 }
 
 /// Whether the work tree at `dir` has no submodule to fetch: it declares none,
 /// or each one is initialised and at the commit the work tree records.
-fn submodules_current(dir: &Path) -> bool {
+fn submodules_current(dir: &Path, interrupt: &Interrupt) -> bool {
     if !dir.join(".gitmodules").is_file() {
         return true;
     }
     // A leading `-` is a submodule that is not initialised, `+` one at another
     // commit and `U` one with merge conflicts.
-    git(&["submodule", "status", "--recursive"], dir)
+    git(&["submodule", "status", "--recursive"], dir, interrupt)
         .is_ok_and(|status| !status.lines().any(|line| line.starts_with(['-', '+', 'U'])))
 }
 
 /// Fetches the submodules of the work tree at `dir`, at the commits it
 /// records. Not shallow: such a commit need not be the tip of a branch.
-fn update_submodules(name: &str, dir: &Path) -> Result<(), String> {
-    if submodules_current(dir) {
+fn update_submodules(name: &str, dir: &Path, interrupt: &Interrupt) -> Result<(), String> {
+    if submodules_current(dir, interrupt) {
         return Ok(());
     }
     let fetch = || {
-        git(&["submodule", "sync", "--recursive"], dir)?;
-        git(&["submodule", "update", "--init", "--recursive"], dir)
+        git(&["submodule", "sync", "--recursive"], dir, interrupt)?;
+        let update = ["submodule", "update", "--init", "--recursive"];
+        git(&update, dir, interrupt)
     };
     fetch()
         .map(drop)
@@ -260,31 +315,39 @@ fn update_submodules(name: &str, dir: &Path) -> Result<(), String> {
 /// that directory, submodules included. A checkout that is already at
 /// `commit`, submodules and all, is left alone and nothing is fetched, so a
 /// locked build works offline.
-pub fn checkout(root: &Path, name: &str, url: &str, commit: &str) -> Result<PathBuf, String> {
+pub fn checkout(
+    root: &Path,
+    name: &str,
+    url: &str,
+    commit: &str,
+    interrupt: &Interrupt,
+) -> Result<PathBuf, String> {
     let located = locate(root, url);
     let url = located.as_str();
     let dir = source_dir(root, name);
-    if is_at(&dir, url, commit) {
-        update_submodules(name, &dir)?;
+    if is_at(&dir, url, commit, interrupt) {
+        update_submodules(name, &dir, interrupt)?;
         return Ok(dir);
     }
-    ensure_clone(&dir, url)?;
-    let has_commit = |dir: &Path| git(&["cat-file", "-e", &format!("{commit}^{{commit}}")], dir);
-    if has_commit(&dir).is_err() && git(&["fetch", "origin", commit], &dir).is_err() {
+    ensure_clone(&dir, url, interrupt)?;
+    let run = |args: &[&str]| git(args, &dir, interrupt);
+    let has_commit = run(&["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok();
+    if !has_commit && run(&["fetch", "origin", commit]).is_err() {
         // Some servers refuse to serve a commit by its hash.
-        git(&["fetch", "--tags", "origin"], &dir)?;
+        run(&["fetch", "--tags", "origin"])?;
     }
-    if git(&["checkout", "--force", commit], &dir).is_err() {
-        git(&["fetch", "--tags", "origin"], &dir)?;
-        git(&["checkout", "--force", commit], &dir)?;
+    if run(&["checkout", "--force", commit]).is_err() {
+        run(&["fetch", "--tags", "origin"])?;
+        run(&["checkout", "--force", commit])?;
     }
-    update_submodules(name, &dir)?;
+    update_submodules(name, &dir, interrupt)?;
     Ok(dir)
 }
 
 /// The commit for dependency `name`. A lock entry for this `git` and `rev` is
 /// used as it is (no network). Otherwise, or with `force`, `rev` is resolved,
 /// the entry is replaced and an info line says so.
+#[allow(clippy::too_many_arguments)]
 pub fn pin(
     lock: &mut Lockfile,
     root: &Path,
@@ -293,6 +356,7 @@ pub fn pin(
     rev: &str,
     force: bool,
     diags: &mut Diagnostics,
+    interrupt: &Interrupt,
 ) -> Result<String, ConfigError> {
     if !force
         && let Some(entry) = lock.entries.get(name)
@@ -301,7 +365,7 @@ pub fn pin(
     {
         return Ok(entry.commit.clone());
     }
-    let commit = resolve_rev(root, name, url, rev)
+    let commit = resolve_rev(root, name, url, rev, interrupt)
         .map_err(|message| ConfigError::at_key(format!("dependency.{name}"), "rev", message))?;
     let short = &commit[..commit.len().min(12)];
     diags.info(format!("pinned {name} {rev} -> {short}"));
@@ -344,6 +408,21 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_checkout_runs_nothing_and_removes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = source_dir(t.path(), "dep");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep"), "mine").unwrap();
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        // A git that was stopped says nothing about the directory, so it must
+        // not be taken for a broken checkout.
+        let url = "https://example.com/dep.git";
+        checkout(t.path(), "dep", url, &"0".repeat(40), &interrupt).unwrap_err();
+        assert!(dir.join("keep").is_file());
+    }
+
+    #[test]
     fn ssh_never_asks_a_question_unless_the_user_chose_their_ssh() {
         assert_eq!(default_ssh_command(|_| false), Some("ssh -o BatchMode=yes"));
         assert_eq!(default_ssh_command(|n| n == "GIT_SSH_COMMAND"), None);
@@ -358,7 +437,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("repo");
         std::fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str]| git(args, &dir).unwrap();
+        let run = |args: &[&str]| git(args, &dir, &Interrupt::new()).unwrap();
         run(&["init", "-q", "."]);
         run(&["config", "user.email", "forge@example.com"]);
         run(&["config", "user.name", "Forge Test"]);
@@ -367,7 +446,7 @@ mod tests {
         let head = run(&["rev-parse", "HEAD"]);
         let url = "https://example.com/dep.git";
         run(&["remote", "add", "origin", url]);
-        assert!(is_at(&dir, url, &head));
+        assert!(is_at(&dir, url, &head, &Interrupt::new()));
 
         // `get-url` would now answer with the rewritten URL.
         run(&[
@@ -376,8 +455,13 @@ mod tests {
             "https://example.com/",
         ]);
         assert_ne!(run(&["remote", "get-url", "origin"]), url);
-        assert!(is_at(&dir, url, &head));
-        assert!(!is_at(&dir, "https://example.com/other.git", &head));
+        assert!(is_at(&dir, url, &head, &Interrupt::new()));
+        assert!(!is_at(
+            &dir,
+            "https://example.com/other.git",
+            &head,
+            &Interrupt::new()
+        ));
     }
 
     #[test]
@@ -388,7 +472,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("repo");
         std::fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str]| git(args, &dir).unwrap();
+        let run = |args: &[&str]| git(args, &dir, &Interrupt::new()).unwrap();
         run(&["init", "-q", "."]);
         run(&["config", "user.email", "forge@example.com"]);
         run(&["config", "user.name", "Forge Test"]);
@@ -397,43 +481,51 @@ mod tests {
         run(&["add", "."]);
         run(&["commit", "-q", "-m", "one"]);
 
-        let clean = work_tree_state(&dir).unwrap();
-        assert_eq!(work_tree_state(&dir).unwrap(), clean);
+        let clean = work_tree_state(&dir, &Interrupt::new()).unwrap();
+        assert_eq!(work_tree_state(&dir, &Interrupt::new()).unwrap(), clean);
 
         std::fs::write(dir.join("a.c"), "two").unwrap();
-        let edited = work_tree_state(&dir).unwrap();
+        let edited = work_tree_state(&dir, &Interrupt::new()).unwrap();
         assert_ne!(edited, clean);
         std::fs::write(dir.join("a.c"), "one").unwrap();
-        assert_eq!(work_tree_state(&dir).unwrap(), clean);
+        assert_eq!(work_tree_state(&dir, &Interrupt::new()).unwrap(), clean);
 
         // The same file edited again is `M` before and after: its content
         // counts.
         std::fs::write(dir.join("a.c"), "two").unwrap();
         std::fs::write(dir.join("a.c"), "three").unwrap();
-        let three = work_tree_state(&dir).unwrap();
+        let three = work_tree_state(&dir, &Interrupt::new()).unwrap();
         assert_ne!(three, edited);
         assert_ne!(three, clean);
         std::fs::write(dir.join("a.c"), "two").unwrap();
-        assert_eq!(work_tree_state(&dir).unwrap(), edited);
+        assert_eq!(work_tree_state(&dir, &Interrupt::new()).unwrap(), edited);
         std::fs::write(dir.join("a.c"), "one").unwrap();
-        assert_eq!(work_tree_state(&dir).unwrap(), clean);
+        assert_eq!(work_tree_state(&dir, &Interrupt::new()).unwrap(), clean);
 
         // An untracked file: its content counts, and removing it restores the
         // clean state.
         std::fs::write(dir.join("new.c"), "a").unwrap();
-        let added = work_tree_state(&dir).unwrap();
+        let added = work_tree_state(&dir, &Interrupt::new()).unwrap();
         assert_ne!(added, clean);
         std::fs::write(dir.join("new.c"), "b").unwrap();
-        assert_ne!(work_tree_state(&dir).unwrap(), added);
+        assert_ne!(work_tree_state(&dir, &Interrupt::new()).unwrap(), added);
         std::fs::remove_file(dir.join("new.c")).unwrap();
-        assert_eq!(work_tree_state(&dir).unwrap(), clean);
+        assert_eq!(work_tree_state(&dir, &Interrupt::new()).unwrap(), clean);
 
         std::fs::create_dir(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/new.c"), "").unwrap();
-        assert_ne!(work_tree_state(&dir).unwrap(), clean, "an untracked file");
+        assert_ne!(
+            work_tree_state(&dir, &Interrupt::new()).unwrap(),
+            clean,
+            "an untracked file"
+        );
         std::fs::remove_file(dir.join("sub/new.c")).unwrap();
         std::fs::remove_file(dir.join("a.c")).unwrap();
-        assert_ne!(work_tree_state(&dir).unwrap(), clean, "a deleted file");
+        assert_ne!(
+            work_tree_state(&dir, &Interrupt::new()).unwrap(),
+            clean,
+            "a deleted file"
+        );
     }
 
     #[test]
@@ -445,9 +537,9 @@ mod tests {
         let outer = t.path().join("project");
         let inner = outer.join("build/deps/dep/source");
         std::fs::create_dir_all(&inner).unwrap();
-        git(&["init", "-q", "."], &outer).unwrap();
+        git(&["init", "-q", "."], &outer, &Interrupt::new()).unwrap();
         // The outer repository's state is not this directory's.
-        assert!(work_tree_state(&inner).is_err());
+        assert!(work_tree_state(&inner, &Interrupt::new()).is_err());
     }
 
     #[test]
@@ -459,14 +551,19 @@ mod tests {
         let outer = t.path().join("project");
         let inner = outer.join("build/deps/dep/source");
         std::fs::create_dir_all(&inner).unwrap();
-        git(&["init", "-q", "."], &outer).unwrap();
+        git(&["init", "-q", "."], &outer, &Interrupt::new()).unwrap();
         // The outer repository is found from inside, as `git` itself would.
         assert_eq!(
-            git(&["rev-parse", "--is-inside-work-tree"], &inner).unwrap(),
+            git(
+                &["rev-parse", "--is-inside-work-tree"],
+                &inner,
+                &Interrupt::new()
+            )
+            .unwrap(),
             "true"
         );
         // A `.git` that git cannot use.
         std::fs::create_dir(inner.join(".git")).unwrap();
-        assert!(!is_work_tree(&inner));
+        assert!(!is_work_tree(&inner, &Interrupt::new()));
     }
 }

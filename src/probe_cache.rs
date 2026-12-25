@@ -21,7 +21,9 @@ use crate::{
     config::vocab::Os,
     database::write_atomic,
     executor::{CommandSpec, Executor, Outcome},
-    fingerprint, platform,
+    fingerprint,
+    interrupt::Interrupt,
+    platform,
     tool_cache::{self, FileStamp, Host, ToolKey, XCODE_SELECT_LINK},
 };
 
@@ -178,6 +180,8 @@ pub(crate) struct ProbeCache {
     path: PathBuf,
     surroundings: Surroundings,
     state: Mutex<State>,
+    /// Once set, no answer is kept: the Ctrl-C may have ended the program.
+    pub(crate) interrupt: Interrupt,
 }
 
 struct State {
@@ -212,6 +216,7 @@ impl ProbeCache {
                 entries: entries.unwrap_or_default(),
                 changed: false,
             }),
+            interrupt: Interrupt::new(),
         }
     }
 
@@ -247,7 +252,9 @@ impl ProbeCache {
             .and_then(|path| FileStamp::of(&path).map(|stamp| (path, stamp)));
         let outcome = exec.run(probe)?;
 
+        // Ctrl-C can end a program with an exit code too (Windows does).
         if outcome.code.is_some()
+            && !self.interrupt.is_set()
             && let Some(before) = before
             && let said = format!("{}\n{}", outcome.stdout, outcome.stderr)
             && let Some(key) = ToolKey::new(&probe.program, &said, &host)
@@ -647,6 +654,22 @@ mod tests {
             assert_eq!(banner.1.load(Ordering::Relaxed), 1, "{text:?}");
             fs::remove_file(f.database()).unwrap();
         }
+    }
+
+    #[test]
+    fn what_a_probe_answers_once_interrupted_is_not_kept() {
+        let f = Fixture::new();
+        tool(&f.bin(), "cl", "tool");
+        let banner = Banner("Version 19.40 for x64", AtomicUsize::new(0));
+        let mut cache = ProbeCache::load(f.database(), f.surroundings());
+        cache.interrupt = Interrupt::new();
+        cache.interrupt.set();
+        // A probe that Ctrl-C ended may look like any other error.
+        compiler_identity(&cache.through(&banner), "cl", &f.root);
+        compiler_identity(&cache.through(&banner), "cl", &f.root);
+        assert_eq!(banner.1.load(Ordering::Relaxed), 2);
+        cache.save();
+        assert!(!f.database().exists());
     }
 
     #[test]

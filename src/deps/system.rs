@@ -581,7 +581,13 @@ pub fn prepare_system_with(
         None => {
             // Each command is written as it is run, with what it printed after it.
             let transcript = RefCell::new(String::new());
+            let interrupt = project.interrupt.clone();
             let logged = |program: &str, args: &[String], env: &Env| {
+                // A tool that Ctrl-C stopped must not send the probe on to
+                // the next command.
+                if interrupt.is_set() {
+                    return Err("interrupted".to_string());
+                }
                 let mut text = transcript.borrow_mut();
                 text.push_str(&command_line(program, args, env));
                 text.push('\n');
@@ -616,7 +622,9 @@ pub fn prepare_system_with(
                     name: &name,
                     start_ms,
                     duration: began.elapsed(),
-                    end: if probed.is_ok() {
+                    end: if interrupt.is_set() {
+                        StepEnd::Interrupted
+                    } else if probed.is_ok() {
                         StepEnd::Ok
                     } else {
                         StepEnd::Failed(None)
@@ -624,6 +632,10 @@ pub fn prepare_system_with(
                     output: &transcript.borrow(),
                 },
             );
+            // What the tools said may be partial: nothing is recorded.
+            if interrupt.is_set() {
+                return Err(ConfigError::Interrupted);
+            }
             match probed {
                 Ok((found, _)) => {
                     let stamps = metadata

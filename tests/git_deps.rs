@@ -18,6 +18,7 @@ use forge_build::{
         lockfile::{LockEntry, Lockfile},
     },
     graph::Graph,
+    interrupt::Interrupt,
     project::Project,
 };
 use tempfile::TempDir;
@@ -316,9 +317,12 @@ fn tag_resolves_to_peeled_commit() {
     assert_ne!(tag_object, up.first, "the fixture tag must be annotated");
     let root = tempfile::tempdir().unwrap();
     let r = root.path();
-    assert_eq!(resolve_rev(r, "dep", &up.url(), "v1").unwrap(), up.first);
     assert_eq!(
-        resolve_rev(r, "dep", &up.url(), "master").unwrap(),
+        resolve_rev(r, "dep", &up.url(), "v1", &Interrupt::new()).unwrap(),
+        up.first
+    );
+    assert_eq!(
+        resolve_rev(r, "dep", &up.url(), "master", &Interrupt::new()).unwrap(),
         up.head()
     );
 }
@@ -332,16 +336,19 @@ fn full_and_short_hashes_resolve() {
     // A full hash needs no network at all: any url works.
     let full = up.first.clone();
     assert_eq!(
-        resolve_rev(r, "dep", "/does/not/exist", &full).unwrap(),
+        resolve_rev(r, "dep", "/does/not/exist", &full, &Interrupt::new()).unwrap(),
         full
     );
     // A short hash is resolved through the dependency's own checkout.
     for len in [7, 9, 12] {
         let short = &full[..len];
-        assert_eq!(resolve_rev(r, "dep", &up.url(), short).unwrap(), full);
+        assert_eq!(
+            resolve_rev(r, "dep", &up.url(), short, &Interrupt::new()).unwrap(),
+            full
+        );
     }
     assert!(r.join("build/deps/dep/source/.git").exists());
-    let e = resolve_rev(r, "dep", &up.url(), "no-such-ref").unwrap_err();
+    let e = resolve_rev(r, "dep", &up.url(), "no-such-ref", &Interrupt::new()).unwrap_err();
     assert!(e.contains("no-such-ref") && e.contains(&up.url()), "{e}");
 }
 
@@ -495,7 +502,7 @@ fn checkout_returns_the_deterministic_directory() {
     need_git!();
     let up = Upstream::new();
     let root = tempfile::tempdir().unwrap();
-    let dir = checkout(root.path(), "dep", &up.url(), &up.first).unwrap();
+    let dir = checkout(root.path(), "dep", &up.url(), &up.first, &Interrupt::new()).unwrap();
     assert_eq!(dir, root.path().join("build/deps/dep/source"));
     assert_eq!(git_in(&dir, &["rev-parse", "HEAD"]), up.first);
     assert!(dir.join("include/dep.h").is_file());

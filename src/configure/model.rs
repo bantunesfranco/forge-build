@@ -19,6 +19,7 @@ use crate::config::{
 use crate::configure::{
     lookup::Alias, merge::Merged, options::ResolvedOption, system_libs::SystemLib,
 };
+use crate::interrupt::Interrupt;
 use crate::run_log::RunLog;
 
 /// What the command line asked for.
@@ -39,6 +40,8 @@ pub struct Invocation {
     /// Where `--verbose` says why a dependency's result was reused or not
     /// (none: nowhere).
     pub verbose: Option<Stream>,
+    /// Stops the dependency steps once set (the default never is).
+    pub interrupt: Interrupt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

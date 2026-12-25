@@ -45,7 +45,7 @@ pub fn cli_main() -> std::process::ExitCode {
             for line in cli::error_report(e.as_ref()) {
                 eprintln!("{line}");
             }
-            std::process::ExitCode::FAILURE
+            std::process::ExitCode::from(cli::failure_code(&interrupt::Interrupt::process()))
         }
     }
 }
