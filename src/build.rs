@@ -21,7 +21,7 @@ use crate::{
     planner::{self, DirtyReason},
     project::Project,
     run_log::{RunLog, TimingKind, TimingResult, TimingRow},
-    tool_cache::file_time,
+    tool_cache::{as_stamped, file_time},
 };
 
 pub struct BuildPlan {
@@ -315,7 +315,8 @@ pub fn db_path(project: &Project) -> PathBuf {
 ///   makes the next build see a mismatch.
 /// * Headers are only known from the depfile, so they are hashed now. A source
 ///   or header modified at or after launch could have been compiled in either
-///   state, so the record is withheld.
+///   state, so the record is withheld. A modification time of whole seconds is
+///   compared with the second of the launch ([`as_stamped`]).
 /// * `launched_at` is a [`file_time`] taken before the command, in nanoseconds
 ///   from the Unix epoch.
 ///
@@ -350,7 +351,8 @@ fn make_record(
             let modified = fs::metadata(root.join(path))
                 .and_then(|m| m.modified())
                 .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-            if nanos_since_epoch(modified) >= launched_at {
+            let modified = nanos_since_epoch(modified);
+            if modified >= as_stamped(launched_at, &[modified]) {
                 return Err(format!("{} changed during the build", path.display()));
             }
         }
@@ -972,11 +974,15 @@ mod tests {
         assert!(missing_program_hint("cl", &denied).is_none());
     }
 
-    /// The record of a compile of `a.c`, which included `h.h`, when the header
-    /// was last written `after` nanoseconds after the launch.
-    fn record_of_a_header_written(after: i64) -> Result<TaskRecord, String> {
+    /// A launch on a whole second.
+    const LAUNCH: Duration = Duration::from_secs(1_700_000_000);
+
+    /// The record of a compile of `a.c`, which included `h.h`, when it was
+    /// launched at `launch` and the header last written `after` nanoseconds
+    /// after that, both times since the epoch.
+    fn record_of_a_header_written(launch: Duration, after: i64) -> Result<TaskRecord, String> {
         let t = tempfile::tempdir().unwrap();
-        let launch = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let launch = SystemTime::UNIX_EPOCH + launch;
         let write = |name: &str, text: &str, time: SystemTime| {
             fs::write(t.path().join(name), text).unwrap();
             let file = fs::File::options()
@@ -1015,9 +1021,22 @@ mod tests {
     #[test]
     fn a_header_written_at_or_after_the_launch_withholds_the_record() {
         for after in [0, 1_000_000_000] {
-            let why = record_of_a_header_written(after).unwrap_err();
+            let why = record_of_a_header_written(LAUNCH, after).unwrap_err();
             assert_eq!(why, "h.h changed during the build", "{after}");
         }
-        record_of_a_header_written(-1_000_000).unwrap();
+        record_of_a_header_written(LAUNCH, -1_000_000).unwrap();
+    }
+
+    /// A filesystem that keeps whole seconds cuts off the rest, so a header
+    /// written after the launch can have a time before it.
+    #[test]
+    fn a_header_stamped_with_the_whole_second_of_the_launch_withholds_the_record() {
+        let launch = LAUNCH + Duration::from_millis(500);
+        let why = record_of_a_header_written(launch, -500_000_000).unwrap_err();
+        assert_eq!(why, "h.h changed during the build");
+        // the second before
+        record_of_a_header_written(launch, -1_500_000_000).unwrap();
+        // a time with a part of a second is taken as it is
+        record_of_a_header_written(launch, -1_000_000).unwrap();
     }
 }

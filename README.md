@@ -832,8 +832,9 @@ Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, 
 - **A new header earlier in the include path that shadows an existing one** is not
   detected. Make and Ninja share this limit.
 - **Coarse file times:** on a filesystem that keeps modification times only to the
-  second or coarser (FAT, HFS+), a header edited just after its compile starts can
-  still be recorded as clean.
+  second (HFS+, ext3), a file written just before a compile starts, within the same
+  second, makes that compile run once more. FAT keeps them to two seconds, and there
+  a header edited just after its compile starts can still be recorded as clean.
 - **Git checkouts under `build/deps` belong to forge:** edits made there can be
   overwritten when the locked commit changes (see Dependencies).
 - **Deferred features** are listed in section 15 of the [manifest specification](docs/manifest-spec.md).

@@ -212,6 +212,19 @@ pub(crate) fn file_time() -> i128 {
     crate::deps::cache::nanos_since_epoch(std::time::SystemTime::now())
 }
 
+/// The time from which on a file with these `stamps` (its modification time,
+/// and whatever other times are compared with it) counts as changed since
+/// `time`, a [`file_time`]. Some filesystems keep whole seconds only and cut
+/// off the rest, so if no stamp has a part of a second, `time` loses its own.
+pub(crate) fn as_stamped(time: i128, stamps: &[i128]) -> i128 {
+    const SECOND: i128 = 1_000_000_000;
+    if stamps.iter().all(|stamp| stamp % SECOND == 0) {
+        time - time.rem_euclid(SECOND)
+    } else {
+        time
+    }
+}
+
 /// Waits until [`file_time`] has passed now, so that what was written before
 /// counts as older than a probe started after.
 #[cfg(test)]
@@ -505,19 +518,12 @@ impl ToolKey {
     /// [`file_time`]: what was read of it may then be of what it was before,
     /// while its stamp is of what it is now.
     pub(crate) fn changed_since(&self, time: i128) -> bool {
-        const SECOND: i128 = 1_000_000_000;
         self.files.iter().any(|(_, stamp)| match stamp {
             FileStamp::Missing => false,
             FileStamp::Present {
                 mtime_ns, ctime_ns, ..
             } => {
-                // some filesystems keep whole seconds only
-                let whole = mtime_ns % SECOND == 0 && ctime_ns % SECOND == 0;
-                let time = if whole {
-                    time - time.rem_euclid(SECOND)
-                } else {
-                    time
-                };
+                let time = as_stamped(time, &[*mtime_ns, *ctime_ns]);
                 *mtime_ns >= time || *ctime_ns >= time
             }
         })
