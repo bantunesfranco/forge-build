@@ -694,6 +694,7 @@ mod tests {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             match &self.0 {
                 Ok((code, out, err)) => Ok(Outcome {
+                    signal: None,
                     code: Some(*code),
                     stdout: out.to_string(),
                     stderr: err.to_string(),

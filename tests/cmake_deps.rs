@@ -662,6 +662,7 @@ impl Executor for Compiler {
             "{spec:?}"
         );
         Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: format!("{} {}\n", spec.program, self.0),
             stderr: String::new(),

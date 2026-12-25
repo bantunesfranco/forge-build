@@ -191,6 +191,7 @@ impl Executor for ListingClang {
         }
         std::fs::write(spec.cwd.join(after("-o").unwrap()), "output")?;
         Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: String::new(),
             stderr: String::new(),

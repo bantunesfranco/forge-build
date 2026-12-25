@@ -140,6 +140,7 @@ impl Entry {
         Outcome {
             // which error a failed probe ended with is not kept: none is read
             code: Some(if self.success { 0 } else { 1 }),
+            signal: None, // no answer of a killed program is kept
             stdout: self.stdout.clone(),
             stderr: self.stderr.clone(),
         }
@@ -251,6 +252,9 @@ impl ProbeCache {
         let before = tool_cache::resolve(&probe.program, &host)
             .and_then(|path| FileStamp::of(&path).map(|stamp| (path, stamp)));
         let outcome = exec.run(probe)?;
+        if outcome.ended_by_ctrl_c() {
+            self.interrupt.set();
+        }
 
         // Ctrl-C can end a program with an exit code too (Windows does).
         if outcome.code.is_some()
@@ -433,6 +437,7 @@ mod tests {
                 Some(args[i + 1].clone())
             };
             let mut outcome = Outcome {
+                signal: None,
                 code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
@@ -626,6 +631,7 @@ mod tests {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             self.1.fetch_add(1, Ordering::Relaxed);
             Ok(Outcome {
+                signal: None,
                 code: Some(2),
                 stdout: String::new(),
                 stderr: self.0.into(),
@@ -670,6 +676,28 @@ mod tests {
         assert_eq!(banner.1.load(Ordering::Relaxed), 2);
         cache.save();
         assert!(!f.database().exists());
+    }
+
+    /// A probe that `SIGINT` ended.
+    struct Cut;
+    impl Executor for Cut {
+        fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
+            Ok(Outcome {
+                code: None,
+                signal: Some(2),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_probe_that_ctrl_c_ended_sets_the_flag() {
+        let f = Fixture::new();
+        let mut cache = ProbeCache::load(f.database(), f.surroundings());
+        cache.interrupt = Interrupt::new();
+        compiler_identity(&cache.through(&Cut), "cl", &f.root);
+        assert!(cache.interrupt.is_set());
     }
 
     #[test]
@@ -858,6 +886,7 @@ mod tests {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(Outcome {
+                signal: None,
                 code: None,
                 stdout: "clang version 17".into(),
                 stderr: String::new(),

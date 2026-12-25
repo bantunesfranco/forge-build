@@ -25,9 +25,9 @@ use crate::{
         command_line, git, record_cached, record_step,
         system::{shell_words, split_tokens, to_prepared},
     },
-    executor::path_arg,
+    executor::{exit_signal, path_arg},
     flags::{archiver, cmake_build_type, position_independent, profile_args},
-    interrupt::Interrupt,
+    interrupt::{Interrupt, ended_by_ctrl_c},
     lang::Lang,
     platform::Toolchains,
     run_log::{RunLog, TimingKind},
@@ -136,14 +136,17 @@ pub struct GeneratorEnv {
 }
 
 impl GeneratorEnv {
-    fn probe() -> GeneratorEnv {
+    fn probe(interrupt: &Interrupt) -> GeneratorEnv {
         GeneratorEnv {
             env_set: std::env::var_os("CMAKE_GENERATOR").is_some_and(|v| !v.is_empty()),
             ninja: Command::new("ninja")
                 .arg("--version")
                 .stdin(Stdio::null())
                 .output()
-                .is_ok_and(|o| o.status.success()),
+                .is_ok_and(|o| {
+                    interrupt.note_exit(o.status);
+                    o.status.success()
+                }),
             windows_host: cfg!(windows),
         }
     }
@@ -490,7 +493,7 @@ fn parse_cmake_version(text: &str) -> Option<(u32, u32)> {
 }
 
 /// The version of the `cmake` on `PATH`, read once.
-fn cmake_version() -> Option<(u32, u32)> {
+fn cmake_version(interrupt: &Interrupt) -> Option<(u32, u32)> {
     static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     *VERSION.get_or_init(|| {
         let out = Command::new("cmake")
@@ -498,6 +501,7 @@ fn cmake_version() -> Option<(u32, u32)> {
             .stdin(Stdio::null())
             .output()
             .ok()?;
+        interrupt.note_exit(out.status);
         parse_cmake_version(&String::from_utf8_lossy(&out.stdout))
     })
 }
@@ -656,6 +660,8 @@ fn write_if_changed(file: &Path, text: &str) -> std::io::Result<()> {
 struct CmakeRun {
     /// `None` if a signal ended it.
     code: Option<i32>,
+    /// That signal (Unix).
+    signal: Option<i32>,
     stdout: String,
     stderr: String,
 }
@@ -673,6 +679,7 @@ fn run_cmake(args: &[String]) -> Result<CmakeRun, String> {
         .map_err(|e| format!("cannot run cmake: {e} (is CMake installed and on PATH?)"))?;
     Ok(CmakeRun {
         code: out.status.code(),
+        signal: exit_signal(out.status),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
@@ -760,6 +767,12 @@ fn cmake_step_with(
     let began = Instant::now();
     let ran = run(args);
     let duration = began.elapsed();
+    // cmake can report the Ctrl-C before forge's handler has run.
+    if let Ok(run) = &ran
+        && ended_by_ctrl_c(run.code, run.signal)
+    {
+        interrupt.set();
+    }
     let (end, output, error) = match &ran {
         Err(message) => (
             StepEnd::Failed(None),
@@ -881,7 +894,7 @@ pub fn build_cmake(
     let build_type = cmake_build_type(&c.profile, &c.profile_scalars);
     let compilers = (compiler != Compiler::Msvc).then_some((&*toolchains.c, &*toolchains.cxx));
     let runtime = cmake_runtime(compiler, c.platform.os, build_type);
-    let env = GeneratorEnv::probe();
+    let env = GeneratorEnv::probe(interrupt);
     let mut tool_args = generator_args(&u.name, compiler, env)?;
     let ar = archiver(
         compiler,
@@ -894,7 +907,7 @@ pub fn build_cmake(
         &u.name,
         &dep.expose,
         &dep.cmake_options,
-        cmake_version(),
+        cmake_version(interrupt),
         diags,
     );
     if let Some(script) = &probe {
@@ -1145,7 +1158,9 @@ fn read_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{configure::system_libs::SystemLib, run_log::RunHeader};
+    use crate::{
+        configure::system_libs::SystemLib, interrupt::STATUS_CONTROL_C_EXIT, run_log::RunHeader,
+    };
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -1192,6 +1207,7 @@ mod tests {
                 interrupt.set();
                 Ok(CmakeRun {
                     code,
+                    signal: None,
                     stdout: "half way\n".into(),
                     stderr: String::new(),
                 })
@@ -1215,6 +1231,43 @@ mod tests {
         let log = RunLog::disabled();
         let kind = TimingKind::CmakeConfigure;
         cmake_step_with(kind, "glfw", &args, &log, &interrupt, run).unwrap_err();
+    }
+
+    #[test]
+    fn a_cmake_that_ctrl_c_ended_is_not_a_failed_step() {
+        let args = ["--build".to_string(), "/b".to_string()];
+        for (code, signal) in [(None, Some(2)), (Some(STATUS_CONTROL_C_EXIT), None)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let log = RunLog::start(tmp.path(), RunHeader::new("forge build", "debug", "x"));
+            // nothing has set the flag yet
+            let interrupt = Interrupt::new();
+            let run = |_: &[String]| {
+                Ok(CmakeRun {
+                    code,
+                    signal,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            };
+            let kind = TimingKind::CmakeBuild;
+            cmake_step_with(kind, "glfw", &args, &log, &interrupt, run).unwrap_err();
+            assert!(interrupt.is_set(), "{code:?} {signal:?}");
+            let build = std::fs::read_to_string(log.build_log_path().unwrap()).unwrap();
+            assert!(!build.contains("FAILED"), "{build}");
+            assert_eq!(log.failed_step_log(), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_signal_that_ended_cmake_is_reported() {
+        if cmake_version(&Interrupt::new()).is_none() {
+            eprintln!("skipped: cmake is not installed");
+            return;
+        }
+        let args = ["-E", "env", "sh", "-c", "kill -KILL $PPID"].map(String::from);
+        let run = run_cmake(&args).unwrap();
+        assert_eq!((run.code, run.signal), (None, Some(9)));
     }
 
     #[test]
@@ -1795,6 +1848,7 @@ mod tests {
     fn ran(code: Option<i32>, stdout: &str, stderr: &str) -> CmakeRun {
         CmakeRun {
             code,
+            signal: None,
             stdout: stdout.into(),
             stderr: stderr.into(),
         }

@@ -270,11 +270,13 @@ fn is_llvm_lib(archiver: &str) -> bool {
 fn copy_file(from: &Path, to: &Path) -> io::Result<Outcome> {
     match fs::copy(from, to) {
         Ok(_) => Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
         }),
         Err(e) => Ok(Outcome {
+            signal: None,
             code: Some(1),
             stdout: String::new(),
             stderr: format!("cannot copy {} to {}: {e}\n", from.display(), to.display()),
@@ -691,6 +693,10 @@ pub fn build_logged(
             let task = &graph.tasks[id];
             let out = task.outputs[0].display();
             let launch = launched.remove(&id).expect("launched task has a snapshot");
+            // A compiler can report the Ctrl-C before forge's handler has run.
+            if matches!(&result, Ok(o) if o.ended_by_ctrl_c()) {
+                interrupt.set();
+            }
             // What did not succeed once Ctrl-C was pressed was stopped by it.
             let stopped = interrupt.is_set() && !matches!(&result, Ok(o) if o.success());
             let (status, timed) = if stopped {

@@ -79,6 +79,8 @@ fn git_bytes(
     let out = command
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
+    // git can report the Ctrl-C before forge's handler has run.
+    interrupt.note_exit(out.status);
     if interrupt.is_set() {
         return interrupted();
     }
@@ -420,6 +422,21 @@ mod tests {
         let url = "https://example.com/dep.git";
         checkout(t.path(), "dep", url, &"0".repeat(40), &interrupt).unwrap_err();
         assert!(dir.join("keep").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_that_sigint_ends_sets_the_flag() {
+        // A shell cannot send a signal that this process was started ignoring.
+        if !have_git() || crate::interrupt::sigint_is_ignored() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let interrupt = Interrupt::new();
+        // the alias's shell kills the git that started it
+        let args = ["-c", "alias.cut=!kill -INT $PPID", "cut"];
+        git(&args, t.path(), &interrupt).unwrap_err();
+        assert!(interrupt.is_set());
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub struct VersionStub;
 impl Executor for VersionStub {
     fn run(&self, _spec: &CommandSpec) -> io::Result<Outcome> {
         Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: "clang version 17.0.0\n".to_string(),
             stderr: String::new(),

@@ -268,6 +268,7 @@ mod tests {
     impl Executor for Version {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             Ok(Outcome {
+                signal: None,
                 code: Some(0),
                 stdout: self.0.into(),
                 stderr: String::new(),
@@ -293,6 +294,7 @@ mod tests {
     impl Executor for Banner {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             Ok(Outcome {
+                signal: None,
                 code: Some(2),
                 stdout: String::new(),
                 stderr: self.0.into(),

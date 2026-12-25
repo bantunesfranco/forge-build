@@ -64,6 +64,7 @@ fn arg_after<'a>(args: &'a [String], flag: &str) -> &'a str {
 
 fn done(stdout: &str, stderr: &str) -> io::Result<Outcome> {
     Ok(Outcome {
+        signal: None,
         code: Some(0),
         stdout: stdout.to_string(),
         stderr: stderr.to_string(),
@@ -91,6 +92,7 @@ impl Executor for Fake {
                 Compile::Ok(o, e) => (o, e),
                 Compile::Exit(code, err) => {
                     return Ok(Outcome {
+                        signal: None,
                         code: Some(code),
                         stdout: String::new(),
                         stderr: err.to_string(),
@@ -98,6 +100,7 @@ impl Executor for Fake {
                 }
                 Compile::Killed => {
                     return Ok(Outcome {
+                        signal: None,
                         code: None,
                         stdout: String::new(),
                         stderr: String::new(),

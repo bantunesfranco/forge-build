@@ -1,8 +1,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
 };
+
+use crate::interrupt::ended_by_ctrl_c;
 
 /// Formats filesystem paths for native command-line tools. `canonicalize`
 /// returns Windows verbatim paths (`\\?\C:\...`), which many tools don't
@@ -42,7 +44,8 @@ impl CommandSpec {
 
 #[derive(Debug, Clone)]
 pub struct Outcome {
-    pub code: Option<i32>, // None = killed by a signal
+    pub code: Option<i32>,   // None = killed by a signal
+    pub signal: Option<i32>, // the signal that killed it (Unix only)
     pub stdout: String,
     pub stderr: String,
 }
@@ -50,6 +53,25 @@ pub struct Outcome {
 impl Outcome {
     pub fn success(&self) -> bool {
         self.code == Some(0)
+    }
+
+    /// Whether Ctrl-C ended the program.
+    pub fn ended_by_ctrl_c(&self) -> bool {
+        ended_by_ctrl_c(self.code, self.signal)
+    }
+}
+
+/// The signal that ended a process (`None` on Windows, or if it exited).
+pub(crate) fn exit_signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(windows)]
+    {
+        let _ = status;
+        None
     }
 }
 
@@ -68,6 +90,7 @@ impl Executor for ProcessExecutor {
             .output()?;
         Ok(Outcome {
             code: out.status.code(),
+            signal: exit_signal(out.status),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
@@ -113,6 +136,18 @@ mod tests {
             ]))
             .unwrap();
         assert_eq!(out.stdout.trim(), "two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_signal_that_ended_a_process_is_reported() {
+        let mut s = spec(&[]);
+        s.args = vec!["-c".into(), "kill -KILL $$".into()];
+        let out = ProcessExecutor.run(&s).unwrap();
+        assert_eq!((out.code, out.signal), (None, Some(9)));
+        s.args = vec!["-c".into(), "exit 3".into()];
+        let out = ProcessExecutor.run(&s).unwrap();
+        assert_eq!((out.code, out.signal), (Some(3), None));
     }
 
     #[test]

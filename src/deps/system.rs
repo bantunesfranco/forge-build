@@ -25,6 +25,7 @@ use crate::{
         command_line, record_cached, record_step,
     },
     executor::path_arg,
+    interrupt::Interrupt,
     platform::gnu_triple,
     project::Project,
     run_log::TimingKind,
@@ -390,6 +391,7 @@ fn run_process(
     args: &[String],
     env: &Env,
     log: &mut String,
+    interrupt: &Interrupt,
 ) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
@@ -406,6 +408,7 @@ fn run_process(
             log.push_str(&format!("{message}\n"));
             message
         })?;
+    interrupt.note_exit(out.status);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     for part in [&stdout, &stderr] {
@@ -539,8 +542,9 @@ pub fn prepare_system(
     unit: usize,
     cache: &mut DepCache,
 ) -> Result<Prepared, ConfigError> {
+    let interrupt = project.interrupt.clone();
     let host = Host {
-        run: &run_process,
+        run: &|program, args, env, log| run_process(program, args, env, log, &interrupt),
         var: &|key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()),
         program: &find_program,
     };
@@ -934,12 +938,26 @@ mod tests {
     #[test]
     fn a_program_that_cannot_run_says_so_in_the_log_and_the_error() {
         let mut log = String::new();
-        let e = run_process("forge-no-such-program-xyz", &[], &[], &mut log).unwrap_err();
+        let quiet = Interrupt::new();
+        let e = run_process("forge-no-such-program-xyz", &[], &[], &mut log, &quiet).unwrap_err();
         assert_eq!(
             e,
             "forge-no-such-program-xyz is not installed or not on PATH"
         );
         assert_eq!(log, format!("{e}\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_command_that_sigint_ends_sets_the_flag() {
+        // A shell cannot send a signal that this process was started ignoring.
+        if crate::interrupt::sigint_is_ignored() {
+            return;
+        }
+        let interrupt = Interrupt::new();
+        let args = ["-c".to_string(), "kill -INT $$".to_string()];
+        run_process("sh", &args, &[], &mut String::new(), &interrupt).unwrap_err();
+        assert!(interrupt.is_set());
     }
 
     #[test]

@@ -22,7 +22,7 @@ use forge_build::{
     deps::{Phase, prepare_all},
     executor::{CommandSpec, Executor, Outcome},
     graph::{Graph, TaskKind},
-    interrupt::Interrupt,
+    interrupt::{Interrupt, STATUS_CONTROL_C_EXIT},
     project::Project,
     run_log::{RunHeader, RunLog},
 };
@@ -49,6 +49,9 @@ struct Fake {
     press: Option<(&'static str, Interrupt, End)>,
     /// The compile of this source fails on its own.
     broken: Option<&'static str>,
+    /// The compile of this source ends with this code and signal, and no one
+    /// has set the flag.
+    dies: Option<(&'static str, Option<i32>, Option<i32>)>,
     /// Before pressing, waits until this file says a task has failed.
     wait_for_failure_in: Option<PathBuf>,
     /// The sources compiled, in launch order.
@@ -62,6 +65,7 @@ fn arg_after<'a>(args: &'a [String], flag: &str) -> &'a str {
 
 fn outcome(code: Option<i32>, stderr: &str) -> io::Result<Outcome> {
     Ok(Outcome {
+        signal: None,
         code,
         stdout: String::new(),
         stderr: stderr.to_string(),
@@ -82,6 +86,14 @@ impl Executor for Fake {
         self.compiled.lock().unwrap().push(source.to_string());
         if self.broken == Some(source) {
             return outcome(Some(1), &format!("{source}: error: broken\n"));
+        }
+        if let Some((at, code, signal)) = self.dies
+            && at == source
+        {
+            return Ok(Outcome {
+                signal,
+                ..outcome(code, &format!("{source}: error: died\n"))?
+            });
         }
         let mut end = End::Ok;
         if let Some((at, interrupt, how)) = &self.press
@@ -301,6 +313,42 @@ fn an_interrupted_build_says_how_much_it_kept() {
         error.to_string(),
         "Build interrupted: kept 912 finished task(s)"
     );
+}
+
+#[test]
+fn a_compile_that_ctrl_c_ended_interrupts_the_build_even_before_the_handler_did() {
+    // by `SIGINT` (Unix), or with the Windows exit code
+    for (code, signal) in [(None, Some(2)), (Some(STATUS_CONTROL_C_EXIT), None)] {
+        let s = Setup::new();
+        let [first, second, _] = s.order();
+        let interrupt = Interrupt::new();
+        let exec = Fake {
+            dies: Some((second, code, signal)),
+            ..Fake::default()
+        };
+        let log = s.log();
+        let result = s.build_with(&exec, 1, &log, &interrupt);
+        assert_eq!(interrupted(result), (1, 3, 0), "{code:?} {signal:?}");
+        assert!(interrupt.is_set());
+        assert_eq!(*exec.compiled.lock().unwrap(), [first, second]);
+        assert_eq!(s.recorded(), objects(&[first]));
+        let build = fs::read_to_string(log.build_log_path().unwrap()).unwrap();
+        assert!(!build.contains("FAILED"), "{build}");
+    }
+}
+
+#[test]
+fn a_compile_that_another_signal_ended_is_a_failure() {
+    let s = Setup::new();
+    let [_, second, _] = s.order();
+    let interrupt = Interrupt::new();
+    let exec = Fake {
+        dies: Some((second, None, Some(11))),
+        ..Fake::default()
+    };
+    let e = s.build(&exec, &interrupt).unwrap_err();
+    assert!(matches!(e, BuildError::Failed { count: 1 }), "{e}");
+    assert!(!interrupt.is_set());
 }
 
 /// Set for the child of the test below only.

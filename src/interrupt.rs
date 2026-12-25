@@ -9,6 +9,7 @@
 
 use std::{
     io,
+    process::ExitStatus,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -18,12 +19,39 @@ use std::{
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
 
+use crate::executor::exit_signal;
+
 /// The exit code of an interrupted forge: what shells report for `SIGINT`.
 pub const EXIT_CODE: i32 = 130;
+
+/// The exit code Windows gives a process that Ctrl-C ended.
+pub const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013A_u32 as i32;
+
+/// The number of `SIGINT`, the same on every Unix.
+const SIGINT: i32 = 2;
+
+/// Whether a process that ended with exit `code`, or (Unix) by `signal`, was
+/// stopped by Ctrl-C.
+pub fn ended_by_ctrl_c(code: Option<i32>, signal: Option<i32>) -> bool {
+    signal == Some(SIGINT) || code == Some(STATUS_CONTROL_C_EXIT)
+}
+
+/// For tests that need a child to die of `SIGINT`: children inherit an ignore.
+#[cfg(all(test, unix))]
+pub(crate) fn sigint_is_ignored() -> bool {
+    // SAFETY: the struct is integers, a signal set and an optional pointer,
+    // for all of which zero is valid; no new action is passed.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: `current` is ours to write.
+    let rc = unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) };
+    rc == 0 && current.sa_sigaction == libc::SIG_IGN
+}
 
 /// What the presses of one flag have come to.
 #[derive(Debug)]
 struct State {
+    interrupted: AtomicBool,
+    /// Whether there was a press: [`Interrupt::set`] does not count as one.
     pressed: AtomicBool,
     /// How many [`PassThrough`] guards are alive.
     pass_through: AtomicUsize,
@@ -32,6 +60,7 @@ struct State {
 impl State {
     const fn new() -> State {
         State {
+            interrupted: AtomicBool::new(false),
             pressed: AtomicBool::new(false),
             pass_through: AtomicUsize::new(0),
         }
@@ -39,8 +68,10 @@ impl State {
 
     fn press(&self) -> Press {
         if self.pass_through.load(Ordering::SeqCst) > 0 {
-            Press::Ignored
-        } else if self.pressed.swap(true, Ordering::SeqCst) {
+            return Press::Ignored;
+        }
+        self.interrupted.store(true, Ordering::SeqCst);
+        if self.pressed.swap(true, Ordering::SeqCst) {
             Press::Second
         } else {
             Press::First
@@ -92,12 +123,21 @@ impl Interrupt {
 
     /// Whether forge has been interrupted.
     pub fn is_set(&self) -> bool {
-        self.state().pressed.load(Ordering::SeqCst)
+        self.state().interrupted.load(Ordering::SeqCst)
     }
 
-    /// Sets the flag, also while passing through.
+    /// Sets the flag, also while passing through. This is not a press: the
+    /// next Ctrl-C is still the first. A child can report a Ctrl-C before the
+    /// handler has run for it, and that run must not end forge.
     pub fn set(&self) {
-        self.state().pressed.store(true, Ordering::SeqCst);
+        self.state().interrupted.store(true, Ordering::SeqCst);
+    }
+
+    /// Sets the flag if `status` is that of a process that Ctrl-C ended.
+    pub(crate) fn note_exit(&self, status: ExitStatus) {
+        if ended_by_ctrl_c(status.code(), exit_signal(status)) {
+            self.set();
+        }
     }
 
     /// What one Ctrl-C does to the flag; the handler calls this. It never
@@ -338,6 +378,36 @@ mod tests {
         assert_eq!(interrupt.press(), Press::Second);
         assert_eq!(interrupt.press(), Press::Second);
         assert!(interrupt.is_set());
+    }
+
+    #[test]
+    fn a_process_that_ctrl_c_ended_is_told_by_its_signal_or_its_code() {
+        assert_eq!(STATUS_CONTROL_C_EXIT, -1_073_741_510);
+        // Unix: `SIGINT`. Windows: the exit code.
+        assert!(ended_by_ctrl_c(None, Some(2)));
+        assert!(ended_by_ctrl_c(Some(STATUS_CONTROL_C_EXIT), None));
+        // Any other way to end is the program's own failure.
+        for (code, signal) in [
+            (Some(0), None),
+            (Some(1), None),
+            (Some(130), None),
+            (None, Some(9)),
+            (None, Some(11)),
+            (None, Some(15)),
+            (None, None),
+        ] {
+            assert!(!ended_by_ctrl_c(code, signal), "{code:?} {signal:?}");
+        }
+    }
+
+    /// The loops set the flag when a child reports a Ctrl-C before the handler
+    /// has run for it; that run of the handler must not end forge.
+    #[test]
+    fn setting_the_flag_is_not_a_press() {
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        assert_eq!(interrupt.press(), Press::First);
+        assert_eq!(interrupt.press(), Press::Second);
     }
 
     #[test]

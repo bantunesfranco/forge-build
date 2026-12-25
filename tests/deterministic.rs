@@ -27,6 +27,7 @@ struct Version(&'static str);
 impl Executor for Version {
     fn run(&self, _spec: &CommandSpec) -> io::Result<Outcome> {
         Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: format!("{}\n", self.0),
             stderr: String::new(),

@@ -1062,6 +1062,7 @@ mod tests {
     impl Executor for Clang {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             Ok(Outcome {
+                signal: None,
                 code: Some(0),
                 stdout: "clang version 17.0.0\n".into(),
                 stderr: String::new(),
@@ -1731,6 +1732,7 @@ cxx = \"my-c++\"
             };
             let ok = |stdout: &str| {
                 Ok(Outcome {
+                    signal: None,
                     code: Some(0),
                     stdout: stdout.to_string(),
                     stderr: String::new(),
@@ -1742,6 +1744,7 @@ cxx = \"my-c++\"
             if let Some(source) = after("-c") {
                 if self.fail == Some(source.as_str()) {
                     return Ok(Outcome {
+                        signal: None,
                         code: Some(1),
                         stdout: String::new(),
                         stderr: format!("{source}: error: boom\n"),

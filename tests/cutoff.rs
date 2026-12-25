@@ -97,6 +97,7 @@ impl Executor for Fake {
     fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
         let ok = |stdout: &str| {
             Ok(Outcome {
+                signal: None,
                 code: Some(0),
                 stdout: stdout.to_string(),
                 stderr: String::new(),
@@ -119,6 +120,7 @@ impl Executor for Fake {
             if self.failing.lock().unwrap().contains(source) {
                 self.log.lock().unwrap().push(format!("compile {source}"));
                 return Ok(Outcome {
+                    signal: None,
                     code: Some(1),
                     stdout: String::new(),
                     stderr: format!("{source}: error: fake syntax error\n"),
