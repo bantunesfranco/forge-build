@@ -4,6 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
     deps::lockfile::{LockEntry, Lockfile},
     executor::path_arg,
     interrupt::Interrupt,
+    run_log::run_dir_stamp,
 };
 
 /// Where the checkout of dependency `name` lives, relative to the project root.
@@ -232,27 +234,70 @@ fn discard_unfinished(dir: &Path) -> Result<(), String> {
 
 /// forge 0.3.0 marked no checkout, so one with neither mark can be one that a
 /// stopped clone or checkout left half written, which its `HEAD` alone does not
-/// show. Such a checkout is looked at once: it is kept if it is at `commit`
-/// with nothing changed, and removed to be cloned again otherwise.
-fn verify_unmarked(dir: &Path, commit: &str, interrupt: &Interrupt) -> Result<(), String> {
-    if !dir.exists() || verified_marker(dir).exists() {
-        return Ok(());
+/// show. Such a checkout is looked at once, and kept if it is at `commit` with
+/// nothing changed. Otherwise it may hold edits made by hand, so it is not
+/// removed but moved aside, to be cloned again: the warning that says so is
+/// returned.
+fn verify_unmarked(
+    root: &Path,
+    name: &str,
+    commit: &str,
+    interrupt: &Interrupt,
+) -> Result<Option<String>, String> {
+    let dir = source_dir(root, name);
+    if !dir.exists() || verified_marker(&dir).exists() {
+        return Ok(None);
     }
-    let ceiling = ceiling(dir);
-    let run = |args: &[&str]| git_with(args, dir, &ceiling, interrupt);
-    let sound = dir.join(".git").exists()
-        && run(&["rev-parse", "HEAD"]).is_ok_and(|head| head.eq_ignore_ascii_case(commit))
-        && run(&["status", "--porcelain", "--ignore-submodules=none"])
-            .is_ok_and(|status| status.is_empty());
+    // Without a git to ask, nothing says that the checkout is unsound.
+    git(&["--version"], root, interrupt)?;
+    let ceiling = ceiling(&dir);
+    let run = |args: &[&str]| git_with(args, &dir, &ceiling, interrupt);
+    let unreadable = "git cannot read it";
+    let unsound = match dir
+        .join(".git")
+        .exists()
+        .then(|| run(&["rev-parse", "HEAD"]))
+    {
+        Some(Ok(head)) if !head.eq_ignore_ascii_case(commit) => Some("it is at the wrong commit"),
+        Some(Ok(_)) => match run(&["status", "--porcelain", "--ignore-submodules=none"]) {
+            Ok(status) if status.is_empty() => None,
+            Ok(_) => Some("it has uncommitted changes"),
+            Err(_) => Some(unreadable),
+        },
+        _ => Some(unreadable),
+    };
     // A git that was stopped says nothing about the checkout.
     if interrupt.is_set() {
-        return Err(format!("interrupted before checking {}", path_arg(dir)));
+        return Err(format!("interrupted before checking {}", path_arg(&dir)));
     }
-    if sound {
-        mark(&verified_marker(dir))
-    } else {
-        remove(dir)
-    }
+    let Some(why) = unsound else {
+        mark(&verified_marker(&dir))?;
+        return Ok(None);
+    };
+    let deps = root.join(DEPS_DIR);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let stamp = run_dir_stamp(now.map_or(0, |since| since.as_secs()));
+    let backup = backup_name(&deps, name, &stamp);
+    std::fs::rename(&dir, deps.join(&backup)).map_err(|e| {
+        format!(
+            "cannot move {} to {}: {e}",
+            path_arg(&dir),
+            path_arg(&deps.join(&backup))
+        )
+    })?;
+    Ok(Some(format!(
+        "dependency `{name}`: moved its checkout to {DEPS_DIR}/{backup}, because {why}; cloning again"
+    )))
+}
+
+/// The name in `deps` for a checkout of `name` that is moved aside at `stamp`,
+/// one that nothing has yet.
+fn backup_name(deps: &Path, name: &str, stamp: &str) -> String {
+    let base = format!("{name}.old-{stamp}");
+    std::iter::once(base.clone())
+        .chain((1..).map(|n| format!("{base}-{n}")))
+        .find(|candidate| deps.join(candidate).symlink_metadata().is_err())
+        .expect("some number is free")
 }
 
 /// Removes the file or directory at `path`, if there is one.
@@ -402,7 +447,8 @@ fn update_submodules(name: &str, dir: &Path, interrupt: &Interrupt) -> Result<()
 /// Checks out `commit` of `url` into `build/deps/<name>/source` and returns
 /// that directory, submodules included. A checkout that is already at
 /// `commit`, submodules and all, is left alone and nothing is fetched, so a
-/// locked build works offline.
+/// locked build works offline. A checkout that forge 0.3.0 left, and that is
+/// not as it should be, is moved aside first, with a warning on stderr.
 pub fn checkout(
     root: &Path,
     name: &str,
@@ -414,7 +460,10 @@ pub fn checkout(
     let url = located.as_str();
     let dir = source_dir(root, name);
     discard_unfinished(&dir)?;
-    verify_unmarked(&dir, commit, interrupt)?;
+    if let Some(warning) = verify_unmarked(root, name, commit, interrupt)? {
+        // Said at once: the clone can fail, which loses the load's diagnostics.
+        eprintln!("warning: {warning}");
+    }
     if is_at(&dir, url, commit, interrupt) {
         update_submodules(name, &dir, interrupt)?;
         return Ok(dir);
@@ -684,8 +733,22 @@ mod tests {
         );
     }
 
+    /// The checkouts of `dep` that were moved aside, by name.
+    fn set_aside(root: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(root.join(DEPS_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("dep.old-")
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
     #[test]
-    fn a_checkout_without_a_mark_at_another_commit_is_cloned_again() {
+    fn a_checkout_without_a_mark_at_another_commit_is_set_aside_and_cloned_again() {
         if !have_git() {
             return;
         }
@@ -696,25 +759,56 @@ mod tests {
         assert!(!dir.join(".git/kept").exists());
         assert_eq!(read(dir.join("b")), "two");
         assert!(dir.with_extension("verified").exists());
+        let [backup] = &set_aside(t.path())[..] else {
+            panic!("{:?}", set_aside(t.path()));
+        };
+        assert!(backup.join(".git/kept").exists());
+        assert_eq!(read(backup.join("b")), "one");
     }
 
     #[test]
-    fn a_checkout_without_a_mark_with_a_changed_tree_is_cloned_again() {
+    fn a_checkout_without_a_mark_with_a_changed_tree_is_set_aside_with_its_edits() {
         if !have_git() {
             return;
         }
         let t = tempfile::tempdir().unwrap();
         let (url, dir, _, two) = unmarked(t.path());
-        // what a stopped checkout leaves: `HEAD` is right and a file is missing
+        // an edit by hand, and what a stopped checkout leaves: a missing file
+        std::fs::write(dir.join("a"), "mine").unwrap();
         std::fs::remove_file(dir.join("b")).unwrap();
         checkout(t.path(), "dep", &url, &two, &Interrupt::new()).unwrap();
         assert!(!dir.join(".git/kept").exists());
-        assert_eq!(read(dir.join("b")), "two");
+        assert_eq!(
+            (read(dir.join("a")), read(dir.join("b"))),
+            ("two".into(), "two".into())
+        );
+        let first = set_aside(t.path());
+        let [backup] = &first[..] else {
+            panic!("{first:?}");
+        };
+        assert_eq!(read(backup.join("a")), "mine");
+        assert!(backup.join(".git/kept").exists());
 
+        // a new file counts too, and no backup takes the place of another
         std::fs::remove_file(dir.with_extension("verified")).unwrap();
-        std::fs::write(dir.join("half"), "").unwrap();
+        std::fs::write(dir.join("new"), "also mine").unwrap();
         checkout(t.path(), "dep", &url, &two, &Interrupt::new()).unwrap();
-        assert!(!dir.join("half").exists());
+        assert!(!dir.join("new").exists());
+        let both = set_aside(t.path());
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both.iter().any(|backup| backup.join("new").exists()));
+        assert_eq!(read(backup.join("a")), "mine");
+    }
+
+    #[test]
+    fn a_backup_takes_a_name_that_nothing_has() {
+        let t = tempfile::tempdir().unwrap();
+        let next = || backup_name(t.path(), "dep", "20261225T101010Z");
+        for expected in ["", "-1", "-2"] {
+            let name = next();
+            assert_eq!(name, format!("dep.old-20261225T101010Z{expected}"));
+            std::fs::create_dir(t.path().join(name)).unwrap();
+        }
     }
 
     #[test]
