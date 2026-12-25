@@ -490,9 +490,9 @@ pub fn build(
 ///
 /// Once `interrupt` is set no task starts, and the running ones are waited
 /// for. A task that still succeeds is recorded like any other. One that fails
-/// was stopped by the Ctrl-C: it is not recorded, printed or counted as a
-/// failure. What was recorded is saved and the result is
-/// [`BuildError::Interrupted`].
+/// with the flag set as it ends was stopped by the Ctrl-C: it is not recorded,
+/// printed or counted as a failure. What was recorded is saved and the result
+/// is [`BuildError::Interrupted`].
 pub fn build_logged(
     project: &Project,
     graph: &Graph,
@@ -550,7 +550,9 @@ pub fn build_logged(
     let mut kept = 0usize;
     let mut db_changed = adopted;
     let mut any_ran = false;
-    let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration)>();
+    // With the result, how long the task took and whether forge had been
+    // interrupted when it ended.
+    let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration, bool)>();
 
     thread::scope(|s| {
         loop {
@@ -680,7 +682,15 @@ pub fn build_logged(
                             None => exec.run(&spec),
                         }))
                         .unwrap_or_else(|_| Err(io::Error::other("executor panicked")));
-                    let _ = tx.send((id, result, timer.elapsed()));
+                    let took = timer.elapsed();
+                    // A compiler can report the Ctrl-C before forge's handler
+                    // has run.
+                    if matches!(&result, Ok(o) if o.ended_by_ctrl_c()) {
+                        interrupt.set();
+                    }
+                    // Read here: a failure that is still in the channel when
+                    // Ctrl-C comes is a failure all the same.
+                    let _ = tx.send((id, result, took, interrupt.is_set()));
                 });
                 running += 1;
                 any_ran = true;
@@ -692,17 +702,13 @@ pub fn build_logged(
             }
 
             // 3. wait for one result
-            let (id, result, took) = rx.recv().expect("worker dropped its sender");
+            let (id, result, took, interrupted) = rx.recv().expect("worker dropped its sender");
             running -= 1;
             let task = &graph.tasks[id];
             let out = task.outputs[0].display();
             let launch = launched.remove(&id).expect("launched task has a snapshot");
-            // A compiler can report the Ctrl-C before forge's handler has run.
-            if matches!(&result, Ok(o) if o.ended_by_ctrl_c()) {
-                interrupt.set();
-            }
             // What did not succeed once Ctrl-C was pressed was stopped by it.
-            let stopped = interrupt.is_set() && !matches!(&result, Ok(o) if o.success());
+            let stopped = interrupted && !matches!(&result, Ok(o) if o.success());
             let (status, timed) = if stopped {
                 ("interrupted".to_string(), TimingResult::Interrupted)
             } else {

@@ -19,7 +19,7 @@ use std::{
 };
 
 use crate::{
-    interrupt::{self, Interrupt},
+    interrupt::{self, Interrupt, ended_by_ctrl_c},
     project::{BuildTargetKind, Project},
     run_log::{RunLog, TimingKind, TimingResult, TimingRow},
 };
@@ -139,7 +139,8 @@ pub fn run_tests(runs: Vec<TestRun>, opts: &RunOptions, out: &mut dyn Write) -> 
 /// Once `interrupt` is set no program starts, and the running ones are killed
 /// with all they started. A program that passes all the same is reported as
 /// passed. One that was killed, or that fails from then on, is neither passed
-/// nor failed: nothing of it is printed, but `test.log` keeps its output.
+/// nor failed: nothing of it is printed, but `test.log` keeps its output. A
+/// program that had failed by then stays failed.
 pub fn run_tests_logged(
     runs: Vec<TestRun>,
     opts: &RunOptions,
@@ -325,8 +326,9 @@ fn exit_reason(status: ExitStatus) -> Option<String> {
 }
 
 /// A failure that comes once forge is interrupted is the Ctrl-C's doing.
-fn failure(why: String, interrupt: &Interrupt) -> Ending {
-    if interrupt.is_set() {
+/// `interrupted` is the flag as it was when the failure happened.
+fn failure(why: String, interrupted: bool) -> Ending {
+    if interrupted {
         Ending::Interrupted
     } else {
         Ending::Failed(why)
@@ -342,15 +344,16 @@ fn ending_of(waited: Waited, timeout: Option<Duration>, interrupt: &Interrupt) -
             "timed out after {}",
             format_duration(timeout.unwrap_or_default())
         )),
-        Waited::Exited(Err(e)) => failure(format!("could not wait: {e}"), interrupt),
-        Waited::Exited(Ok(status)) => {
+        Waited::Exited(Err(e), interrupted) => failure(format!("could not wait: {e}"), interrupted),
+        Waited::Exited(Ok(status), interrupted) => {
             // On Windows the program shares forge's console, so Ctrl-C can end
             // it before forge's handler has run. On Unix it has a process group
             // of its own: a `SIGINT` that ends it is not the terminal's.
-            if cfg!(windows) {
-                interrupt.note_exit(status);
+            let ctrl_c = cfg!(windows) && ended_by_ctrl_c(status.code(), None);
+            if ctrl_c {
+                interrupt.set();
             }
-            exit_reason(status).map_or(Ending::Passed, |why| failure(why, interrupt))
+            exit_reason(status).map_or(Ending::Passed, |why| failure(why, interrupted || ctrl_c))
         }
     }
 }
@@ -372,7 +375,7 @@ fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finis
         Ok(started) => started,
         Err(e) => {
             return Finished {
-                ending: failure(format!("could not start: {e}"), interrupt),
+                ending: failure(format!("could not start: {e}"), interrupt.is_set()),
                 elapsed: started.elapsed(),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
@@ -401,8 +404,9 @@ fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finis
 
 /// How the wait for a program ended.
 enum Waited {
-    /// By itself.
-    Exited(std::io::Result<ExitStatus>),
+    /// By itself, or the wait failed; and whether forge had been interrupted
+    /// when that was seen.
+    Exited(std::io::Result<ExitStatus>, bool),
     /// It ran past its timeout and was killed, with all it started.
     TimedOut,
     /// Ctrl-C: it was killed, with all it started.
@@ -421,9 +425,9 @@ fn wait(
     let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Waited::Exited(Ok(status)),
+            Ok(Some(status)) => return Waited::Exited(Ok(status), interrupt.is_set()),
             Ok(None) => {}
-            Err(e) => return Waited::Exited(Err(e)),
+            Err(e) => return Waited::Exited(Err(e), interrupt.is_set()),
         }
         let why = if interrupt.is_set() {
             Waited::Interrupted
@@ -436,7 +440,9 @@ fn wait(
         tree.kill(child);
         return match (why, child.wait()) {
             // It had passed before the kill reached it.
-            (Waited::Interrupted, Ok(status)) if status.success() => Waited::Exited(Ok(status)),
+            (Waited::Interrupted, Ok(status)) if status.success() => {
+                Waited::Exited(Ok(status), true)
+            }
             (why, _) => why,
         };
     }
@@ -735,18 +741,21 @@ mod tests {
         let interrupt = Interrupt::new();
         let of = |waited| ending_of(waited, Some(Duration::from_secs(1)), &interrupt);
         assert!(matches!(
-            of(Waited::Exited(Ok(exited(3)))),
+            of(Waited::Exited(Ok(exited(3)), false)),
             Ending::Failed(why) if why == "exit 3"
         ));
         interrupt.set();
-        assert!(matches!(of(Waited::Exited(Ok(exited(0)))), Ending::Passed));
         assert!(matches!(
-            of(Waited::Exited(Ok(exited(3)))),
+            of(Waited::Exited(Ok(exited(0)), true)),
+            Ending::Passed
+        ));
+        assert!(matches!(
+            of(Waited::Exited(Ok(exited(3)), true)),
             Ending::Interrupted
         ));
         let broken = std::io::Error::other("broken");
         assert!(matches!(
-            of(Waited::Exited(Err(broken))),
+            of(Waited::Exited(Err(broken), true)),
             Ending::Interrupted
         ));
         assert!(matches!(of(Waited::Interrupted), Ending::Interrupted));
@@ -759,7 +768,7 @@ mod tests {
     fn a_program_that_ctrl_c_ended_sets_the_flag() {
         let interrupt = Interrupt::new();
         let status = exited(crate::interrupt::STATUS_CONTROL_C_EXIT);
-        let ending = ending_of(Waited::Exited(Ok(status)), None, &interrupt);
+        let ending = ending_of(Waited::Exited(Ok(status), false), None, &interrupt);
         assert!(matches!(ending, Ending::Interrupted));
         assert!(interrupt.is_set());
     }
@@ -770,7 +779,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let interrupt = Interrupt::new();
         let status = ExitStatus::from_raw(libc::SIGINT);
-        let ending = ending_of(Waited::Exited(Ok(status)), None, &interrupt);
+        let ending = ending_of(Waited::Exited(Ok(status), false), None, &interrupt);
         assert!(matches!(ending, Ending::Failed(why) if why == "killed by signal 2"));
         assert!(!interrupt.is_set());
     }
@@ -783,7 +792,18 @@ mod tests {
         let interrupt = Interrupt::new();
         interrupt.set();
         let waited = wait(&mut child, &tree, None, &interrupt);
-        assert!(matches!(waited, Waited::Exited(Ok(status)) if status.success()));
+        assert!(matches!(waited, Waited::Exited(Ok(status), _) if status.success()));
+    }
+
+    #[test]
+    fn a_failure_seen_before_the_interrupt_stays_one_when_classified_after_it() {
+        let interrupt = Interrupt::new();
+        let mut cmd = shell("exit 3");
+        let (mut child, tree) = process_tree::spawn(&mut cmd).unwrap();
+        let waited = wait(&mut child, &tree, None, &interrupt);
+        interrupt.set();
+        let ending = ending_of(waited, None, &interrupt);
+        assert!(matches!(ending, Ending::Failed(why) if why == "exit 3"));
     }
 
     #[cfg(unix)]
@@ -841,17 +861,21 @@ mod tests {
         let mut cmd = exit_0();
         let (mut child, tree) = process_tree::spawn(&mut cmd).unwrap();
         let waited = wait(&mut child, &tree, Some(Duration::MAX), &Interrupt::new());
-        assert!(matches!(waited, Waited::Exited(Ok(status)) if status.success()));
+        assert!(matches!(waited, Waited::Exited(Ok(status), false) if status.success()));
     }
 
     fn exit_0() -> Command {
+        shell("exit 0")
+    }
+
+    fn shell(script: &str) -> Command {
         let (shell, flag) = if cfg!(windows) {
             ("cmd", "/C")
         } else {
             ("sh", "-c")
         };
         let mut cmd = Command::new(shell);
-        cmd.args([flag, "exit 0"]);
+        cmd.args([flag, script]);
         cmd
     }
 

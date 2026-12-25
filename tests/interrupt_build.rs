@@ -3,6 +3,8 @@
 //! signal is raised.
 mod common;
 
+#[cfg(unix)]
+use std::{cell::OnceCell, sync::mpsc};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -26,6 +28,10 @@ use forge_build::{
     project::Project,
     run_log::{RunHeader, RunLog},
 };
+
+/// How long a test waits for another thread before it gives up.
+#[cfg(unix)]
+const PATIENCE: Duration = Duration::from_secs(20);
 
 const MANIFEST: &str = concat!(
     "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\n",
@@ -176,7 +182,7 @@ impl Setup {
 
     fn build_with(
         &self,
-        exec: &Fake,
+        exec: &(dyn Executor + Sync),
         jobs: usize,
         log: &RunLog,
         interrupt: &Interrupt,
@@ -296,6 +302,86 @@ fn make_fifo(path: &std::path::Path) {
 #[cfg(unix)]
 fn once_read(path: &std::path::Path) -> fs::File {
     fs::OpenOptions::new().write(true).open(path).unwrap()
+}
+
+/// Sends when the thread that holds it ends.
+#[cfg(unix)]
+struct OnExit(mpsc::Sender<()>);
+
+#[cfg(unix)]
+impl Drop for OnExit {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// [`Fake`], but the compile of `first` also reports the header `gate.h`, and
+/// that of `broken` fails once told to.
+#[cfg(unix)]
+struct Queued {
+    fake: Fake,
+    first: &'static str,
+    broken: &'static str,
+    fail: Mutex<mpsc::Receiver<()>>,
+    /// Told once the worker that ran `broken` is gone.
+    gone: mpsc::Sender<()>,
+}
+
+#[cfg(unix)]
+impl Executor for Queued {
+    fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+        thread_local!(static ON_EXIT: OnceCell<OnExit> = const { OnceCell::new() });
+        let source = |name| spec.args.windows(2).any(|a| a[0] == "-c" && a[1] == name);
+        if source(self.broken) {
+            let told = self.fail.lock().unwrap().recv_timeout(PATIENCE);
+            told.expect("never told to fail");
+            ON_EXIT.with(|cell| drop(cell.set(OnExit(self.gone.clone()))));
+            return outcome(Some(1), "error: broken\n");
+        }
+        let result = self.fake.run(spec);
+        if source(self.first) {
+            let depfile = spec.cwd.join(arg_after(&spec.args, "-MF"));
+            let object = arg_after(&spec.args, "-o");
+            fs::write(depfile, format!("{object}: {} gate.h\n", self.first)).unwrap();
+        }
+        result
+    }
+}
+
+/// Unix: a header of the first compile is a FIFO, which keeps forge busy with
+/// that result while the second compile fails, and then comes the Ctrl-C.
+#[cfg(unix)]
+#[test]
+fn a_failure_received_after_the_interrupt_but_from_before_it_is_still_a_failure() {
+    let s = Setup::new();
+    let [first, second, _] = s.order();
+    let gate = s.f.root.join("gate.h");
+    make_fifo(&gate);
+    let interrupt = Interrupt::new();
+    let (fail, told) = mpsc::channel();
+    let (gone, ended) = mpsc::channel();
+    let exec = Queued {
+        fake: Fake::default(),
+        first,
+        broken: second,
+        fail: Mutex::new(told),
+        gone,
+    };
+    let presser = {
+        let interrupt = interrupt.clone();
+        thread::spawn(move || {
+            // forge is recording the first compile from here on.
+            let recording = once_read(&gate);
+            fail.send(()).unwrap();
+            // The worker is gone, so its result is sent and not yet received.
+            ended.recv_timeout(PATIENCE).expect("it never failed");
+            interrupt.set();
+            drop(recording);
+        })
+    };
+    let result = s.build_with(&exec, 2, &RunLog::disabled(), &interrupt);
+    presser.join().unwrap();
+    assert_eq!(interrupted(result), (1, 2, 1));
 }
 
 /// Unix: the second source is a FIFO, so that the Ctrl-C can come exactly while
