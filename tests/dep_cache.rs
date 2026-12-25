@@ -891,6 +891,30 @@ fn a_corrupt_or_older_file_is_ignored_and_replaced() {
 }
 
 #[test]
+fn a_version_1_cache_is_ignored_and_the_package_probed_again() {
+    let w = World::new();
+    w.run().prepared.unwrap();
+    let file = w.cache_file(&w.project(None));
+
+    // What forge 0.3.0 left behind: its answers split flags from their values.
+    let mut db = DepsDb::load_or_empty(&file);
+    let entry = db.system.get_mut("zlib").unwrap();
+    entry.found.cflags = vec!["-include".to_string()];
+    entry.found.ldflags = vec!["config.h".to_string()];
+    db.version = 1;
+    db.save(&file).unwrap();
+
+    let again = w.run();
+    assert!(!again.ran.is_empty(), "probed again");
+    let found = again.prepared.unwrap();
+    assert!(found.extra.flags.is_empty() && found.extra.link_flags.iter().all(|f| f != "config.h"));
+    let rebuilt = DepsDb::load_or_empty(&file);
+    assert_eq!(rebuilt.version, DEPS_DB_VERSION);
+    assert!(rebuilt.system["zlib"].found.ldflags.is_empty());
+    assert!(w.run().ran.is_empty(), "and only once");
+}
+
+#[test]
 fn the_cache_is_per_build_directory() {
     let w = World::new();
     w.run().prepared.unwrap();
