@@ -173,10 +173,61 @@ fn expand_abbreviation(
     .map_err(|e| format!("cannot resolve `{rev}` in {url}: {e}"))
 }
 
+/// The file beside the checkout `dir` that is there while git writes the files
+/// of `dir`. A stopped clone or checkout can leave `HEAD` naming a commit
+/// whose files are not all there, which looking at the directory does not
+/// show; a mark that is still there does.
+fn unfinished_marker(dir: &Path) -> PathBuf {
+    dir.with_extension("unfinished")
+}
+
+/// Runs `step`, which writes files of the checkout `dir`, with the mark made.
+/// The mark stays unless `step` succeeds.
+fn writing<T>(
+    dir: &Path,
+    interrupt: &Interrupt,
+    step: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    // A step that will not start must not condemn a good checkout.
+    if interrupt.is_set() {
+        return Err("interrupted".to_string());
+    }
+    let marker = unfinished_marker(dir);
+    std::fs::write(&marker, "").map_err(|e| format!("cannot create {}: {e}", path_arg(&marker)))?;
+    let value = step()?;
+    remove(&marker)?;
+    Ok(value)
+}
+
+/// Removes a checkout that git did not finish writing, so that it is cloned
+/// again.
+fn discard_unfinished(dir: &Path) -> Result<(), String> {
+    let marker = unfinished_marker(dir);
+    if !marker.exists() {
+        return Ok(());
+    }
+    remove(dir)?;
+    remove(&marker)
+}
+
+/// Removes the file or directory at `path`, if there is one.
+fn remove(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    removed.map_err(|e| format!("cannot remove {}: {e}", path_arg(path)))
+}
+
 /// Makes `dir` a git work tree whose `origin` is `url`: keeps a valid one,
 /// replaces anything else (an interrupted clone leaves a directory that git
 /// refuses to clone into).
 fn ensure_clone(dir: &Path, url: &str, interrupt: &Interrupt) -> Result<(), String> {
+    discard_unfinished(dir)?;
     if is_work_tree(dir, interrupt) {
         return git(&["remote", "set-url", "origin", url], dir, interrupt).map(drop);
     }
@@ -185,24 +236,14 @@ fn ensure_clone(dir: &Path, url: &str, interrupt: &Interrupt) -> Result<(), Stri
     if interrupt.is_set() {
         return Err(format!("interrupted before cloning {url}"));
     }
-    if dir.exists() {
-        let removed = if dir.is_dir() {
-            std::fs::remove_dir_all(dir)
-        } else {
-            std::fs::remove_file(dir)
-        };
-        removed.map_err(|e| format!("cannot remove {}: {e}", path_arg(dir)))?;
-    }
+    remove(dir)?;
     let parent = dir.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("cannot create {}: {e}", path_arg(parent)))?;
-    git(
-        &["clone", "--quiet", url, &path_arg(dir)],
-        parent,
-        interrupt,
-    )
-    .map(drop)
-    .map_err(|e| format!("cannot clone {url}: {e}"))
+    let clone = ["clone", "--quiet", url, &path_arg(dir)];
+    writing(dir, interrupt, || git(&clone, parent, interrupt))
+        .map(drop)
+        .map_err(|e| format!("cannot clone {url}: {e}"))
 }
 
 /// Git looks for a repository in the parent directories when `.git` is
@@ -308,7 +349,7 @@ fn update_submodules(name: &str, dir: &Path, interrupt: &Interrupt) -> Result<()
         let update = ["submodule", "update", "--init", "--recursive"];
         git(&update, dir, interrupt)
     };
-    fetch()
+    writing(dir, interrupt, fetch)
         .map(drop)
         .map_err(|e| format!("cannot fetch the submodules of dependency `{name}`: {e}"))
 }
@@ -327,21 +368,30 @@ pub fn checkout(
     let located = locate(root, url);
     let url = located.as_str();
     let dir = source_dir(root, name);
+    discard_unfinished(&dir)?;
     if is_at(&dir, url, commit, interrupt) {
         update_submodules(name, &dir, interrupt)?;
         return Ok(dir);
     }
     ensure_clone(&dir, url, interrupt)?;
     let run = |args: &[&str]| git(args, &dir, interrupt);
-    let has_commit = run(&["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok();
-    if !has_commit && run(&["fetch", "origin", commit]).is_err() {
-        // Some servers refuse to serve a commit by its hash.
-        run(&["fetch", "--tags", "origin"])?;
+    let object = format!("{commit}^{{commit}}");
+    let has_commit = || run(&["cat-file", "-e", &object]);
+    if has_commit().is_err() {
+        if run(&["fetch", "origin", commit]).is_err() {
+            // Some servers refuse to serve a commit by its hash.
+            run(&["fetch", "--tags", "origin"])?;
+        }
+        // A commit that is not there is found out before a file is written.
+        has_commit().map_err(|e| format!("no commit {commit} in {url}: {e}"))?;
     }
-    if run(&["checkout", "--force", commit]).is_err() {
-        run(&["fetch", "--tags", "origin"])?;
-        run(&["checkout", "--force", commit])?;
-    }
+    writing(&dir, interrupt, || {
+        if run(&["checkout", "--force", commit]).is_err() {
+            run(&["fetch", "--tags", "origin"])?;
+            run(&["checkout", "--force", commit])?;
+        }
+        Ok(())
+    })?;
     update_submodules(name, &dir, interrupt)?;
     Ok(dir)
 }
@@ -437,6 +487,125 @@ mod tests {
         let args = ["-c", "alias.cut=!kill -INT $PPID", "cut"];
         git(&args, t.path(), &interrupt).unwrap_err();
         assert!(interrupt.is_set());
+    }
+
+    /// A repository in `dir` with two commits of the files `a` and `b`, which
+    /// hold `one` and then `two`. Returns the two commits.
+    fn two_commits(dir: &Path) -> (String, String) {
+        std::fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| git(args, dir, &Interrupt::new()).unwrap();
+        run(&["init", "-q", "."]);
+        run(&["config", "user.email", "forge@example.com"]);
+        run(&["config", "user.name", "Forge Test"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let commit = |text: &str| {
+            std::fs::write(dir.join("a"), text).unwrap();
+            std::fs::write(dir.join("b"), text).unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", text]);
+            run(&["rev-parse", "HEAD"])
+        };
+        (commit("one"), commit("two"))
+    }
+
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_that_sigint_cut_short_is_made_again() {
+        if !have_git() || crate::interrupt::sigint_is_ignored() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (one, two) = two_commits(&t.path().join("up"));
+        let url = path_arg(&t.path().join("up"));
+        let quiet = Interrupt::new();
+        let dir = checkout(t.path(), "dep", &url, &two, &quiet).unwrap();
+        // Writing `b` ends git with `SIGINT`, as a Ctrl-C would.
+        let smudge = ["config", "filter.cut.smudge", "kill -INT $PPID; cat"];
+        git(&smudge, &dir, &quiet).unwrap();
+        std::fs::write(dir.join(".git/info/attributes"), "b filter=cut\n").unwrap();
+
+        let interrupt = Interrupt::new();
+        checkout(t.path(), "dep", &url, &one, &interrupt).unwrap_err();
+        assert!(interrupt.is_set());
+        // `HEAD` still names `two`, but the files are not all of it.
+        assert_eq!(head_commit(&dir, &quiet).unwrap(), two);
+        assert_eq!(read(dir.join("a")), "one");
+
+        checkout(t.path(), "dep", &url, &two, &quiet).unwrap();
+        assert_eq!(
+            (read(dir.join("a")), read(dir.join("b"))),
+            ("two".into(), "two".into())
+        );
+    }
+
+    #[test]
+    fn a_checkout_left_unfinished_is_cloned_again() {
+        if !have_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (_, two) = two_commits(&t.path().join("up"));
+        let url = path_arg(&t.path().join("up"));
+        let quiet = Interrupt::new();
+        let dir = checkout(t.path(), "dep", &url, &two, &quiet).unwrap();
+        let marker = dir.with_extension("unfinished");
+        assert!(!marker.exists());
+
+        // What an interrupted clone leaves: `HEAD` names the commit, and not
+        // all of its files are written.
+        std::fs::remove_file(dir.join("b")).unwrap();
+        std::fs::write(dir.join("half"), "").unwrap();
+        std::fs::write(&marker, "").unwrap();
+        checkout(t.path(), "dep", &url, &two, &quiet).unwrap();
+        assert_eq!(read(dir.join("b")), "two");
+        assert!(!dir.join("half").exists() && !marker.exists());
+    }
+
+    #[test]
+    fn a_checkout_that_git_could_not_finish_is_not_trusted() {
+        if !have_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (one, two) = two_commits(&t.path().join("up"));
+        let url = path_arg(&t.path().join("up"));
+        let quiet = Interrupt::new();
+        let dir = checkout(t.path(), "dep", &url, &one, &quiet).unwrap();
+        let marker = dir.with_extension("unfinished");
+
+        // Nothing starts once interrupted, so a good checkout gets no mark.
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        checkout(t.path(), "dep", &url, &two, &interrupt).unwrap_err();
+        assert!(!marker.exists());
+        // Nor does a commit that is not there.
+        checkout(t.path(), "dep", &url, &"0".repeat(40), &quiet).unwrap_err();
+        assert!(!marker.exists());
+
+        // A lock that a killed git left stands for whatever stops the writing.
+        let lock = dir.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        checkout(t.path(), "dep", &url, &two, &quiet).unwrap_err();
+        assert!(marker.exists());
+        assert_eq!(head_commit(&dir, &quiet).unwrap(), one);
+        checkout(t.path(), "dep", &url, &one, &quiet).unwrap();
+        assert!(!lock.exists() && !marker.exists());
+    }
+
+    #[test]
+    fn a_clone_that_did_not_finish_leaves_the_mark() {
+        if !have_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let dir = source_dir(t.path(), "dep");
+        let url = path_arg(&t.path().join("no-such-repository"));
+        ensure_clone(&dir, &url, &Interrupt::new()).unwrap_err();
+        assert!(dir.with_extension("unfinished").exists());
     }
 
     #[test]

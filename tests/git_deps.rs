@@ -552,7 +552,7 @@ fn submodules_of_git_dependencies_are_fetched() {
         .expect("run the submodule scenarios");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && stdout.contains("3 passed"),
+        out.status.success() && stdout.contains("4 passed"),
         "{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -660,6 +660,31 @@ mod submodule_scenarios {
         // Neither repository is reachable any more.
         fs::rename(s.up.repo(), s.up.dir.path().join("moved-repo")).unwrap();
         fs::rename(s.up.sub(), s.up.dir.path().join("moved-sub")).unwrap();
+        f.load().unwrap();
+        assert_eq!(sub_header(&f), "#define SUB 1\n");
+    }
+
+    #[test]
+    #[ignore = "run by submodules_of_git_dependencies_are_fetched"]
+    fn a_submodule_update_that_did_not_finish_is_made_again() {
+        need_git!();
+        let s = WithSubmodule::new();
+        let f = s.consumer();
+        let marker = f.root.join("build/deps/dep/source.unfinished");
+
+        let away = s.up.dir.path().join("moved-sub");
+        fs::rename(s.up.sub(), &away).unwrap();
+        f.error();
+        assert!(marker.exists());
+        fs::rename(&away, s.up.sub()).unwrap();
+        f.load().unwrap();
+        assert!(!marker.exists());
+
+        // What a stopped update leaves: the submodule is at its commit, and not
+        // all of its files are written.
+        let header = "build/deps/dep/source/vendor/sub/include/sub.h";
+        fs::remove_file(f.root.join(header)).unwrap();
+        fs::write(&marker, "").unwrap();
         f.load().unwrap();
         assert_eq!(sub_header(&f), "#define SUB 1\n");
     }
