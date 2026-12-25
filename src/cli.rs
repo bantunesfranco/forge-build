@@ -3,14 +3,15 @@ use std::{
     env::current_dir,
     error::Error,
     fmt, fs,
+    io::{self, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::Command,
     sync::Arc,
 };
 
 use crate::{
-    build::{BuildOptions, Stream, build_logged},
+    build::{BuildError, BuildOptions, Stream, build_logged},
     compdb,
     config::{self, ConfigError, Diagnostics, Level, find_manifest, flat::Locations},
     configure::{
@@ -23,6 +24,7 @@ use crate::{
     graph::Graph,
     init,
     install::{self, InstallDirs, InstallError, InstallPlan},
+    interrupt::{self, Interrupt},
     lang::Lang,
     pkgconfig::pc_files,
     platform::host_os_arch,
@@ -58,6 +60,10 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
+
+    /// What stops the command; [`run`] gives it the flag that Ctrl-C sets.
+    #[arg(skip)]
+    interrupt: Interrupt,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -253,6 +259,20 @@ fn dependency_flags(command: Option<&Commands>) -> (bool, Option<Stream>) {
     }
 }
 
+/// Whether the command stops cleanly on Ctrl-C: the ones that build. The
+/// others keep the default, which ends forge.
+fn stops_on_interrupt(command: Option<&Commands>) -> bool {
+    matches!(
+        command,
+        Some(
+            Commands::Build { .. }
+                | Commands::Run { .. }
+                | Commands::Test { .. }
+                | Commands::Install { .. }
+        )
+    )
+}
+
 /// Loads the project for this invocation. `--opt` values are written to the
 /// option cache once configure accepted them, so later runs reuse them.
 fn load_project(
@@ -280,6 +300,7 @@ fn load_project(
         log: Some(log),
         refresh_deps,
         verbose,
+        interrupt: args.interrupt.clone(),
     };
     let project = if prepare {
         Project::load(manifest, &inv, exec)?
@@ -327,10 +348,44 @@ fn log_note(path: &Path) -> String {
     format!("note: full output in {}", path_arg(path))
 }
 
+/// For the error of a command that Ctrl-C stopped, how many tasks had failed
+/// before that; `None` for any other error.
+fn failed_before_interrupt(error: &(dyn Error + 'static)) -> Option<usize> {
+    let error = error
+        .downcast_ref::<LoggedError>()
+        .map_or(error, |logged| logged.error.as_ref());
+    if let Some(&BuildError::Interrupted { failed, .. }) = error.downcast_ref() {
+        return Some(failed);
+    }
+    let stopped = matches!(error.downcast_ref(), Some(ConfigError::Interrupted))
+        || matches!(error.downcast_ref(), Some(InstallError::Interrupted { .. }))
+        || error.is::<NotRun>();
+    stopped.then_some(0)
+}
+
+/// Ctrl-C came after `forge run` had built and before it started the program.
+#[derive(Debug, thiserror::Error)]
+#[error("Run interrupted: the program was not run")]
+struct NotRun;
+
+/// The exit code of a command that ended in an error. After Ctrl-C it is 130,
+/// whatever else went wrong.
+pub fn failure_code(interrupt: &Interrupt) -> u8 {
+    if interrupt.is_set() {
+        interrupt::EXIT_CODE as u8
+    } else {
+        1
+    }
+}
+
 /// The lines `forge` prints to stderr for the error of a command: the error,
 /// then, if the command had a run log that is still being written, where to
-/// find the full output.
+/// find the full output. A command that Ctrl-C stopped with nothing failed
+/// gets one line that says so.
 pub fn error_report(error: &(dyn Error + 'static)) -> Vec<String> {
+    if failed_before_interrupt(error) == Some(0) {
+        return vec![error.to_string()];
+    }
     let mut lines = vec![format!("error: {error}")];
     if let Some(logged) = error.downcast_ref::<LoggedError>() {
         lines.push(log_note(&logged.log));
@@ -379,7 +434,8 @@ impl CommandLog {
     /// Ends the log with the result of the command. After a success,
     /// `--verbose` says where the logs are; an error carries the path of the
     /// log with the full output out to [`error_report`]: that of the dependency
-    /// step that failed, else `build.log`.
+    /// step that failed, else `build.log`. A command that Ctrl-C stopped with
+    /// nothing failed points at no log.
     fn finish<T>(&self, result: Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
         match result {
             Ok(value) => {
@@ -392,7 +448,14 @@ impl CommandLog {
                 Ok(value)
             }
             Err(error) => {
-                self.done(&format!("FAILED: {error}"));
+                match failed_before_interrupt(error.as_ref()) {
+                    Some(0) => {
+                        self.done("interrupted");
+                        return Err(error);
+                    }
+                    Some(n) => self.done(&format!("interrupted, FAILED: {n} task(s) failed")),
+                    None => self.done(&format!("FAILED: {error}")),
+                }
                 let log = self.log.failed_step_log().or(self.log.build_log_path());
                 Err(match log {
                     Some(log) => Box::new(LoggedError { error, log }),
@@ -404,13 +467,31 @@ impl CommandLog {
 }
 
 /// Runs the command line of this process and returns the process exit code:
-/// 0, except that `forge run` exits with the program's own code. Failures are
-/// errors.
+/// 0, except that `forge run` exits with the program's own code. (On Unix it
+/// does not return from a `forge run` that starts its program: the process
+/// becomes the program.) Failures are errors.
 pub fn run() -> Result<i32, Box<dyn Error>> {
-    run_with(Cli::parse(), &ProcessExecutor)
+    let mut args = Cli::parse();
+    // Before any work, so that no Ctrl-C ends forge with tasks unrecorded.
+    if stops_on_interrupt(args.command.as_ref())
+        && let Err(e) = interrupt::install()
+    {
+        eprintln!("warning: cannot handle Ctrl-C: {e}");
+    }
+    args.interrupt = Interrupt::process();
+    run_with(args, &ProcessExecutor)
 }
 
 fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Error>> {
+    run_reporting_to(args, exec, &mut io::stdout())
+}
+
+/// [`run_with`], with the report of `forge test` going to `report`.
+fn run_reporting_to(
+    args: Cli,
+    exec: &(dyn Executor + Sync),
+    report: &mut dyn Write,
+) -> Result<i32, Box<dyn Error>> {
     // `init` makes the manifest, so it must not look for one (or find a
     // parent directory's).
     if let Some(Commands::Init { dir, name, lang }) = &args.command {
@@ -436,12 +517,21 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
     });
     let mut project: Project = match load_project(&manifest, &args, exec, log.clone()) {
         Ok(project) => project,
-        // A failure while the dependencies were prepared has attached the log
-        // (`Project::load`): end it and name where the full output is.
-        Err(error) if log.dir().is_some() => {
-            return Err(CommandLog::failed_load(log, error));
+        Err(error) => {
+            // Ctrl-C also ends the tools that loading runs: whatever they
+            // report then is its doing.
+            let error = if args.interrupt.is_set() {
+                Box::new(ConfigError::Interrupted)
+            } else {
+                error
+            };
+            // A failure while the dependencies were prepared has attached the
+            // log (`Project::load`): end it and name where the full output is.
+            return Err(match log.dir() {
+                Some(_) => CommandLog::failed_load(log, error),
+                None => error,
+            });
         }
-        Err(error) => return Err(error),
     };
     let printed = print_diagnostics(&project.diagnostics, &project.locations, 0);
 
@@ -480,8 +570,7 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
             // The log is about the build; the program's output is not in it.
             let log = CommandLog::start(&project, opts.progress, verbose);
             let built = build_project(&mut project, Some(&name), opts, printed, exec, &log);
-            log.finish(built)?;
-            return run_bin(&project, &name, &program_args);
+            return run_built(&project, &name, &program_args, built, &log);
         }
         Some(Commands::Test {
             words,
@@ -502,7 +591,7 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
                 verbose,
                 args: program_args,
             };
-            return test_project(&mut project, request, printed, exec);
+            return test_project(&mut project, request, printed, exec, report);
         }
         Some(Commands::Install {
             targets,
@@ -613,7 +702,7 @@ fn build_project(
         Some(name) => all.select_target(project, name)?,
         None => Graph::from_project(project)?,
     };
-    build_logged(project, &graph, exec, opts, &log.log)?;
+    build_logged(project, &graph, exec, opts, &log.log, &project.interrupt)?;
     Ok(())
 }
 
@@ -653,13 +742,15 @@ struct TestRequest {
 }
 
 /// `forge test`: selects the programs, then (unless only listing) builds
-/// exactly those and runs them. Returns 0 if they all passed, else 1; errors
-/// before running (selection, build) are errors like in any command.
+/// exactly those and runs them. Returns 0 if they all passed, 130 if Ctrl-C
+/// ended the run, else 1; errors before running (selection, build) are errors
+/// like in any command.
 fn test_project(
     project: &mut Project,
     request: TestRequest,
     printed: usize,
     exec: &(dyn Executor + Sync),
+    report: &mut dyn Write,
 ) -> Result<i32, Box<dyn Error>> {
     let root = std::path::absolute(&project.root).unwrap_or_else(|_| project.root.clone());
     let names: Vec<String> = {
@@ -679,24 +770,32 @@ fn test_project(
     };
 
     let log = CommandLog::start(project, Stream::Stderr, request.verbose);
-    let summary = match build_and_run_tests(project, &names, request, printed, exec, &log.log) {
-        Ok(summary) => summary,
-        Err(e) => return log.finish(Err(e)),
-    };
+    let summary =
+        match build_and_run_tests(project, &names, request, printed, exec, &log.log, report) {
+            Ok(summary) => summary,
+            Err(e) => return log.finish(Err(e)),
+        };
     if summary.success() {
         return log.finish(Ok(0));
     }
-    log.done(&format!(
-        "FAILED: {} test program(s) failed",
-        summary.failed.len()
-    ));
-    if let Some(dir) = log.log.dir() {
+    let failed = summary.failed.len();
+    let why = format!("FAILED: {failed} test program(s) failed");
+    let (result, code) = match summary.interrupted {
+        None => (why, 1),
+        Some(_) if failed == 0 => ("interrupted".to_string(), interrupt::EXIT_CODE),
+        Some(_) => (format!("interrupted, {why}"), interrupt::EXIT_CODE),
+    };
+    log.done(&result);
+    // With nothing failed there is nothing to look up.
+    if failed > 0
+        && let Some(dir) = log.log.dir()
+    {
         eprintln!("{}", log_note(&dir.join(TEST_LOG)));
     }
-    Ok(1)
+    Ok(code)
 }
 
-/// Builds the programs and runs them, printing the report to stdout.
+/// Builds the programs and runs them, writing the report to `report`.
 fn build_and_run_tests(
     project: &mut Project,
     names: &[String],
@@ -704,6 +803,7 @@ fn build_and_run_tests(
     printed: usize,
     exec: &(dyn Executor + Sync),
     log: &RunLog,
+    report: &mut dyn Write,
 ) -> Result<Summary, Box<dyn Error>> {
     // The progress goes to stderr: stdout is the test report.
     let opts = BuildOptions {
@@ -714,7 +814,7 @@ fn build_and_run_tests(
     prepare_build(project, opts.jobs, printed, exec)?;
     let programs: Vec<&str> = names.iter().map(String::as_str).collect();
     let graph = Graph::for_programs(project, &programs)?;
-    build_logged(project, &graph, exec, opts, log)?;
+    build_logged(project, &graph, exec, opts, log, &project.interrupt)?;
 
     let runs = runs_for(project, names)?;
     let run_opts = RunOptions {
@@ -722,9 +822,8 @@ fn build_and_run_tests(
         verbose: request.verbose,
         extra_args: request.args,
     };
-    let mut stdout = std::io::stdout().lock();
-    let summary = run_tests_logged(runs, &run_opts, &mut stdout, log);
-    let _ = std::io::Write::flush(&mut stdout);
+    let summary = run_tests_logged(runs, &run_opts, report, log, &project.interrupt);
+    let _ = report.flush();
     Ok(summary)
 }
 
@@ -795,19 +894,32 @@ fn build_and_install(
         .map(Path::to_path_buf)
         .collect();
     let graph = Graph::for_outputs(project, &outputs)?;
-    build_logged(project, &graph, exec, opts, log)?;
+    build_logged(project, &graph, exec, opts, log, &project.interrupt)?;
 
     let mut stdout = std::io::stdout().lock();
-    let result = install::install_files(&plan, &pcs, &mut stdout);
-    let _ = std::io::Write::flush(&mut stdout);
-    result?;
-    let root = dirs.root(project.platform.os);
+    let result = copy_to_prefix(project, &plan, &pcs, &dirs, &mut stdout);
+    let _ = stdout.flush();
+    Ok(result?)
+}
+
+/// The copying of `forge install`: the files of `plan` and the `.pc` files,
+/// then where they went.
+fn copy_to_prefix(
+    project: &Project,
+    plan: &InstallPlan,
+    pcs: &[(PathBuf, String)],
+    dirs: &InstallDirs,
+    out: &mut dyn Write,
+) -> Result<(), InstallError> {
+    install::install_files(plan, pcs, out, &project.interrupt)?;
     let prefix = plan.prefix.display();
-    if dirs.destdir.is_some() {
-        println!("Installed to {} (prefix {prefix})", root.display());
+    // As for the list of files, a closed pipe is no failure of the install.
+    let _ = if dirs.destdir.is_some() {
+        let root = dirs.root(project.platform.os);
+        writeln!(out, "Installed to {} (prefix {prefix})", root.display())
     } else {
-        println!("Installed to {prefix}");
-    }
+        writeln!(out, "Installed to {prefix}")
+    };
     Ok(())
 }
 
@@ -860,9 +972,37 @@ fn select_bin<'a>(project: &'a Project, name: Option<&str>) -> Result<&'a str, S
     Err(format!("`{name}` is {what}, not a bin; it cannot be run"))
 }
 
+/// What `forge run` does with the result of its build: ends the build's log
+/// and, after a success, runs the program, unless Ctrl-C came first.
+fn run_built(
+    project: &Project,
+    name: &str,
+    args: &[String],
+    built: Result<(), Box<dyn Error>>,
+    log: &CommandLog,
+) -> Result<i32, Box<dyn Error>> {
+    // Windows: forge stays while the program runs, and Ctrl-C is the
+    // program's, which gets it from the console and decides how to end. A
+    // press never ends forge from here on; one that comes before the program
+    // exists still sets the flag, and it is not started (`run_bin`).
+    #[cfg(windows)]
+    let _program = project.interrupt.pass_through();
+    let built = built.and_then(|()| {
+        // Unix: forge is about to become the program. From here on a press
+        // ends it by the default action; an earlier one is seen just below.
+        #[cfg(unix)]
+        interrupt::restore_default()?;
+        match project.interrupt.is_set() {
+            true => Err(NotRun.into()),
+            false => Ok(()),
+        }
+    });
+    log.finish(built)?;
+    run_bin(project, name, args)
+}
+
 /// Runs the built bin: arguments verbatim, standard streams, environment and
-/// working directory inherited. Returns the program's exit code (128 plus the
-/// signal on Unix when a signal killed it).
+/// working directory inherited. See [`start`] for what comes back.
 fn run_bin(
     project: &Project,
     name: &str,
@@ -885,22 +1025,36 @@ fn run_bin(
     let relative = project.target_output_path(target);
     eprintln!("Running {}", relative.display());
     let exe = std::path::absolute(project.root.join(&relative))?;
-    let status = Command::new(path_arg(&exe))
-        .args(args)
-        .status()
-        .map_err(|e| format!("cannot run {}: {e}", relative.display()))?;
-    Ok(exit_code(status))
+    let mut program = Command::new(path_arg(&exe));
+    program.args(args);
+    // The last look before the program exists. Once it does, Ctrl-C is its
+    // business and the flag is not looked at again.
+    if project.interrupt.is_set() {
+        return Err(NotRun.into());
+    }
+    let code =
+        start(&mut program).map_err(|e| format!("cannot run {}: {e}", relative.display()))?;
+    Ok(code)
 }
 
-fn exit_code(status: ExitStatus) -> i32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal;
-        }
-    }
-    status.code().unwrap_or(1)
+/// Replaces forge with `program`, as `cargo run` does: it keeps the process
+/// id, so a signal sent to forge reaches it, and whoever started forge sees
+/// how it ends, a death by signal included. Returns only if it cannot start.
+/// Nothing of forge runs afterwards, so all there is to save must be saved.
+#[cfg(unix)]
+fn start(program: &mut Command) -> io::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    // What is still buffered would be lost.
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    Err(program.exec())
+}
+
+/// Runs `program`, waits for it and returns its exit code. Windows cannot
+/// replace a process.
+#[cfg(windows)]
+fn start(program: &mut Command) -> io::Result<i32> {
+    program.status().map(|status| status.code().unwrap_or(1))
 }
 
 /// `forge compdb`: the dependencies are prepared as for `graph`, except that a
@@ -991,6 +1145,7 @@ mod tests {
     impl Executor for Clang {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             Ok(Outcome {
+                signal: None,
                 code: Some(0),
                 stdout: "clang version 17.0.0\n".into(),
                 stderr: String::new(),
@@ -1660,6 +1815,7 @@ cxx = \"my-c++\"
             };
             let ok = |stdout: &str| {
                 Ok(Outcome {
+                    signal: None,
                     code: Some(0),
                     stdout: stdout.to_string(),
                     stderr: String::new(),
@@ -1671,6 +1827,7 @@ cxx = \"my-c++\"
             if let Some(source) = after("-c") {
                 if self.fail == Some(source.as_str()) {
                     return Ok(Outcome {
+                        signal: None,
                         code: Some(1),
                         stdout: String::new(),
                         stderr: format!("{source}: error: boom\n"),
@@ -2022,5 +2179,537 @@ cxx = \"my-c++\"
             "{lines:?}"
         );
         assert!(lines.last().unwrap().contains("FAILED: dependency.glfw"));
+    }
+
+    /// [`Tools`], pressing Ctrl-C at the command that runs `at` or has it among
+    /// its arguments, which then succeeds.
+    struct Interrupting {
+        at: &'static str,
+        interrupt: Interrupt,
+    }
+
+    impl Executor for Interrupting {
+        fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+            if spec.program == self.at || spec.args.iter().any(|a| a == self.at) {
+                self.interrupt.set();
+            }
+            Tools { fail: None }.run(spec)
+        }
+    }
+
+    /// The error of the command `args`, interrupted at `at`.
+    fn interrupted_at(root: &Path, args: &[&str], at: &'static str) -> (Box<dyn Error>, Interrupt) {
+        let interrupt = Interrupt::new();
+        let mut command = pinned(root, args);
+        command.interrupt = interrupt.clone();
+        let tools = Interrupting {
+            at,
+            interrupt: interrupt.clone(),
+        };
+        (run_with(command, &tools).unwrap_err(), interrupt)
+    }
+
+    #[test]
+    fn an_interrupted_command_prints_one_line_and_exits_130() {
+        let stage = tempfile::tempdir().unwrap();
+        let stage = stage.path().to_str().unwrap();
+        let cases: [(&[&str], &str); 4] = [
+            (&["build"], "debug"),
+            // the program is not run: that would be another error
+            (&["run"], "debug"),
+            (&["test"], "debug"),
+            (
+                &["install", "--prefix", "/opt/x", "--destdir", stage],
+                "release",
+            ),
+        ];
+        for (args, profile) in cases {
+            // `forge test` refuses up front to run what this host cannot
+            if args[0] == "test" && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                continue;
+            }
+            let (_t, root) = project_dir();
+            fs::write(root.join("t.c"), "").unwrap();
+            fs::write(
+                root.join("project.toml"),
+                format!("{MANIFEST}[test.unit]\nsources = [\"t.c\"]\n"),
+            )
+            .unwrap();
+            let source = if args[0] == "test" { "t.c" } else { "a.c" };
+            let (e, interrupt) = interrupted_at(&root, args, source);
+            assert_eq!(
+                error_report(e.as_ref()),
+                ["Build interrupted: kept 1 finished task(s)"],
+                "{args:?}"
+            );
+            assert_eq!(failure_code(&interrupt), 130, "{args:?}");
+            let lines = lines_of(&only_run(&root, profile).join("build.log"));
+            let last = lines.last().unwrap();
+            assert!(
+                last.starts_with("== done (") && last.ends_with("s, interrupted)"),
+                "{args:?}: {last}"
+            );
+        }
+        assert_eq!(fs::read_dir(stage).unwrap().count(), 0, "nothing installed");
+    }
+
+    #[test]
+    fn a_command_interrupted_while_loading_says_the_same() {
+        let (_t, root) = project_dir();
+        // the C compiler is the last thing loading asks: the C++ one comes first
+        let (e, interrupt) = interrupted_at(&root, &["build"], "clang");
+        assert_eq!(
+            error_report(e.as_ref()),
+            ["Build interrupted: kept 0 finished task(s)"]
+        );
+        assert_eq!(failure_code(&interrupt), 130);
+        let lines = lines_of(&only_run(&root, "debug").join("build.log"));
+        assert!(
+            lines.last().unwrap().ends_with("s, interrupted)"),
+            "{lines:?}"
+        );
+    }
+
+    /// Every probe fails with the Ctrl-C that it presses.
+    struct Killed(Interrupt);
+
+    impl Executor for Killed {
+        fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
+            self.0.set();
+            Err(io::Error::other("interrupted"))
+        }
+    }
+
+    #[test]
+    fn a_compiler_probe_ended_by_ctrl_c_is_not_an_error() {
+        let (_t, root) = project_dir();
+        let interrupt = Interrupt::new();
+        let mut command = pinned(&root, &["build"]);
+        command.interrupt = interrupt.clone();
+        let e = run_with(command, &Killed(interrupt.clone())).unwrap_err();
+        assert_eq!(
+            error_report(e.as_ref()),
+            ["Build interrupted: kept 0 finished task(s)"]
+        );
+        assert_eq!(failure_code(&interrupt), 130);
+    }
+
+    /// [`Tools`], but what it links is the shell, so that the programs of
+    /// `forge test` run, as `sh` with the table's `args`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    struct ShellPrograms;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    impl Executor for ShellPrograms {
+        fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+            let outcome = Tools { fail: None }.run(spec)?;
+            let compiles = spec.args.iter().any(|a| a == "-c");
+            if let Some(i) = spec.args.iter().position(|a| a == "-o")
+                && !compiles
+            {
+                let program = spec.cwd.join(&spec.args[i + 1]);
+                fs::remove_file(&program)?;
+                std::os::unix::fs::symlink("/bin/sh", program)?;
+            }
+            Ok(outcome)
+        }
+    }
+
+    // `forge test` runs what it built, so only where `pinned` is the host.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn an_interrupted_test_run_exits_130_and_its_log_says_so() {
+        use std::time::{Duration, Instant};
+        let table = |name: &str, script: &str| {
+            format!("[test.{name}]\nsources = [\"t.c\"]\nargs = [\"-c\", \"{script}\"]\n")
+        };
+        for (first, result) in [
+            ("exit 0", "s, interrupted)"),
+            (
+                "exit 3",
+                "s, interrupted, FAILED: 1 test program(s) failed)",
+            ),
+        ] {
+            let (_t, root) = project_dir();
+            fs::write(root.join("t.c"), "").unwrap();
+            // in this order, one at a time
+            let tables = table("a", first) + &table("b", ": > started; exec sleep 30.713");
+            fs::write(root.join("project.toml"), format!("{MANIFEST}{tables}")).unwrap();
+            let interrupt = Interrupt::new();
+            let mut command = pinned(&root, &["test", "-j", "1"]);
+            command.interrupt = interrupt.clone();
+            let presser = {
+                let (interrupt, started) = (interrupt.clone(), root.join("started"));
+                std::thread::spawn(move || {
+                    let give_up = Instant::now() + Duration::from_secs(20);
+                    while !started.exists() && Instant::now() < give_up {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    interrupt.set();
+                    Instant::now()
+                })
+            };
+
+            // not the real stdout, which the test harness does not capture
+            let code = run_reporting_to(command, &ShellPrograms, &mut Vec::new()).unwrap();
+            let pressed = presser.join().unwrap();
+            assert!(pressed.elapsed() < Duration::from_secs(10), "{first}");
+            assert_eq!(code, 130, "{first}");
+            let run = only_run(&root, "debug");
+            let lines = lines_of(&run.join("build.log"));
+            assert!(lines.last().unwrap().ends_with(result), "{lines:?}");
+            let report = lines_of(&run.join("test.log"));
+            assert!(
+                report
+                    .iter()
+                    .any(|l| l.starts_with("Test run interrupted: ")),
+                "{report:?}"
+            );
+        }
+    }
+
+    /// Collects what is printed, and sets the flag once `after` lines are out.
+    struct PressingOutput {
+        printed: Vec<u8>,
+        after: usize,
+        interrupt: Interrupt,
+    }
+
+    impl PressingOutput {
+        fn new(after: usize, interrupt: &Interrupt) -> PressingOutput {
+            let interrupt = interrupt.clone();
+            if after == 0 {
+                interrupt.set();
+            }
+            PressingOutput {
+                printed: Vec::new(),
+                after,
+                interrupt,
+            }
+        }
+    }
+
+    impl io::Write for PressingOutput {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.printed.extend_from_slice(buf);
+            if self.printed.iter().filter(|&&b| b == b'\n').count() >= self.after {
+                self.interrupt.set();
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A plan to copy two headers below `root`/prefix.
+    fn two_headers(root: &Path) -> (InstallDirs, InstallPlan) {
+        let prefix = root.join("prefix");
+        let headers = ["a.h", "b.h"]
+            .map(|name| {
+                fs::write(root.join(name), name).unwrap();
+                let relative = Path::new("include").join(name);
+                install::InstallFile {
+                    source: root.join(name),
+                    dest: prefix.join(&relative),
+                    relative,
+                    executable: false,
+                }
+            })
+            .to_vec();
+        let dirs = InstallDirs {
+            prefix: prefix.clone(),
+            destdir: None,
+        };
+        let plan = InstallPlan {
+            prefix,
+            destdir: None,
+            files: Vec::new(),
+            headers,
+            libraries: Vec::new(),
+        };
+        (dirs, plan)
+    }
+
+    #[test]
+    fn an_install_interrupted_while_copying_says_how_far_it_got() {
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let mut project = loaded_with(&root, &log);
+        project.interrupt = Interrupt::new();
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+        let (dirs, plan) = two_headers(&root);
+        let mut out = PressingOutput::new(1, &project.interrupt);
+
+        let result = copy_to_prefix(&project, &plan, &[], &dirs, &mut out);
+        let e = command
+            .finish(result.map_err(Box::<dyn Error>::from))
+            .unwrap_err();
+
+        assert_eq!(
+            String::from_utf8(out.printed).unwrap(),
+            "Installing include/a.h\n"
+        );
+        assert_eq!(
+            error_report(e.as_ref()),
+            ["Install interrupted: installed 1 of 2 file(s)"]
+        );
+        assert_eq!(failure_code(&project.interrupt), 130);
+        let lines = lines_of(&only_run(&root, "debug").join("build.log"));
+        assert!(
+            lines.last().unwrap().ends_with("s, interrupted)"),
+            "{lines:?}"
+        );
+    }
+
+    /// A press that comes with the last file has nothing left to stop.
+    #[test]
+    fn an_install_that_copied_everything_says_where_to() {
+        let (_t, root) = project_dir();
+        let mut project = loaded_with(&root, &no_log());
+        project.interrupt = Interrupt::new();
+        let (dirs, plan) = two_headers(&root);
+        let mut out = PressingOutput::new(2, &project.interrupt);
+
+        copy_to_prefix(&project, &plan, &[], &dirs, &mut out).unwrap();
+
+        assert_eq!(
+            String::from_utf8(out.printed).unwrap(),
+            format!(
+                "Installing include/a.h\nInstalling include/b.h\nInstalled to {}\n",
+                plan.prefix.display()
+            )
+        );
+    }
+
+    /// The project of `root`, loaded for this machine.
+    fn host_project(root: &Path, log: &Arc<RunLog>) -> Project {
+        fs::write(
+            root.join("tc.toml"),
+            "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\n",
+        )
+        .unwrap();
+        let tc = root.join("tc.toml");
+        let args = cli(&["--toolchain", tc.to_str().unwrap(), "run"]);
+        load_project(&root.join("project.toml"), &args, &Clang, log.clone()).unwrap()
+    }
+
+    /// A press between the build's last look at the flag and the program's
+    /// start: the program is not run.
+    #[test]
+    fn a_run_interrupted_before_its_program_starts_does_not_run_it() {
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let mut project = host_project(&root, &log);
+        project.interrupt = Interrupt::new();
+        project.interrupt.set();
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+
+        // there is no program, so trying to start it would be another error
+        let e = run_built(&project, "app", &[], Ok(()), &command).unwrap_err();
+
+        assert_eq!(
+            error_report(e.as_ref()),
+            ["Run interrupted: the program was not run"]
+        );
+        assert_eq!(failure_code(&project.interrupt), 130);
+        let lines = lines_of(&log.build_log_path().unwrap());
+        assert!(
+            lines.last().unwrap().ends_with("s, interrupted)"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_started_is_an_error() {
+        let (_t, root) = project_dir();
+        // nothing was built
+        let project = host_project(&root, &no_log());
+        let e = run_bin(&project, "app", &[]).unwrap_err().to_string();
+        assert!(e.starts_with("cannot run "), "{e}");
+    }
+
+    /// Set for the child of the test below only.
+    #[cfg(unix)]
+    const HANDLING: &str = "FORGE_TEST_RUN_HANDLING_CTRL_C";
+
+    /// `exec` resets a handled signal by itself, so only the disposition
+    /// before it shows that `forge run` gives up the handler ahead of its last
+    /// look at the flag. Read in a child, as the handler is process-wide.
+    #[cfg(unix)]
+    #[test]
+    fn forge_run_gives_up_the_handler_before_it_looks_at_the_flag() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli::tests::helper_that_runs_with_the_handler"])
+            .env(HANDLING, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// Does nothing unless run by the test above. The flag is set, so the run
+    /// stops after the look at it and no program is started.
+    #[cfg(unix)]
+    #[test]
+    fn helper_that_runs_with_the_handler() {
+        if std::env::var_os(HANDLING).is_none() {
+            return;
+        }
+        // SAFETY: `signal` takes plain integers; no handler of ours is lost.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        interrupt::install().unwrap();
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let mut project = host_project(&root, &log);
+        project.interrupt = Interrupt::new();
+        project.interrupt.set();
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+        run_built(&project, "app", &[], Ok(()), &command).unwrap_err();
+
+        // SAFETY: zero is valid for the struct; no new action is passed.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: `current` is ours to write.
+        let rc = unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) };
+        assert_eq!(rc, 0);
+        assert_eq!(current.sa_sigaction, libc::SIG_DFL);
+    }
+
+    /// The program of the test below: this test binary, copied to where the
+    /// bin is built. Does nothing unless run from there.
+    #[cfg(windows)]
+    #[test]
+    fn helper_program_of_forge_run() {
+        use std::time::{Duration, Instant};
+        let exe = std::env::current_exe().unwrap();
+        if exe.file_stem().is_none_or(|name| name != "app") {
+            return;
+        }
+        let dir = exe.parent().unwrap();
+        fs::write(dir.join("started"), "").unwrap();
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !dir.join("go").exists() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::process::exit(7);
+    }
+
+    /// Windows only: on Unix `forge run` becomes the program, which would end
+    /// this test process (`tests/run.rs` has the Unix tests).
+    #[cfg(windows)]
+    #[test]
+    fn forge_run_leaves_ctrl_c_to_the_program_and_keeps_its_exit_code() {
+        use std::time::{Duration, Instant};
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let mut project = host_project(&root, &log);
+        let interrupt = Interrupt::new();
+        project.interrupt = interrupt.clone();
+        let target = project.targets.iter().find(|t| t.name == "app").unwrap();
+        let program = project.root.join(project.target_output_path(target));
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let dir = program.parent().unwrap().to_path_buf();
+        let args = ["--exact", "cli::tests::helper_program_of_forge_run"].map(String::from);
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+        let presser = {
+            let interrupt = interrupt.clone();
+            std::thread::spawn(move || {
+                let give_up = Instant::now() + Duration::from_secs(20);
+                while !dir.join("started").exists() && Instant::now() < give_up {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // what the handler does for a Ctrl-C
+                let press = interrupt.press();
+                fs::write(dir.join("go"), "").unwrap();
+                press
+            })
+        };
+
+        let code = run_built(&project, "app", &args, Ok(()), &command).unwrap();
+
+        assert_eq!(presser.join().unwrap(), interrupt::Press::PassedThrough);
+        // the flag set while the program ran stops nothing
+        assert!(interrupt.is_set());
+        assert_eq!(code, 7);
+        // the guard went with the program
+        assert_ne!(interrupt.press(), interrupt::Press::PassedThrough);
+    }
+
+    #[test]
+    fn forge_run_creates_no_program_after_a_ctrl_c_it_passed_through() {
+        let (_t, root) = project_dir();
+        let mut project = host_project(&root, &no_log());
+        project.interrupt = Interrupt::new();
+        // as on Windows, where the guard is taken before the program exists
+        let _passing = project.interrupt.pass_through();
+        project.interrupt.press();
+        // nothing is built, so a try to start it would be another error
+        let e = run_bin(&project, "app", &[]).unwrap_err();
+        assert!(e.is::<NotRun>(), "{e}");
+    }
+
+    #[test]
+    fn an_interrupt_wins_the_exit_code() {
+        let interrupt = Interrupt::new();
+        assert_eq!(failure_code(&interrupt), 1);
+        interrupt.set();
+        assert_eq!(failure_code(&interrupt), 130);
+    }
+
+    #[test]
+    fn a_failure_before_the_interrupt_is_reported_as_one() {
+        let (_t, root) = project_dir();
+        let log = Arc::new(RunLog::pending());
+        let project = loaded_with(&root, &log);
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+        let error = BuildError::Interrupted {
+            kept: 2,
+            not_run: 1,
+            failed: 1,
+        };
+        let e = command.finish::<()>(Err(Box::new(error))).unwrap_err();
+
+        let log = only_run(&root, "debug").join("build.log");
+        assert_eq!(
+            error_report(e.as_ref()),
+            [
+                "error: 1 task(s) failed; build interrupted: kept 2 finished task(s)".to_string(),
+                format!("note: full output in {}", path_arg(&log))
+            ]
+        );
+        let lines = lines_of(&log);
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .ends_with("s, interrupted, FAILED: 1 task(s) failed)"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_commands_that_build_handle_ctrl_c() {
+        for (args, want) in [
+            (&["build"][..], true),
+            (&["run"], true),
+            (&["test"], true),
+            (&["install"], true),
+            (&["graph"], false),
+            (&["explain"], false),
+            (&["compdb"], false),
+            (&["clean"], false),
+            (&["init"], false),
+            (&["update"], false),
+            (&[], false),
+        ] {
+            assert_eq!(
+                stops_on_interrupt(cli(args).command.as_ref()),
+                want,
+                "{args:?}"
+            );
+        }
     }
 }

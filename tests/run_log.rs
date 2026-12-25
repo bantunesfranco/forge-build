@@ -117,6 +117,7 @@ fn every_kind_and_result_has_its_documented_spelling() {
         (TimingResult::Failed, "failed"),
         (TimingResult::Cutoff, "cutoff"),
         (TimingResult::Cached, "cached"),
+        (TimingResult::Interrupted, "interrupted"),
     ];
     for (result, text) in results {
         assert_eq!(result.as_str(), text);

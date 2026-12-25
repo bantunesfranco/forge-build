@@ -15,6 +15,7 @@ use crate::{
     fingerprint, flags,
     graph::{Graph, Task, TaskId, TaskKind},
     headers::{self, DepFormat},
+    interrupt::Interrupt,
     lang::Lang,
     planner::{self, DirtyReason},
     project::Project,
@@ -78,6 +79,25 @@ pub enum BuildError {
     Failed { count: usize },
     #[error("cannot save build database {}: {source}", path.display())]
     SaveDb { path: PathBuf, source: io::Error },
+    /// Ctrl-C stopped the build.
+    #[error("{}", interrupted_line(*kept, *failed))]
+    Interrupted {
+        /// Tasks of this run that finished and are recorded in `forge.db`.
+        kept: usize,
+        /// Planned tasks that did not finish.
+        not_run: usize,
+        /// Tasks that had failed before the Ctrl-C.
+        failed: usize,
+    },
+}
+
+/// The line an interrupted command ends with.
+pub(crate) fn interrupted_line(kept: usize, failed: usize) -> String {
+    let kept = format!("kept {kept} finished task(s)");
+    match failed {
+        0 => format!("Build interrupted: {kept}"),
+        _ => format!("{failed} task(s) failed; build interrupted: {kept}"),
+    }
 }
 
 /// The `program` of a copy task's command: not run by anything.
@@ -250,11 +270,13 @@ fn is_llvm_lib(archiver: &str) -> bool {
 fn copy_file(from: &Path, to: &Path) -> io::Result<Outcome> {
     match fs::copy(from, to) {
         Ok(_) => Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
         }),
         Err(e) => Ok(Outcome {
+            signal: None,
             code: Some(1),
             stdout: String::new(),
             stderr: format!("cannot copy {} to {}: {e}\n", from.display(), to.display()),
@@ -460,16 +482,24 @@ pub fn build(
     exec: &(dyn Executor + Sync), // shared across worker threads
     opts: BuildOptions,
 ) -> Result<(), BuildError> {
-    build_logged(project, graph, exec, opts, &RunLog::disabled())
+    let interrupt = Interrupt::new(); // never set
+    build_logged(project, graph, exec, opts, &RunLog::disabled(), &interrupt)
 }
 
 /// Like [`build`], and writes the entries and timings of the run to `log`.
+///
+/// Once `interrupt` is set no task starts, and the running ones are waited
+/// for. A task that still succeeds is recorded like any other. One that fails
+/// with the flag set as it ends was stopped by the Ctrl-C: it is not recorded,
+/// printed or counted as a failure. What was recorded is saved and the result
+/// is [`BuildError::Interrupted`].
 pub fn build_logged(
     project: &Project,
     graph: &Graph,
     exec: &(dyn Executor + Sync), // shared across worker threads
     opts: BuildOptions,
     log: &RunLog,
+    interrupt: &Interrupt,
 ) -> Result<(), BuildError> {
     let root = project.root.as_path();
     let jobs = opts.jobs.max(1);
@@ -490,7 +520,7 @@ pub fn build_logged(
             source,
         })
     };
-    if dirty.is_empty() {
+    if dirty.is_empty() && !interrupt.is_set() {
         opts.progress.line(format_args!("Build is up to date"));
         log.entry("Build is up to date");
         // Nothing but the adopted records would be lost, and the next build
@@ -514,14 +544,20 @@ pub fn build_logged(
     let mut launched: std::collections::HashMap<TaskId, Launch> = Default::default();
     let mut running = 0usize;
     let mut failed = 0usize;
+    // Of the planned tasks, those that ran and succeeded or were cut off; of
+    // the former, those recorded.
+    let mut finished = 0usize;
+    let mut kept = 0usize;
     let mut db_changed = adopted;
     let mut any_ran = false;
-    let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration)>();
+    // With the result, how long the task took and whether forge had been
+    // interrupted when it ended.
+    let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration, bool)>();
 
     thread::scope(|s| {
         loop {
-            // 1. launch: stop launching after the first failure
-            while failed == 0 && running < jobs {
+            // 1. launch: stop launching after the first failure or Ctrl-C
+            while failed == 0 && !interrupt.is_set() && running < jobs {
                 let Some(id) = ready.pop_front() else { break };
 
                 let task = &graph.tasks[id];
@@ -534,6 +570,7 @@ pub fn build_logged(
                 let cut_off = matches!(dirty.get(&id), Some(DirtyReason::InputRebuilt(_)))
                     && rebuilt_inputs_unchanged(root, task, &db, &hashes[id], &watched[id]);
                 if cut_off {
+                    finished += 1;
                     if opts.verbose {
                         opts.progress.line(format_args!(
                             "Skipping {} (rebuilt inputs are unchanged)",
@@ -585,6 +622,18 @@ pub fn build_logged(
                     break;
                 }
 
+                // snapshot the inputs *before* the command can see them change
+                let launch = Launch {
+                    at: SystemTime::now(),
+                    inputs: database::states(root, task.all_inputs()),
+                    start_ms: log.elapsed_ms(),
+                };
+                // Ctrl-C can have come while they were hashed, and what starts
+                // from now on would not get it.
+                if interrupt.is_set() {
+                    break;
+                }
+
                 // `ar` adds to an existing archive and never drops members, so
                 // a removed or renamed source would stay in the library.
                 if task.kind == TaskKind::Archive
@@ -617,15 +666,7 @@ pub fn build_logged(
                         .line(format_args!("  {}", specs[id].display()));
                 }
 
-                // snapshot the inputs *before* the command can see them change
-                launched.insert(
-                    id,
-                    Launch {
-                        at: SystemTime::now(),
-                        inputs: database::states(root, task.all_inputs()),
-                        start_ms: log.elapsed_ms(),
-                    },
-                );
+                launched.insert(id, launch);
 
                 let spec = specs[id].clone();
                 let tx = tx.clone();
@@ -641,24 +682,41 @@ pub fn build_logged(
                             None => exec.run(&spec),
                         }))
                         .unwrap_or_else(|_| Err(io::Error::other("executor panicked")));
-                    let _ = tx.send((id, result, timer.elapsed()));
+                    let took = timer.elapsed();
+                    // A compiler can report the Ctrl-C before forge's handler
+                    // has run.
+                    if matches!(&result, Ok(o) if o.ended_by_ctrl_c()) {
+                        interrupt.set();
+                    }
+                    // Read here: a failure that is still in the channel when
+                    // Ctrl-C comes is a failure all the same.
+                    let _ = tx.send((id, result, took, interrupt.is_set()));
                 });
                 running += 1;
                 any_ran = true;
             }
 
-            // 2. nothing in flight: either finished or stopped on failure
+            // 2. nothing in flight: either finished or stopped
             if running == 0 {
                 break;
             }
 
             // 3. wait for one result
-            let (id, result, took) = rx.recv().expect("worker dropped its sender");
+            let (id, result, took, interrupted) = rx.recv().expect("worker dropped its sender");
             running -= 1;
             let task = &graph.tasks[id];
             let out = task.outputs[0].display();
             let launch = launched.remove(&id).expect("launched task has a snapshot");
-            let status = log_status(&result);
+            // What did not succeed once Ctrl-C was pressed was stopped by it.
+            let stopped = interrupted && !matches!(&result, Ok(o) if o.success());
+            let (status, timed) = if stopped {
+                ("interrupted".to_string(), TimingResult::Interrupted)
+            } else {
+                match log_status(&result) {
+                    status if status == "ok" => (status, TimingResult::Ok),
+                    status => (status, TimingResult::Failed),
+                }
+            };
             log.entry(&task_entry(
                 task,
                 took,
@@ -671,15 +729,14 @@ pub fn build_logged(
                 duration_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
                 kind: timing_kind(task.kind),
                 name: out.to_string(),
-                result: if status == "ok" {
-                    TimingResult::Ok
-                } else {
-                    TimingResult::Failed
-                },
+                result: timed,
             });
 
             match result {
+                // Its output may be partial, so no record stands for it.
+                _ if stopped => db_changed |= db.tasks.remove(&task.outputs[0]).is_some(),
                 Ok(o) if o.success() => {
+                    finished += 1;
                     // print warnings too, in one piece, once the task is done
                     eprint!("{}{}", o.stdout, o.stderr);
 
@@ -697,6 +754,7 @@ pub fn build_logged(
                             let env = db.env_entry(&watched[id]);
                             db.tasks
                                 .insert(task.outputs[0].clone(), TaskRecord { env, ..rec });
+                            kept += 1;
                         }
                         Err(why) => {
                             db.tasks.remove(&task.outputs[0]);
@@ -746,6 +804,13 @@ pub fn build_logged(
         }
         // As above: with nothing run, only the adopted records are lost.
         eprintln!("warning: {e}");
+    }
+    if interrupt.is_set() {
+        return Err(BuildError::Interrupted {
+            kept,
+            not_run: dirty.len() - finished - failed,
+            failed,
+        });
     }
     if failed > 0 {
         return Err(BuildError::Failed { count: failed });

@@ -22,6 +22,7 @@ use forge_build::{
         system::{Env, Host, prepare_system_with},
     },
     executor::path_arg,
+    interrupt::Interrupt,
     project::Project,
     run_log::{RunHeader, RunLog},
 };
@@ -98,6 +99,10 @@ struct World {
     /// The directories `pkg-config` looks in by itself (`pc` by default), or
     /// `None` when it cannot say.
     pc_path: RefCell<Option<Vec<PathBuf>>>,
+    /// The flag of the next commands.
+    interrupt: RefCell<Interrupt>,
+    /// A tool command with this in it presses Ctrl-C.
+    press_on: Cell<Option<&'static str>>,
 }
 
 /// What one probe did.
@@ -135,6 +140,8 @@ impl World {
             pc_dirs: RefCell::new(BTreeMap::new()),
             pcfiledir_fails: Cell::new(false),
             pc_path: RefCell::new(None),
+            interrupt: RefCell::new(Interrupt::new()),
+            press_on: Cell::new(None),
         };
         *w.pc_path.borrow_mut() = Some(vec![w.pc_dir()]);
         fs::write(w.lib(), "the library").unwrap();
@@ -231,6 +238,7 @@ impl World {
         tweak: &dyn Fn(&mut Project),
     ) -> Probed {
         let mut project = self.project(log);
+        project.interrupt = self.interrupt.borrow().clone();
         tweak(&mut project);
         let unit = project
             .configured
@@ -245,6 +253,9 @@ impl World {
             let line = format!("{program} {}", args.join(" "));
             self.calls.borrow_mut().push(line.clone());
             out.push_str(&format!("ran {line}\n"));
+            if self.press_on.get().is_some_and(|on| line.contains(on)) {
+                self.interrupt.borrow().set();
+            }
             let args = args.join(" ");
             if self.missing.get() {
                 return Err("not found".to_string());
@@ -956,4 +967,51 @@ fn the_queries_for_the_pc_metadata_are_in_the_probe_log() {
     ] {
         assert!(commands.contains(&expected), "{expected}: {commands:?}");
     }
+}
+
+/// A run log in a directory of its own.
+fn a_log() -> (tempfile::TempDir, Arc<RunLog>) {
+    let logs = tempfile::tempdir().unwrap();
+    let header = RunHeader::new("forge build", "debug", "x86_64-linux");
+    let log = Arc::new(RunLog::start(logs.path(), header));
+    (logs, log)
+}
+
+const INTERRUPTED: &str = "Build interrupted: kept 0 finished task(s)";
+
+#[test]
+fn a_probe_that_ends_after_ctrl_c_is_not_cached_and_is_not_a_failure() {
+    let w = World::new();
+    w.press_on.set(Some("--cflags"));
+    let (_logs, log) = a_log();
+    let probed = w.run_with("clang 17", Some(log.clone()), &|_| {});
+    assert_eq!(probed.prepared.unwrap_err(), INTERRUPTED);
+    let last = probed.ran.last().unwrap();
+    assert!(last.contains("--cflags"), "nothing starts after it: {last}");
+
+    assert_eq!(log.failed_step_log(), None);
+    let build = fs::read_to_string(log.build_log_path().unwrap()).unwrap();
+    assert!(
+        build.contains("s, interrupted) -> deps/zlib-probe.log"),
+        "{build}"
+    );
+    assert!(!build.contains("FAILED"), "{build}");
+
+    // Nothing was recorded, so the next command probes again.
+    w.press_on.set(None);
+    *w.interrupt.borrow_mut() = Interrupt::new();
+    let next = w.run();
+    assert!(!next.ran.is_empty());
+    assert!(next.said.is_empty(), "{:?}", next.said);
+    next.prepared.unwrap();
+}
+
+#[test]
+fn a_probe_killed_by_ctrl_c_does_not_go_on_to_cmake() {
+    let w = World::new();
+    w.missing.set(true);
+    w.press_on.set(Some("--exists"));
+    let probed = w.run();
+    assert_eq!(probed.ran, ["pkg-config --exists zlib"]);
+    assert_eq!(probed.prepared.unwrap_err(), INTERRUPTED);
 }

@@ -21,7 +21,9 @@ use crate::{
     config::vocab::Os,
     database::write_atomic,
     executor::{CommandSpec, Executor, Outcome},
-    fingerprint, platform,
+    fingerprint,
+    interrupt::Interrupt,
+    platform,
     tool_cache::{self, FileStamp, Host, ToolKey, XCODE_SELECT_LINK},
 };
 
@@ -138,6 +140,7 @@ impl Entry {
         Outcome {
             // which error a failed probe ended with is not kept: none is read
             code: Some(if self.success { 0 } else { 1 }),
+            signal: None, // no answer of a killed program is kept
             stdout: self.stdout.clone(),
             stderr: self.stderr.clone(),
         }
@@ -178,6 +181,9 @@ pub(crate) struct ProbeCache {
     path: PathBuf,
     surroundings: Surroundings,
     state: Mutex<State>,
+    /// Once set, no program is asked, and no answer of one that was running is
+    /// kept: the Ctrl-C may have ended it.
+    pub(crate) interrupt: Interrupt,
 }
 
 struct State {
@@ -212,6 +218,7 @@ impl ProbeCache {
                 entries: entries.unwrap_or_default(),
                 changed: false,
             }),
+            interrupt: Interrupt::new(),
         }
     }
 
@@ -232,7 +239,8 @@ impl ProbeCache {
             .then(|| entry.outcome())
     }
 
-    /// The answer to `probe`: the kept one, else what `exec` gives. Whatever a
+    /// The answer to `probe`: the kept one, else what `exec` gives, which is
+    /// not asked once forge is interrupted. Whatever a
     /// program that exited answered is kept, with an error too (Apple's `ar`
     /// has no `--version`): the key covers the program, so it would answer the
     /// same again. A launcher has no key, and one that a signal ended may do
@@ -241,13 +249,23 @@ impl ProbeCache {
         if let Some(outcome) = self.hit(probe) {
             return Ok(outcome);
         }
+        // A program started now would not get the Ctrl-C, and forge would
+        // wait for it.
+        if self.interrupt.is_set() {
+            return Err(io::Error::other("interrupted"));
+        }
         let host = self.surroundings.host(probe);
         // stamped before the probe, to see the binary replaced meanwhile
         let before = tool_cache::resolve(&probe.program, &host)
             .and_then(|path| FileStamp::of(&path).map(|stamp| (path, stamp)));
         let outcome = exec.run(probe)?;
+        if outcome.ended_by_ctrl_c() {
+            self.interrupt.set();
+        }
 
+        // Ctrl-C can end a program with an exit code too (Windows does).
         if outcome.code.is_some()
+            && !self.interrupt.is_set()
             && let Some(before) = before
             && let said = format!("{}\n{}", outcome.stdout, outcome.stderr)
             && let Some(key) = ToolKey::new(&probe.program, &said, &host)
@@ -426,6 +444,7 @@ mod tests {
                 Some(args[i + 1].clone())
             };
             let mut outcome = Outcome {
+                signal: None,
                 code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
@@ -619,6 +638,7 @@ mod tests {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             self.1.fetch_add(1, Ordering::Relaxed);
             Ok(Outcome {
+                signal: None,
                 code: Some(2),
                 stdout: String::new(),
                 stderr: self.0.into(),
@@ -647,6 +667,70 @@ mod tests {
             assert_eq!(banner.1.load(Ordering::Relaxed), 1, "{text:?}");
             fs::remove_file(f.database()).unwrap();
         }
+    }
+
+    /// Answers as its [`Banner`] does, with a Ctrl-C while it runs.
+    struct Pressed<'a>(Interrupt, &'a Banner);
+    impl Executor for Pressed<'_> {
+        fn run(&self, probe: &CommandSpec) -> io::Result<Outcome> {
+            self.0.set();
+            self.1.run(probe)
+        }
+    }
+
+    #[test]
+    fn what_a_probe_answers_once_interrupted_is_not_kept() {
+        let f = Fixture::new();
+        tool(&f.bin(), "cl", "tool");
+        let banner = Banner("Version 19.40 for x64", AtomicUsize::new(0));
+        let mut cache = ProbeCache::load(f.database(), f.surroundings());
+        cache.interrupt = Interrupt::new();
+        // A probe that Ctrl-C ended may look like any other error.
+        let pressed = Pressed(cache.interrupt.clone(), &banner);
+        compiler_identity(&cache.through(&pressed), "cl", &f.root);
+        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
+        cache.save();
+        assert!(!f.database().exists());
+    }
+
+    #[test]
+    fn once_interrupted_no_program_is_asked_and_what_is_kept_is_given() {
+        let f = Fixture::new();
+        tool(&f.bin(), "cl", "tool");
+        tool(&f.bin(), "clang", "another tool");
+        let banner = Banner("Version 19.40 for x64", AtomicUsize::new(0));
+        let mut cache = ProbeCache::load(f.database(), f.surroundings());
+        cache.interrupt = Interrupt::new();
+        let kept = compiler_identity(&cache.through(&banner), "cl", &f.root);
+        cache.interrupt.set();
+
+        let again = compiler_identity(&cache.through(&banner), "cl", &f.root);
+        assert_eq!(again, kept);
+        let unasked = compiler_identity(&cache.through(&banner), "clang", &f.root);
+        assert_eq!(unasked, "clang\n<version unavailable>");
+        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
+    }
+
+    /// A probe that `SIGINT` ended.
+    struct Cut;
+    impl Executor for Cut {
+        fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
+            Ok(Outcome {
+                code: None,
+                signal: Some(2),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_probe_that_ctrl_c_ended_sets_the_flag() {
+        let f = Fixture::new();
+        let mut cache = ProbeCache::load(f.database(), f.surroundings());
+        cache.interrupt = Interrupt::new();
+        compiler_identity(&cache.through(&Cut), "cl", &f.root);
+        assert!(cache.interrupt.is_set());
     }
 
     #[test]
@@ -835,6 +919,7 @@ mod tests {
         fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(Outcome {
+                signal: None,
                 code: None,
                 stdout: "clang version 17".into(),
                 stderr: String::new(),

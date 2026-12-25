@@ -641,6 +641,7 @@ impl Executor for FakeToolchain {
     fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
         let ok = |stdout: &str| {
             Ok(Outcome {
+                signal: None,
                 code: Some(0),
                 stdout: stdout.to_string(),
                 stderr: String::new(),

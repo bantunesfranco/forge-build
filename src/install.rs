@@ -13,6 +13,7 @@ use std::{
 use crate::{
     config::{key::Visibility, types::DepKind, vocab::Os},
     configure::model::{Configured, UnitKind, edges, link_reach, name_index},
+    interrupt::Interrupt,
     project::{BuildTarget, Project},
 };
 
@@ -236,6 +237,9 @@ pub enum InstallError {
     },
     #[error("cannot write `{path}`: {reason}")]
     Write { path: String, reason: String },
+    /// Ctrl-C stopped the copying.
+    #[error("Install interrupted: installed {installed} of {total} file(s)")]
+    Interrupted { installed: usize, total: usize },
 }
 
 /// What to install for `selected` (names of libs and bins; none means every
@@ -378,19 +382,32 @@ pub fn plan(
 /// Copies the files and headers of `plan` and writes the `.pc` files `pcs`
 /// (one per library of the plan, in its order: `pkgconfig::pc_files`), and
 /// says `Installing <path below the prefix>` on `out` after each. Files that
-/// exist are replaced. The first failure ends it; what was written stays.
+/// exist are replaced. The first failure ends it; what was written stays. So
+/// does it once `interrupt` is set: the file being copied is finished and no
+/// other is started.
 pub fn install_files(
     plan: &InstallPlan,
     pcs: &[(PathBuf, String)],
     out: &mut dyn Write,
+    interrupt: &Interrupt,
 ) -> Result<(), InstallError> {
+    let total = plan.files.len() + plan.headers.len() + pcs.len().min(plan.libraries.len());
+    let unless_interrupted = |installed| match interrupt.is_set() {
+        true => Err(InstallError::Interrupted { installed, total }),
+        false => Ok(()),
+    };
+    let mut installed = 0;
     for file in plan.files.iter().chain(&plan.headers) {
+        unless_interrupted(installed)?;
         copy_file(file)?;
         say(out, &file.relative);
+        installed += 1;
     }
     for ((path, text), library) in pcs.iter().zip(&plan.libraries) {
+        unless_interrupted(installed)?;
         write_file(path, text.as_bytes())?;
         say(out, &library.pc_relative);
+        installed += 1;
     }
     Ok(())
 }

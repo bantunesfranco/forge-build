@@ -8,7 +8,10 @@ use std::{
 };
 
 use common::{Fixture, VersionStub};
-use forge_build::test_runner::{RunOptions, Summary, TestRun, run_tests, runs_for};
+use forge_build::{
+    interrupt::Interrupt,
+    test_runner::{RunOptions, Summary, TestRun, run_tests, runs_for},
+};
 
 fn opts(jobs: usize) -> RunOptions {
     RunOptions {
@@ -498,7 +501,7 @@ mod run_log {
     fn logged(base: &Path, runs: Vec<TestRun>, opts: &RunOptions) -> (Summary, String, RunLog) {
         let log = RunLog::start(base, RunHeader::new("forge test", "debug", "x86_64-linux"));
         let mut out = Vec::new();
-        let summary = run_tests_logged(runs, opts, &mut out, &log);
+        let summary = run_tests_logged(runs, opts, &mut out, &log, &Interrupt::new());
         (summary, String::from_utf8_lossy(&out).into_owned(), log)
     }
 
@@ -606,7 +609,258 @@ mod run_log {
             &opts(1),
             &mut out,
             &RunLog::disabled(),
+            &Interrupt::new(),
         );
         assert!(s.success());
+    }
+}
+
+/// Ctrl-C while the programs run; the flag is set from a test thread.
+mod interrupted {
+    use super::*;
+    use forge_build::{
+        run_log::{RunHeader, RunLog},
+        test_runner::run_tests_logged,
+    };
+    use std::{fs, path::Path, thread};
+
+    /// A script that makes `<name>.started`, prints `<name>-output` and then
+    /// runs for half a minute.
+    fn hang(name: &str) -> String {
+        if cfg!(windows) {
+            format!("echo {name}-output & echo x> {name}.started & ping -n 31 127.0.0.1 >nul")
+        } else {
+            format!(
+                "echo {name}-output; : > {name}.started; sleep 30.4{}",
+                name.len()
+            )
+        }
+    }
+
+    /// A script that only leaves `<name>.started` behind.
+    fn mark(name: &str) -> String {
+        format!("echo x> {name}.started")
+    }
+
+    struct Ran {
+        summary: Summary,
+        out: String,
+        /// From the press to the end of the run.
+        stopped_in: Duration,
+    }
+
+    /// Runs, pressing Ctrl-C once every program of `after` has started.
+    fn press_after(
+        dir: &Path,
+        runs: Vec<TestRun>,
+        opts: &RunOptions,
+        log: &RunLog,
+        after: &[&str],
+    ) -> Ran {
+        let interrupt = Interrupt::new();
+        let presser = {
+            let interrupt = interrupt.clone();
+            let markers: Vec<PathBuf> = after
+                .iter()
+                .map(|n| dir.join(format!("{n}.started")))
+                .collect();
+            thread::spawn(move || {
+                let give_up = Instant::now() + Duration::from_secs(20);
+                while !markers.iter().all(|m| m.exists()) && Instant::now() < give_up {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                interrupt.set();
+                Instant::now()
+            })
+        };
+        let mut out = Vec::new();
+        let summary = run_tests_logged(runs, opts, &mut out, log, &interrupt);
+        let pressed = presser.join().unwrap();
+        Ran {
+            summary,
+            out: String::from_utf8_lossy(&out).into_owned(),
+            stopped_in: pressed.elapsed(),
+        }
+    }
+
+    #[test]
+    fn a_running_program_is_killed_and_is_not_a_failure() {
+        for timeout in [None, Some(Duration::from_secs(60))] {
+            let d = dir();
+            let mut slow = shell("slow", &hang("slow"), d.path());
+            slow.timeout = timeout;
+            let ran = press_after(
+                d.path(),
+                vec![slow],
+                &RunOptions {
+                    verbose: true,
+                    ..opts(1)
+                },
+                &RunLog::disabled(),
+                &["slow"],
+            );
+            let out = &ran.out;
+            assert!(
+                ran.stopped_in < Duration::from_secs(10),
+                "{timeout:?}: {:?}",
+                ran.stopped_in
+            );
+            assert!(ran.summary.failed.is_empty(), "{timeout:?}: {out}");
+            assert!(ran.summary.passed.is_empty(), "{timeout:?}: {out}");
+            assert_eq!(ran.summary.interrupted, Some(1), "{timeout:?}");
+            assert!(!ran.summary.success());
+            // no line for it and none of its output, not even with `-v`
+            assert_eq!(
+                out, "\nTest run interrupted: 0 passed, 0 failed, 1 not run\n",
+                "{timeout:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn everything_the_killed_programs_started_is_gone() {
+        let d = dir();
+        let script = "sleep 30.517 & : > tree.started; sleep 30.517";
+        let ran = press_after(
+            d.path(),
+            vec![shell("tree", script, d.path())],
+            &opts(1),
+            &RunLog::disabled(),
+            &["tree"],
+        );
+        // not because the sleeps came to their end
+        assert!(
+            ran.stopped_in < Duration::from_secs(10),
+            "{:?}",
+            ran.stopped_in
+        );
+        let mut left = survivors("sleep 30.517");
+        for _ in 0..20 {
+            if left.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+            left = survivors("sleep 30.517");
+        }
+        assert!(left.is_empty(), "survivors: {left:?}");
+    }
+
+    #[test]
+    fn no_program_starts_after_the_press_and_a_passed_one_stays_passed() {
+        let d = dir();
+        let runs = vec![
+            shell("first", "exit 0", d.path()),
+            shell("slow", &hang("slow"), d.path()),
+            shell("never", &mark("never"), d.path()),
+        ];
+        let ran = press_after(d.path(), runs, &opts(1), &RunLog::disabled(), &["slow"]);
+        let out = &ran.out;
+        assert_eq!(ran.summary.passed, ["first"], "{out}");
+        assert!(ran.summary.failed.is_empty(), "{out}");
+        assert_eq!(ran.summary.interrupted, Some(2), "{out}");
+        assert!(out.contains("PASS first ("), "{out}");
+        assert!(
+            out.ends_with("\n\nTest run interrupted: 1 passed, 0 failed, 2 not run\n"),
+            "{out}"
+        );
+        assert!(!d.path().join("never.started").exists(), "it started");
+    }
+
+    #[test]
+    fn every_running_program_is_killed() {
+        let d = dir();
+        let runs = vec![
+            shell("one", &hang("one"), d.path()),
+            shell("three", &hang("three"), d.path()),
+            shell("never", &mark("never"), d.path()),
+        ];
+        let ran = press_after(
+            d.path(),
+            runs,
+            &opts(2),
+            &RunLog::disabled(),
+            &["one", "three"],
+        );
+        assert!(
+            ran.stopped_in < Duration::from_secs(10),
+            "{:?}",
+            ran.stopped_in
+        );
+        assert_eq!(ran.summary.interrupted, Some(3), "{}", ran.out);
+        assert!(ran.summary.failed.is_empty(), "{}", ran.out);
+        assert!(!d.path().join("never.started").exists(), "it started");
+    }
+
+    #[test]
+    fn nothing_starts_once_interrupted() {
+        let d = dir();
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        let runs = vec![
+            shell("a", &mark("a"), d.path()),
+            shell("b", &mark("b"), d.path()),
+        ];
+        let mut out = Vec::new();
+        let s = run_tests_logged(runs, &opts(2), &mut out, &RunLog::disabled(), &interrupt);
+        assert_eq!(s.interrupted, Some(2));
+        assert!(!s.success());
+        assert!(!d.path().join("a.started").exists());
+        assert!(!d.path().join("b.started").exists());
+    }
+
+    #[test]
+    fn a_failure_before_the_press_is_still_a_failure() {
+        let d = dir();
+        let runs = vec![
+            shell("bad", "exit 3", d.path()),
+            shell("slow", &hang("slow"), d.path()),
+        ];
+        let ran = press_after(d.path(), runs, &opts(1), &RunLog::disabled(), &["slow"]);
+        let out = &ran.out;
+        assert_eq!(
+            ran.summary.failed,
+            [("bad".to_string(), "exit 3".to_string())],
+            "{out}"
+        );
+        assert!(
+            out.ends_with(
+                "\nTest run interrupted: 0 passed, 1 failed, 1 not run\nFailed:\n  bad\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_log_keeps_what_a_killed_program_printed() {
+        let (d, logs) = (dir(), dir());
+        let log = RunLog::start(
+            logs.path(),
+            RunHeader::new("forge test", "debug", "x86_64-linux"),
+        );
+        let runs = vec![
+            shell("slow", &hang("slow"), d.path()),
+            shell("never", &mark("never"), d.path()),
+        ];
+        let ran = press_after(d.path(), runs, &opts(1), &log, &["slow"]);
+        assert!(!ran.out.contains("slow-output"), "{}", ran.out);
+
+        let read = |name: &str| {
+            fs::read_to_string(log.dir().unwrap().join(name))
+                .unwrap()
+                .replace("\r\n", "\n")
+        };
+        let text = read("test.log");
+        let line = text.find("INTERRUPTED slow\n").expect(&text);
+        assert!(text.find("slow-output").expect(&text) > line, "{text}");
+        assert!(
+            text.contains("Test run interrupted: 0 passed, 0 failed, 2 not run\n"),
+            "{text}"
+        );
+        assert!(!text.contains("FAIL"), "{text}");
+        let timings = read("timings.tsv");
+        assert!(timings.contains("\tslow\tinterrupted"), "{timings}");
+        // a program that never started has no row
+        assert!(!timings.contains("never"), "{timings}");
     }
 }

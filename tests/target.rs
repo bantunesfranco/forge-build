@@ -68,6 +68,7 @@ struct Answers(&'static str);
 impl Executor for Answers {
     fn run(&self, _: &CommandSpec) -> io::Result<Outcome> {
         Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: self.0.to_string(),
             stderr: String::new(),

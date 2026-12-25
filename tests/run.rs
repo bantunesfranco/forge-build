@@ -133,6 +133,150 @@ fn a_failed_build_does_not_run_the_program() {
     assert!(stderr.contains("error:"), "{stderr}");
 }
 
+/// Counts its `SIGINT`s and, after the second, ends with a code of its own.
+/// Its marks hold its process id. Gives up after 30 seconds.
+#[cfg(unix)]
+const HANDLES_CTRL_C: &str = concat!(
+    "#include <csignal>\n",
+    "#include <cstdio>\n",
+    "#include <unistd.h>\n",
+    "static volatile std::sig_atomic_t presses = 0;\n",
+    "static void press(int) { presses = presses + 1; }\n",
+    "static void mark(const char* name) {\n",
+    "  std::FILE* file = std::fopen(name, \"w\");\n",
+    "  std::fprintf(file, \"%ld\", static_cast<long>(getpid()));\n",
+    "  std::fclose(file);\n",
+    "}\n",
+    "int main() {\n",
+    "  std::signal(SIGINT, press);\n",
+    "  mark(\"started\");\n",
+    "  for (int i = 0, seen = 0; i < 600; i++) {\n",
+    "    if (presses > seen) { seen = presses; mark(seen == 1 ? \"first\" : \"second\"); }\n",
+    "    if (seen >= 2) return 42;\n",
+    "    usleep(50000);\n",
+    "  }\n",
+    "  return 3;\n",
+    "}\n",
+);
+
+/// Leaves `SIGINT` to its default, which ends it. Gives up after 30 seconds.
+#[cfg(unix)]
+const DIES_OF_CTRL_C: &str = concat!(
+    "#include <cstdio>\n",
+    "#include <unistd.h>\n",
+    "int main() {\n",
+    "  std::fclose(std::fopen(\"started\", \"w\"));\n",
+    "  sleep(30);\n",
+    "  return 3;\n",
+    "}\n",
+);
+
+/// Who a `SIGINT` is sent to.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum To {
+    /// The process group, as a terminal does for Ctrl-C.
+    Group,
+    /// The process `forge run` was started as, and no other.
+    Forge,
+}
+
+/// Runs `forge run` in a process group of its own and sends a `SIGINT` each
+/// time the program has made the next of `marks`. Returns the process id of
+/// forge and what it ended with.
+#[cfg(unix)]
+fn run_and_press(f: &Fixture, to: To, marks: &[&str]) -> (u32, Output) {
+    use std::{
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
+    command
+        .current_dir(&f.root)
+        .arg("--toolchain")
+        .arg(f.root.join("toolchain.toml"))
+        .arg("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    common::in_own_group(&mut command);
+    let mut forge = command.spawn().unwrap();
+    let pid = forge.id();
+    let group = -(pid as i32);
+    // SAFETY: `kill` takes plain integers; a negative pid is the group.
+    let kill = |target, signal| unsafe { libc::kill(target, signal) };
+
+    // the first mark waits for the build too
+    let give_up = Instant::now() + Duration::from_secs(120);
+    let wait_until = |done: &mut dyn FnMut() -> bool| {
+        while !done() {
+            if Instant::now() >= give_up {
+                kill(group, libc::SIGKILL);
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    };
+    for mark in marks {
+        let mut ended = false;
+        let there = wait_until(&mut || {
+            ended = forge.try_wait().unwrap().is_some();
+            ended || f.root.join(mark).exists()
+        });
+        if !there || ended {
+            break;
+        }
+        let target = match to {
+            To::Group => group,
+            To::Forge => pid as i32,
+        };
+        assert_eq!(kill(target, libc::SIGINT), 0);
+    }
+    wait_until(&mut || forge.try_wait().unwrap().is_some());
+    (pid, forge.wait_with_output().unwrap())
+}
+
+/// The program handles both presses and chooses how to end. It runs as the
+/// process `forge run` was started as, so what it ends with is what a shell
+/// sees, and a signal sent to that process alone reaches it.
+#[cfg(unix)]
+#[test]
+fn the_program_takes_forges_place_and_gets_its_signals() {
+    let Some(f) = fixture() else {
+        eprintln!("skipped: no C++ compiler");
+        return;
+    };
+    f.write("app.cpp", HANDLES_CTRL_C);
+    for to in [To::Group, To::Forge] {
+        for mark in ["started", "first", "second"] {
+            let _ = std::fs::remove_file(f.root.join(mark));
+        }
+        let (pid, out) = run_and_press(&f, to, &["started", "first"]);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(42), "{out:?} {stdout}{stderr}");
+        let program = std::fs::read_to_string(f.root.join("second")).unwrap();
+        assert_eq!(program, pid.to_string());
+        assert!(!stderr.contains("interrupted"), "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_ctrl_c_kills_is_seen_to_die_of_the_signal() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(f) = fixture() else {
+        eprintln!("skipped: no C++ compiler");
+        return;
+    };
+    f.write("app.cpp", DIES_OF_CTRL_C);
+    let (_, out) = run_and_press(&f, To::Group, &["started"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.signal(), Some(2), "{out:?} {stdout}{stderr}");
+    assert!(!stderr.contains("interrupted"), "{stderr}");
+}
+
 #[test]
 fn run_names_the_bins_when_there_are_several() {
     let Some(f) = fixture() else {

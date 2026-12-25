@@ -13,6 +13,7 @@ use forge_build::{
     build::{BuildOptions, build, build_logged, command_for},
     executor::{CommandSpec, Executor, Outcome},
     graph::{Graph, TaskKind},
+    interrupt::Interrupt,
     run_log::{RunHeader, RunLog},
 };
 
@@ -63,6 +64,7 @@ fn arg_after<'a>(args: &'a [String], flag: &str) -> &'a str {
 
 fn done(stdout: &str, stderr: &str) -> io::Result<Outcome> {
     Ok(Outcome {
+        signal: None,
         code: Some(0),
         stdout: stdout.to_string(),
         stderr: stderr.to_string(),
@@ -90,6 +92,7 @@ impl Executor for Fake {
                 Compile::Ok(o, e) => (o, e),
                 Compile::Exit(code, err) => {
                     return Ok(Outcome {
+                        signal: None,
                         code: Some(code),
                         stdout: String::new(),
                         stderr: err.to_string(),
@@ -97,6 +100,7 @@ impl Executor for Fake {
                 }
                 Compile::Killed => {
                     return Ok(Outcome {
+                        signal: None,
                         code: None,
                         stdout: String::new(),
                         stderr: String::new(),
@@ -177,7 +181,7 @@ impl Setup {
             jobs: 1,
             ..BuildOptions::default()
         };
-        let result = build_logged(&project, &graph, &self.exec, opts, &log);
+        let result = build_logged(&project, &graph, &self.exec, opts, &log, &Interrupt::new());
         (result, log.dir().unwrap().to_path_buf())
     }
 
@@ -423,7 +427,7 @@ fn a_cutoff_line_is_written_without_verbose() {
         verbose: false,
         ..BuildOptions::default()
     };
-    build_logged(&project, &graph, &s.exec, opts, &log).unwrap();
+    build_logged(&project, &graph, &s.exec, opts, &log, &Interrupt::new()).unwrap();
     assert!(read(log.dir().unwrap(), "build.log").contains("== Skipped "));
 }
 
@@ -485,7 +489,7 @@ fn entries_come_in_completion_order_with_several_jobs() {
         jobs: 4,
         ..BuildOptions::default()
     };
-    build_logged(&project, &graph, &s.exec, opts, &log).unwrap();
+    build_logged(&project, &graph, &s.exec, opts, &log, &Interrupt::new()).unwrap();
     let text = read(log.dir().unwrap(), "build.log");
     // Only what the graph orders: the archive needs util.c's object, and the
     // link needs everything. The other compile may finish before or after
@@ -520,5 +524,13 @@ fn build_without_a_log_writes_no_files_and_still_builds() {
     assert!(!s.f.root.join(project.build_dir()).join("logs").exists());
     // The disabled log is the same thing, spelled out.
     s.f.write("util.c", UTIL_COMMENT);
-    build_logged(&project, &graph, &s.exec, opts, &RunLog::disabled()).unwrap();
+    build_logged(
+        &project,
+        &graph,
+        &s.exec,
+        opts,
+        &RunLog::disabled(),
+        &Interrupt::new(),
+    )
+    .unwrap();
 }

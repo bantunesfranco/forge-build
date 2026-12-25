@@ -299,6 +299,7 @@ impl Executor for GccAndClang {
             "clang version 17.0.0\n"
         };
         Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: text.into(),
             stderr: String::new(),

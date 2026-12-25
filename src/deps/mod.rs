@@ -22,6 +22,7 @@ use crate::{
     configure::model::{Configured, IncludeDir, Settings, UnitKind, reachable, test_roots},
     executor::Executor,
     fingerprint::compiler_identity,
+    interrupt::Interrupt,
     project::Project,
     run_log::{RunLog, TimingKind, TimingResult, TimingRow},
 };
@@ -67,6 +68,9 @@ pub(crate) enum StepEnd {
     Ok,
     /// With the exit code of the program, if it ran and exited.
     Failed(Option<i32>),
+    /// Ctrl-C was pressed while it ran: however it ended, its result is not
+    /// used.
+    Interrupted,
 }
 
 /// A finished dependency step, for the run log.
@@ -105,6 +109,7 @@ impl Step<'_> {
             StepEnd::Ok => "ok".to_string(),
             StepEnd::Failed(Some(code)) => format!("FAILED (exit {code})"),
             StepEnd::Failed(None) => "FAILED".to_string(),
+            StepEnd::Interrupted => "interrupted".to_string(),
         };
         format!(
             "== {label} {} ({:.2}s, {result}) -> {}",
@@ -123,19 +128,19 @@ pub(crate) fn record_step(log: &RunLog, step: &Step) -> Option<PathBuf> {
     let (_, file) = step.names();
     let path = log.dep_output(step.name, file, step.output);
     log.entry(&step.line(log));
-    let failed = matches!(step.end, StepEnd::Failed(_));
+    let result = match step.end {
+        StepEnd::Ok => TimingResult::Ok,
+        StepEnd::Failed(_) => TimingResult::Failed,
+        StepEnd::Interrupted => TimingResult::Interrupted,
+    };
     log.timing(TimingRow {
         start_ms: step.start_ms,
         duration_ms: u64::try_from(step.duration.as_millis()).unwrap_or(u64::MAX),
         kind: step.kind,
         name: step.name.to_string(),
-        result: if failed {
-            TimingResult::Failed
-        } else {
-            TimingResult::Ok
-        },
+        result,
     });
-    if failed {
+    if result == TimingResult::Failed {
         log.note_failed_step(step.name, file);
     }
     path
@@ -215,7 +220,29 @@ pub fn reached(c: &Configured) -> BTreeSet<usize> {
 /// What the probes and builds found is kept in the build directory's
 /// `deps.db` (see [`cache`]): a result is reused while everything it depends
 /// on is as it was, unless `Project::refresh_deps` is set.
+///
+/// Once `Project::interrupt` is set no step starts, a step that ends is not
+/// recorded or reported as failed, and the result is
+/// [`ConfigError::Interrupted`].
 pub fn prepare_all(
+    project: &mut Project,
+    phase: Phase,
+    exec: &dyn Executor,
+    jobs: usize,
+) -> Result<(), ConfigError> {
+    if project.interrupt.is_set() {
+        return Err(ConfigError::Interrupted);
+    }
+    let result = prepare_reached(project, phase, exec, jobs);
+    // Whatever went wrong once Ctrl-C was pressed is its doing.
+    if project.interrupt.is_set() {
+        return Err(ConfigError::Interrupted);
+    }
+    result
+}
+
+/// What [`prepare_all`] does while it is not interrupted.
+fn prepare_reached(
     project: &mut Project,
     phase: Phase,
     exec: &dyn Executor,
@@ -292,6 +319,10 @@ fn prepare_pending(
     cache: &mut DepCache,
 ) -> Result<(), ConfigError> {
     for &unit in pending {
+        // `prepare_all` reports it.
+        if project.interrupt.is_set() {
+            break;
+        }
         let kind = project.configured.units[unit].kind;
         if kind == UnitKind::Dep(DepKind::Cmake) {
             let prepared = prepare_cmake(project, phase, unit, jobs, cache)?;
@@ -341,6 +372,7 @@ fn prepare_cmake(
         (phase == Phase::Build).then_some(jobs),
         &mut project.diagnostics,
         &project.log,
+        &project.interrupt,
         cache,
     )
     .map_err(|message| {
@@ -421,8 +453,9 @@ fn fetch_one(project: &mut Project, lock: &mut Lockfile, unit: usize) -> Result<
         &rev,
         false,
         &mut project.diagnostics,
+        &project.interrupt,
     )?;
-    checkout(&project.root, &name, &url, &commit)
+    checkout(&project.root, &name, &url, &commit, &project.interrupt)
         .map_err(|message| ConfigError::invalid(format!("dependency.{name}"), message))?;
     Ok(())
 }
@@ -475,9 +508,10 @@ pub fn update(
     let before = lock.render();
     lock.entries
         .retain(|name, _| git_deps.iter().any(|(n, _, _)| *n == name));
+    let interrupt = Interrupt::new(); // `update` keeps the default Ctrl-C
     for (name, url, rev) in &git_deps {
         if only.is_none_or(|o| o == name.as_str()) {
-            pin(&mut lock, root, name, url, rev, true, diags)?;
+            pin(&mut lock, root, name, url, rev, true, diags, &interrupt)?;
         }
     }
     save_if_changed(&path, &before, &lock)

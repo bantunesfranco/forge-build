@@ -28,6 +28,7 @@ use crate::{
     executor::Executor,
     flags,
     headers::DepFormat,
+    interrupt::Interrupt,
     lang::Lang,
     platform::{
         Toolchains, check_combination, cross_compile_warning, detect_compiler, host_os_arch,
@@ -71,6 +72,8 @@ pub struct Project {
     pub refresh_deps: bool,
     /// Where the dependency cache says why it reused a result or not.
     pub verbose: Option<Stream>,
+    /// Stops the dependency steps once set.
+    pub interrupt: Interrupt,
     /// What the tool programs answered when asked what they are.
     pub(crate) probes: ProbeCache,
 }
@@ -218,9 +221,18 @@ impl Project {
                 source,
             })?;
         let m = config::load(manifest)?;
-        let probes = ProbeCache::load(root.join(BUILD_ROOT).join(probe_cache::FILE), surroundings);
-        Self::configure_manifest(&m, root, inv, exec, prepare, probes)
-            .map_err(|e| m.locations.locate(e))
+        let mut probes =
+            ProbeCache::load(root.join(BUILD_ROOT).join(probe_cache::FILE), surroundings);
+        probes.interrupt = inv.interrupt.clone();
+        Self::configure_manifest(&m, root, inv, exec, prepare, probes).map_err(|e| {
+            // Whatever went wrong once Ctrl-C was pressed is its doing, a
+            // probe that was not run for it included.
+            if inv.interrupt.is_set() {
+                ConfigError::Interrupted
+            } else {
+                m.locations.locate(e)
+            }
+        })
     }
 
     fn configure_manifest(
@@ -333,6 +345,7 @@ impl Project {
                 .unwrap_or_else(|| Arc::new(RunLog::disabled())),
             refresh_deps: inv.refresh_deps,
             verbose: inv.verbose,
+            interrupt: inv.interrupt.clone(),
             probes,
         };
         if prepare {

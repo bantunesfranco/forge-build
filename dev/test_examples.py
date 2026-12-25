@@ -18,9 +18,11 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -1201,6 +1203,132 @@ def test_dependency_cache_and_logs(temp_root: Path) -> None:
     print("[PASS] dependency-cache-and-logs")
 
 
+def write_slow_compiler(script: Path, compiler: str, state: Path) -> None:
+    """Write a `compiler` wrapper whose compiles, after the first, do not end.
+
+    Such a compile leaves `waiting-<source name>` in `state` and sleeps until
+    it is interrupted. With `FORGE_EXAMPLES_NO_DELAY` set every compile goes
+    straight to the compiler; forge does not watch that variable, so setting it
+    rebuilds nothing.
+
+    The first compile is the one that creates `state/first`; the shell does
+    that in one step, which `mkdir` does not on every system.
+    """
+    state_dir = shlex.quote(str(state))
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ -z "$FORGE_EXAMPLES_NO_DELAY" ]; then\n'
+        "    previous=\n"
+        '    for argument in "$@"; do\n'
+        '        if [ "$previous" = -c ]; then\n'
+        f"            if ! (set -C; : > {state_dir}/first) 2>/dev/null; then\n"
+        f'                : > {state_dir}/"waiting-${{argument##*/}}"\n'
+        "                exec sleep 120\n"
+        "            fi\n"
+        "        fi\n"
+        '        previous="$argument"\n'
+        "    done\n"
+        "fi\n"
+        f'exec {shlex.quote(compiler)} "$@"\n'
+    )
+    script.chmod(0o755)
+
+
+def interrupted_build(
+    project: Path, env: dict[str, str], state: Path
+) -> tuple[int, str, str]:
+    """Build two at a time, press Ctrl-C once two compiles are waiting.
+
+    Returns forge's exit code, stdout and stderr. The interrupt is a `SIGINT`
+    to the process group forge and its compilers are in, as from a terminal.
+    """
+    process = subprocess.Popen(
+        [str(FORGE), "build", "-j", "2", "--manifest", str(project / "project.toml")],
+        cwd=project,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        # Were this script started with SIGINT ignored, forge would keep it so.
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    )
+    try:
+        give_up = time.monotonic() + 60
+        while len(list(state.glob("waiting-*"))) < 2:
+            ended = process.poll() is not None
+            if ended or time.monotonic() > give_up:
+                if not ended:
+                    os.killpg(process.pid, signal.SIGKILL)
+                stdout, stderr = process.communicate()
+                raise IntegrationTestFailure(
+                    "the build ended or stalled before two compiles were waiting:\n"
+                    f"stdout:\n{stdout}\nstderr:\n{stderr}"
+                )
+            time.sleep(0.01)
+        os.killpg(process.pid, signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=60)
+    except subprocess.TimeoutExpired as error:
+        raise IntegrationTestFailure("forge did not stop on SIGINT") from error
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+    return process.returncode, stdout, stderr
+
+
+def test_interrupt(temp_root: Path) -> None:
+    """An interrupted build exits 130, and the next one does only the rest."""
+    print("[TEST] interrupt")
+
+    if sys.platform == "win32":
+        print("[SKIP] interrupt: it sends SIGINT to a process group, on Linux and macOS only")
+        return
+
+    root = temp_root / "interrupt"
+    root.mkdir()
+    # Three compiles: one gets through, and two keep both jobs busy.
+    project = copy_project(require_project("shared-library"), root)
+    state = root / "state"
+    state.mkdir()
+    compiler = os.environ.get("CXX") or shutil.which("clang++") or "g++"
+    wrapper = root / "slow-cxx"
+    write_slow_compiler(wrapper, shutil.which(compiler) or compiler, state)
+
+    # The same compiler for every build here, so that the commands are the same.
+    env = {**os.environ, "CXX": str(wrapper)}
+    env.pop("FORGE_EXAMPLES_NO_DELAY", None)
+    code, stdout, stderr = interrupted_build(project, env, state)
+    if code != 130 or "Build interrupted: kept 1 finished task(s)" not in stderr:
+        raise IntegrationTestFailure(
+            "expected exit code 130 and one kept task from the interrupted build, "
+            f"got {code}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        )
+    unfinished = sorted(p.name[len("waiting-") :] for p in state.glob("waiting-*"))
+
+    env["FORGE_EXAMPLES_NO_DELAY"] = "1"
+    output = build(project, env=env).stdout
+    compiled = sorted(
+        line.rsplit("/", 1)[-1] for line in progress_lines(output, "Compiling")
+    )
+    if compiled != unfinished:
+        raise IntegrationTestFailure(
+            f"expected the next build to compile only {unfinished}, "
+            f"got {compiled}:\n{output}"
+        )
+    run_program(
+        project,
+        "shared-library",
+        "debug",
+        PROJECTS["shared-library"]["expected_output"],
+    )
+    again = build(project, env=env).stdout
+    if "Build is up to date" not in again:
+        raise IntegrationTestFailure(f"the build after that was not up to date:\n{again}")
+
+    print("[PASS] interrupt")
+
+
 def main() -> int:
     if not FORGE.is_file():
         print(
@@ -1251,6 +1379,7 @@ def main() -> int:
             test_watched_environment(temp_root)
             test_dependency_header(temp_root)
             test_dependency_cache_and_logs(temp_root)
+            test_interrupt(temp_root)
 
     except (IntegrationTestFailure, OSError) as error:
         print(f"\n[FAIL] {error}", file=sys.stderr)

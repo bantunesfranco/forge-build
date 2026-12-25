@@ -22,6 +22,7 @@ pub mod graph;
 pub mod headers;
 pub mod init;
 pub mod install;
+pub mod interrupt;
 pub mod lang;
 pub mod pkgconfig;
 pub mod planner;
@@ -38,13 +39,14 @@ pub mod watched_env;
 pub fn cli_main() -> std::process::ExitCode {
     match cli::run() {
         Ok(0) => std::process::ExitCode::SUCCESS,
-        // `forge run` passes the program's exit code on, whatever its size.
+        // `forge run` passes the program's exit code on, whatever its size
+        // (on Unix it becomes the program instead).
         Ok(code) => std::process::exit(code),
         Err(e) => {
             for line in cli::error_report(e.as_ref()) {
                 eprintln!("{line}");
             }
-            std::process::ExitCode::FAILURE
+            std::process::ExitCode::from(cli::failure_code(&interrupt::Interrupt::process()))
         }
     }
 }

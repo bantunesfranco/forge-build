@@ -273,6 +273,7 @@ impl Executor for Fake {
         fs::write(spec.cwd.join(out), bytes).unwrap();
         self.ran.lock().unwrap().push(what);
         Ok(Outcome {
+            signal: None,
             code: Some(0),
             stdout: String::new(),
             stderr: String::new(),

@@ -6,8 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use forge_build::install::{
-    InstallError, InstallFile, InstallLibrary, InstallPlan, LibraryKind, install_files,
+use forge_build::{
+    install::{InstallError, InstallFile, InstallLibrary, InstallPlan, LibraryKind, install_files},
+    interrupt::Interrupt,
 };
 
 fn file(source: &Path, root: &Path, relative: &str, executable: bool) -> InstallFile {
@@ -47,7 +48,7 @@ fn plan(root: &Path, files: Vec<InstallFile>, headers: Vec<InstallFile>) -> Inst
 
 fn run(plan: &InstallPlan, pcs: &[(PathBuf, String)]) -> (Result<(), InstallError>, String) {
     let mut out = Vec::new();
-    let result = install_files(plan, pcs, &mut out);
+    let result = install_files(plan, pcs, &mut out, &Interrupt::new());
     (result, String::from_utf8(out).unwrap())
 }
 
@@ -121,6 +122,91 @@ fn the_executable_bit_is_set_for_programs_only() {
     let mode = |rel: &str| fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode("bin/app"), 0o755);
     assert_eq!(mode("include/data.h"), 0o644);
+}
+
+/// Sets the flag once `after` lines are out.
+struct PressingOutput {
+    printed: Vec<u8>,
+    after: usize,
+    interrupt: Interrupt,
+}
+
+impl std::io::Write for PressingOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.printed.extend_from_slice(buf);
+        if self.printed.iter().filter(|&&b| b == b'\n').count() >= self.after {
+            self.interrupt.set();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn once_interrupted_no_further_file_is_installed() {
+    // the programs and libraries, then the headers, then the `.pc` files
+    let installed = [
+        "bin/app",
+        "lib/libutil.a",
+        "include/util.hpp",
+        "lib/pkgconfig/util.pc",
+    ];
+    for after in 0..=installed.len() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        fs::write(&src, "new").unwrap();
+        let root = t.path().join("prefix");
+        let p = plan(
+            &root,
+            vec![
+                file(&src, &root, installed[0], true),
+                file(&src, &root, installed[1], false),
+            ],
+            vec![file(&src, &root, installed[2], false)],
+        );
+        let pcs = vec![(p.libraries[0].pc_path.clone(), "Name: util\n".to_string())];
+        // what was there before is neither replaced nor removed
+        for &path in &installed[after..] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), "old").unwrap();
+        }
+        let interrupt = Interrupt::new();
+        if after == 0 {
+            interrupt.set();
+        }
+        let mut out = PressingOutput {
+            printed: Vec::new(),
+            after,
+            interrupt: interrupt.clone(),
+        };
+
+        let result = install_files(&p, &pcs, &mut out, &interrupt);
+
+        if after == installed.len() {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result,
+                Err(InstallError::Interrupted {
+                    installed: after,
+                    total: installed.len(),
+                })
+            );
+        }
+        let lines: Vec<String> = installed[..after]
+            .iter()
+            .map(|path| format!("Installing {path}"))
+            .collect();
+        let printed = String::from_utf8(out.printed).unwrap();
+        assert_eq!(printed.lines().collect::<Vec<_>>(), lines);
+        for (i, path) in installed.iter().enumerate() {
+            let text = fs::read_to_string(root.join(path)).unwrap();
+            assert_eq!(text == "old", i >= after, "{after}: {path}: {text}");
+        }
+    }
 }
 
 #[test]

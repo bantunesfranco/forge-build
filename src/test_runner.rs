@@ -2,7 +2,8 @@
 //! at a time, each in the manifest directory, output captured and printed in
 //! one piece when the program finishes. A timeout kills the program and
 //! everything it started: on Unix its process group, on Windows a job object
-//! the program is put in before it runs.
+//! the program is put in before it runs. Ctrl-C kills every running program the
+//! same way, and no further one starts.
 
 use std::{
     io::{Read, Write},
@@ -18,6 +19,7 @@ use std::{
 };
 
 use crate::{
+    interrupt::{self, Interrupt, ended_by_ctrl_c},
     project::{BuildTargetKind, Project},
     run_log::{RunLog, TimingKind, TimingResult, TimingRow},
 };
@@ -30,7 +32,7 @@ pub const TEST_LOG: &str = "test.log";
 /// was read until then is all there is.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 
-/// How often a program with a timeout is checked.
+/// How often a running program is checked, for its timeout and for Ctrl-C.
 const POLL: Duration = Duration::from_millis(5);
 
 /// One program to run.
@@ -50,7 +52,8 @@ pub struct TestRun {
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
-    /// At most this many programs at a time (at least 1).
+    /// At most this many programs at a time: at least 1, and no more than
+    /// [`interrupt::MAX_GROUPS`].
     pub jobs: usize,
     /// Also print the output of programs that pass.
     pub verbose: bool,
@@ -75,12 +78,15 @@ pub struct Summary {
     pub passed: Vec<String>,
     /// The program's name and why it failed (`exit 3`, `timed out after 10s`).
     pub failed: Vec<(String, String)>,
+    /// `Some` when Ctrl-C ended the run: how many programs neither passed nor
+    /// failed, being stopped or never started.
+    pub interrupted: Option<usize>,
 }
 
 impl Summary {
-    /// Everything passed (the exit code is 0 only then).
+    /// Everything ran and passed (the exit code is 0 only then).
     pub fn success(&self) -> bool {
-        self.failed.is_empty()
+        self.interrupted.is_none() && self.failed.is_empty()
     }
 }
 
@@ -123,33 +129,44 @@ pub fn runs_for(project: &Project, programs: &[String]) -> Result<Vec<TestRun>, 
 /// Runs the programs and prints the report to `out`: a line per program as it
 /// finishes, then the totals.
 pub fn run_tests(runs: Vec<TestRun>, opts: &RunOptions, out: &mut dyn Write) -> Summary {
-    run_tests_logged(runs, opts, out, &RunLog::disabled())
+    let interrupt = Interrupt::new(); // never set
+    run_tests_logged(runs, opts, out, &RunLog::disabled(), &interrupt)
 }
 
 /// Like [`run_tests`], and writes the same report to the run log's
 /// `test.log`, with the output of the programs that passed too, and a `test`
 /// row per program to its `timings.tsv`.
+///
+/// Once `interrupt` is set no program starts, and the running ones are killed
+/// with all they started. A program that passes all the same is reported as
+/// passed. One that was killed, or that fails from then on, is neither passed
+/// nor failed: nothing of it is printed, but `test.log` keeps its output. A
+/// program that had failed by then stays failed.
 pub fn run_tests_logged(
     runs: Vec<TestRun>,
     opts: &RunOptions,
     out: &mut dyn Write,
     log: &RunLog,
+    interrupt: &Interrupt,
 ) -> Summary {
-    let jobs = opts.jobs.max(1);
+    let jobs = at_once(opts.jobs);
     let mut summary = Summary::default();
     let mut started_ms = vec![0u64; runs.len()];
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let (mut next, mut running) = (0, 0);
-        while next < runs.len() || running > 0 {
-            while running < jobs && next < runs.len() {
+        loop {
+            while running < jobs && next < runs.len() && !interrupt.is_set() {
                 let (run, tx, index) = (&runs[next], tx.clone(), next);
                 started_ms[index] = log.elapsed_ms();
                 scope.spawn(move || {
-                    let _ = tx.send((index, execute(run, &opts.extra_args)));
+                    let _ = tx.send((index, execute(run, &opts.extra_args, interrupt)));
                 });
                 next += 1;
                 running += 1;
+            }
+            if running == 0 {
+                break;
             }
             let (index, finished) = rx.recv().expect("a test worker panicked");
             running -= 1;
@@ -162,12 +179,16 @@ pub fn run_tests_logged(
                 result: match finished.ending {
                     Ending::Passed => TimingResult::Ok,
                     Ending::Failed(_) => TimingResult::Failed,
+                    Ending::Interrupted => TimingResult::Interrupted,
                 },
             });
             log.append_file(TEST_LOG, &program_report(name, &finished, true));
             report(name, finished, opts.verbose, &mut summary, out);
         }
     });
+    summary.interrupted = interrupt
+        .is_set()
+        .then(|| runs.len() - summary.passed.len() - summary.failed.len());
     let totals = totals_report(&summary);
     let _ = out.write_all(totals.as_bytes());
     let _ = out.flush();
@@ -175,10 +196,19 @@ pub fn run_tests_logged(
     summary
 }
 
+/// How many programs run at once when `jobs` are asked for. Every running
+/// one must have a place among the groups that a second Ctrl-C kills.
+fn at_once(jobs: usize) -> usize {
+    jobs.clamp(1, interrupt::MAX_GROUPS)
+}
+
 /// How one program ended.
 enum Ending {
     Passed,
     Failed(String),
+    /// Ctrl-C stopped it, or it failed once forge was interrupted: it neither
+    /// passed nor failed.
+    Interrupted,
 }
 
 struct Finished {
@@ -194,6 +224,7 @@ fn program_report(name: &str, finished: &Finished, with_output: bool) -> String 
     let _ = match &finished.ending {
         Ending::Passed => writeln!(buf, "{}", pass_line(name, finished.elapsed)),
         Ending::Failed(why) => writeln!(buf, "{}", fail_line(name, why)),
+        Ending::Interrupted => writeln!(buf, "INTERRUPTED {name}"),
     };
     if with_output {
         let _ = write_captured(&mut buf, &finished.stdout);
@@ -209,12 +240,18 @@ fn report(
     summary: &mut Summary,
     out: &mut dyn Write,
 ) {
+    let shown = match finished.ending {
+        Ending::Passed => verbose,
+        Ending::Failed(_) => true,
+        // It has no result, and what it printed on the way down is noise.
+        Ending::Interrupted => return,
+    };
     // Write errors (a closed pipe) must not stop the run or panic.
-    let shown = verbose || matches!(finished.ending, Ending::Failed(_));
     let _ = out.write_all(program_report(name, &finished, shown).as_bytes());
     match finished.ending {
         Ending::Passed => summary.passed.push(name.to_string()),
         Ending::Failed(why) => summary.failed.push((name.to_string(), why)),
+        Ending::Interrupted => {}
     }
     let _ = out.flush();
 }
@@ -251,11 +288,15 @@ fn fail_line(name: &str, why: &str) -> String {
 }
 
 fn totals_line(summary: &Summary) -> String {
-    format!(
+    let counts = format!(
         "{} passed, {} failed",
         summary.passed.len(),
         summary.failed.len()
-    )
+    );
+    match summary.interrupted {
+        None => counts,
+        Some(not_run) => format!("Test run interrupted: {counts}, {not_run} not run"),
+    }
 }
 
 /// A timeout the way the manifest writes it: `10s`, `2m`, `1h`, `500ms`.
@@ -291,9 +332,42 @@ fn exit_reason(status: ExitStatus) -> Option<String> {
     Some("exit status unknown".into())
 }
 
+/// A failure that comes once forge is interrupted is the Ctrl-C's doing.
+/// `interrupted` is the flag as it was when the failure happened.
+fn failure(why: String, interrupted: bool) -> Ending {
+    if interrupted {
+        Ending::Interrupted
+    } else {
+        Ending::Failed(why)
+    }
+}
+
+/// What the end of the wait for a program makes of it.
+fn ending_of(waited: Waited, timeout: Option<Duration>, interrupt: &Interrupt) -> Ending {
+    match waited {
+        Waited::Interrupted => Ending::Interrupted,
+        // It ran out of time before there was a Ctrl-C.
+        Waited::TimedOut => Ending::Failed(format!(
+            "timed out after {}",
+            format_duration(timeout.unwrap_or_default())
+        )),
+        Waited::Exited(Err(e), interrupted) => failure(format!("could not wait: {e}"), interrupted),
+        Waited::Exited(Ok(status), interrupted) => {
+            // On Windows the program shares forge's console, so Ctrl-C can end
+            // it before forge's handler has run. On Unix it has a process group
+            // of its own: a `SIGINT` that ends it is not the terminal's.
+            let ctrl_c = cfg!(windows) && ended_by_ctrl_c(status.code(), None);
+            if ctrl_c {
+                interrupt.set();
+            }
+            exit_reason(status).map_or(Ending::Passed, |why| failure(why, interrupted || ctrl_c))
+        }
+    }
+}
+
 /// Starts the program, waits for it (and for its timeout), and collects its
 /// output.
-fn execute(run: &TestRun, extra_args: &[String]) -> Finished {
+fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finished {
     let started = Instant::now();
     let mut cmd = Command::new(&run.program);
     cmd.args(&run.args)
@@ -302,32 +376,42 @@ fn execute(run: &TestRun, extra_args: &[String]) -> Finished {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Counted as starting until the program's group is registered, so that no
+    // second press ends forge in between and leaves it running.
+    let spawning = interrupt::spawning();
+    // The scheduler looked at the flag before this thread ran.
+    if interrupt.is_set() {
+        return Finished {
+            ending: Ending::Interrupted,
+            elapsed: Duration::ZERO,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+    }
     // Started in its own process group (Unix) or job object (Windows), so a
-    // timeout can kill everything it started.
+    // timeout or Ctrl-C can kill everything it started.
     let (mut child, tree) = match process_tree::spawn(&mut cmd) {
         Ok(started) => started,
         Err(e) => {
             return Finished {
-                ending: Ending::Failed(format!("could not start: {e}")),
+                ending: failure(format!("could not start: {e}"), interrupt.is_set()),
                 elapsed: started.elapsed(),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             };
         }
     };
+    // The group does not get the terminal's Ctrl-C, so the second press, which
+    // ends forge at once, has to know it.
+    let group = interrupt::register_group(child.id() as i32);
+    drop(spawning);
     let stdout = Capture::start(child.stdout.take());
     let stderr = Capture::start(child.stderr.take());
 
-    let status = wait(&mut child, &tree, run.timeout);
+    let waited = wait(&mut child, &tree, run.timeout, interrupt);
+    drop(group);
     let elapsed = started.elapsed();
-    let ending = match status {
-        None => Ending::Failed(format!(
-            "timed out after {}",
-            format_duration(run.timeout.unwrap_or_default())
-        )),
-        Some(Err(e)) => Ending::Failed(format!("could not wait: {e}")),
-        Some(Ok(s)) => exit_reason(s).map_or(Ending::Passed, Ending::Failed),
-    };
+    let ending = ending_of(waited, run.timeout, interrupt);
 
     let deadline = Instant::now() + PIPE_GRACE;
     Finished {
@@ -338,32 +422,49 @@ fn execute(run: &TestRun, extra_args: &[String]) -> Finished {
     }
 }
 
-/// `None` when it ran past `timeout` and was killed (with all it started).
+/// How the wait for a program ended.
+enum Waited {
+    /// By itself, or the wait failed; and whether forge had been interrupted
+    /// when that was seen.
+    Exited(std::io::Result<ExitStatus>, bool),
+    /// It ran past its timeout and was killed, with all it started.
+    TimedOut,
+    /// Ctrl-C: it was killed, with all it started.
+    Interrupted,
+}
+
+/// Waits for the program, killing it at its timeout or once interrupted.
 fn wait(
     child: &mut Child,
     tree: &process_tree::Tree,
     timeout: Option<Duration>,
-) -> Option<std::io::Result<ExitStatus>> {
-    let Some(timeout) = timeout else {
-        return Some(child.wait());
-    };
+    interrupt: &Interrupt,
+) -> Waited {
     // A timeout too large to add to the clock (the manifest caps them at a
     // year, but `TestRun::timeout` is public) is no timeout at all.
-    let Some(deadline) = Instant::now().checked_add(timeout) else {
-        return Some(child.wait());
-    };
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(Ok(status)),
+            Ok(Some(status)) => return Waited::Exited(Ok(status), interrupt.is_set()),
             Ok(None) => {}
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Waited::Exited(Err(e), interrupt.is_set()),
         }
-        if Instant::now() >= deadline {
-            tree.kill(child);
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(POLL);
+        let why = if interrupt.is_set() {
+            Waited::Interrupted
+        } else if deadline.is_some_and(|d| Instant::now() >= d) {
+            Waited::TimedOut
+        } else {
+            thread::sleep(POLL);
+            continue;
+        };
+        tree.kill(child);
+        return match (why, child.wait()) {
+            // It had passed before the kill reached it.
+            (Waited::Interrupted, Ok(status)) if status.success() => {
+                Waited::Exited(Ok(status), true)
+            }
+            (why, _) => why,
+        };
     }
 }
 
@@ -613,6 +714,15 @@ mod tests {
     }
 
     #[test]
+    fn no_more_programs_run_at_once_than_can_be_registered() {
+        assert_eq!(at_once(0), 1);
+        assert_eq!(at_once(8), 8);
+        assert_eq!(at_once(interrupt::MAX_GROUPS), interrupt::MAX_GROUPS);
+        assert_eq!(at_once(interrupt::MAX_GROUPS + 1), interrupt::MAX_GROUPS);
+        assert_eq!(at_once(usize::MAX), interrupt::MAX_GROUPS);
+    }
+
+    #[test]
     fn lines_have_the_documented_shape() {
         assert_eq!(
             pass_line("engine/unit/pool", Duration::from_millis(123)),
@@ -631,6 +741,159 @@ mod tests {
         s.failed.push(("b".into(), "exit 1".into()));
         assert!(!s.success());
         assert_eq!(totals_line(&s), "1 passed, 1 failed");
+        s.failed.clear();
+        s.interrupted = Some(0);
+        assert!(!s.success(), "an interrupted run is not a successful one");
+        s.interrupted = Some(2);
+        assert_eq!(
+            totals_line(&s),
+            "Test run interrupted: 1 passed, 0 failed, 2 not run"
+        );
+    }
+
+    /// The status of a program that exited with `code`.
+    fn exited(code: i32) -> ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code as u32)
+        }
+    }
+
+    #[test]
+    fn once_interrupted_a_failure_does_not_count_and_a_pass_does() {
+        let interrupt = Interrupt::new();
+        let of = |waited| ending_of(waited, Some(Duration::from_secs(1)), &interrupt);
+        assert!(matches!(
+            of(Waited::Exited(Ok(exited(3)), false)),
+            Ending::Failed(why) if why == "exit 3"
+        ));
+        interrupt.set();
+        assert!(matches!(
+            of(Waited::Exited(Ok(exited(0)), true)),
+            Ending::Passed
+        ));
+        assert!(matches!(
+            of(Waited::Exited(Ok(exited(3)), true)),
+            Ending::Interrupted
+        ));
+        let broken = std::io::Error::other("broken");
+        assert!(matches!(
+            of(Waited::Exited(Err(broken), true)),
+            Ending::Interrupted
+        ));
+        assert!(matches!(of(Waited::Interrupted), Ending::Interrupted));
+        // the wait looks for the Ctrl-C first: this one ran out of time before
+        assert!(matches!(of(Waited::TimedOut), Ending::Failed(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_ctrl_c_ended_sets_the_flag() {
+        let interrupt = Interrupt::new();
+        let status = exited(crate::interrupt::STATUS_CONTROL_C_EXIT);
+        let ending = ending_of(Waited::Exited(Ok(status), false), None, &interrupt);
+        assert!(matches!(ending, Ending::Interrupted));
+        assert!(interrupt.is_set());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_sigint_ended_on_its_own_is_a_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        let interrupt = Interrupt::new();
+        let status = ExitStatus::from_raw(libc::SIGINT);
+        let ending = ending_of(Waited::Exited(Ok(status), false), None, &interrupt);
+        assert!(matches!(ending, Ending::Failed(why) if why == "killed by signal 2"));
+        assert!(!interrupt.is_set());
+    }
+
+    #[test]
+    fn a_program_that_had_passed_is_not_taken_for_a_killed_one() {
+        let mut cmd = exit_0();
+        let (mut child, tree) = process_tree::spawn(&mut cmd).unwrap();
+        child.wait().unwrap();
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        let waited = wait(&mut child, &tree, None, &interrupt);
+        assert!(matches!(waited, Waited::Exited(Ok(status), _) if status.success()));
+    }
+
+    #[test]
+    fn a_failure_seen_before_the_interrupt_stays_one_when_classified_after_it() {
+        let interrupt = Interrupt::new();
+        let mut cmd = shell("exit 3");
+        let (mut child, tree) = process_tree::spawn(&mut cmd).unwrap();
+        let waited = wait(&mut child, &tree, None, &interrupt);
+        interrupt.set();
+        let ending = ending_of(waited, None, &interrupt);
+        assert!(matches!(ending, Ending::Failed(why) if why == "exit 3"));
+    }
+
+    #[test]
+    fn a_worker_that_runs_after_the_interrupt_starts_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let flag = if cfg!(windows) { "/C" } else { "-c" };
+        let run = TestRun {
+            name: "t".into(),
+            program: PathBuf::from(if cfg!(windows) { "cmd" } else { "sh" }),
+            cwd: d.path().to_path_buf(),
+            args: vec![flag.into(), "echo x > started".into()],
+            timeout: None,
+        };
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        let finished = execute(&run, &[], &interrupt);
+        assert!(matches!(finished.ending, Ending::Interrupted));
+        // A program that was started and killed has taken some time.
+        assert_eq!(finished.elapsed, Duration::ZERO);
+        assert!(!d.path().join("started").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_programs_group_is_registered_until_the_program_is_reaped() {
+        use crate::interrupt::registered_groups;
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("pid");
+        // The program leaves its pid, which is the id of its group.
+        for (then, press) in [("sleep 1", false), ("sleep 30.611", true)] {
+            let _ = std::fs::remove_file(&pidfile);
+            let script = format!("echo $$ > pid.tmp; mv pid.tmp pid; {then}");
+            let run = TestRun {
+                name: "t".into(),
+                program: PathBuf::from("sh"),
+                cwd: d.path().to_path_buf(),
+                args: vec!["-c".into(), script],
+                timeout: None,
+            };
+            let interrupt = Interrupt::new();
+            let watcher = {
+                let (interrupt, pidfile) = (interrupt.clone(), pidfile.clone());
+                thread::spawn(move || {
+                    let give_up = Instant::now() + Duration::from_secs(20);
+                    while !pidfile.exists() && Instant::now() < give_up {
+                        thread::sleep(POLL);
+                    }
+                    let pid = std::fs::read_to_string(&pidfile).unwrap();
+                    let pid: i32 = pid.trim().parse().unwrap();
+                    let registered = registered_groups().contains(&pid);
+                    if press {
+                        interrupt.set();
+                    }
+                    (pid, registered)
+                })
+            };
+            execute(&run, &[], &interrupt);
+            let (pid, registered) = watcher.join().unwrap();
+            assert!(registered, "{then}: not registered while running");
+            assert!(!registered_groups().contains(&pid), "{then}: left behind");
+        }
     }
 
     #[test]
@@ -644,18 +907,25 @@ mod tests {
 
     #[test]
     fn a_timeout_too_large_for_the_clock_waits_for_the_program() {
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "exit 0"]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", "exit 0"]);
-            c
-        };
+        let mut cmd = exit_0();
         let (mut child, tree) = process_tree::spawn(&mut cmd).unwrap();
-        let status = wait(&mut child, &tree, Some(Duration::MAX));
-        assert!(status.unwrap().unwrap().success());
+        let waited = wait(&mut child, &tree, Some(Duration::MAX), &Interrupt::new());
+        assert!(matches!(waited, Waited::Exited(Ok(status), false) if status.success()));
+    }
+
+    fn exit_0() -> Command {
+        shell("exit 0")
+    }
+
+    fn shell(script: &str) -> Command {
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let mut cmd = Command::new(shell);
+        cmd.args([flag, script]);
+        cmd
     }
 
     /// Kills the program when the test ends, passed or not.
