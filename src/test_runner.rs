@@ -52,7 +52,8 @@ pub struct TestRun {
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
-    /// At most this many programs at a time (at least 1).
+    /// At most this many programs at a time: at least 1, and no more than
+    /// [`interrupt::MAX_GROUPS`].
     pub jobs: usize,
     /// Also print the output of programs that pass.
     pub verbose: bool,
@@ -148,7 +149,7 @@ pub fn run_tests_logged(
     log: &RunLog,
     interrupt: &Interrupt,
 ) -> Summary {
-    let jobs = opts.jobs.max(1);
+    let jobs = at_once(opts.jobs);
     let mut summary = Summary::default();
     let mut started_ms = vec![0u64; runs.len()];
     thread::scope(|scope| {
@@ -193,6 +194,12 @@ pub fn run_tests_logged(
     let _ = out.flush();
     log.append_file(TEST_LOG, &totals);
     summary
+}
+
+/// How many programs run at once when `jobs` are asked for. Every running
+/// one must have a place among the groups that a second Ctrl-C kills.
+fn at_once(jobs: usize) -> usize {
+    jobs.clamp(1, interrupt::MAX_GROUPS)
 }
 
 /// How one program ended.
@@ -700,6 +707,15 @@ mod tests {
         assert_eq!(f(3_600_000), "1h");
         assert_eq!(f(7_200_000), "2h");
         assert_eq!(format_duration(Duration::from_micros(1500)), "0.002s");
+    }
+
+    #[test]
+    fn no_more_programs_run_at_once_than_can_be_registered() {
+        assert_eq!(at_once(0), 1);
+        assert_eq!(at_once(8), 8);
+        assert_eq!(at_once(interrupt::MAX_GROUPS), interrupt::MAX_GROUPS);
+        assert_eq!(at_once(interrupt::MAX_GROUPS + 1), interrupt::MAX_GROUPS);
+        assert_eq!(at_once(usize::MAX), interrupt::MAX_GROUPS);
     }
 
     #[test]

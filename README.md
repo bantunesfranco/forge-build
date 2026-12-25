@@ -306,7 +306,8 @@ output follows its line; `-v` shows it for passing programs too. The exit code i
 every selected program passed and 1 if any failed or anything went wrong before
 running. A program that runs past its `timeout` fails (`FAIL scenes (timed out after
 2m)`), and it is killed with every process it started. Programs run in the manifest
-directory. `--target` must be the host's platform, except with `--list`.
+directory. `--target` must be the host's platform, except with `--list`. At most 256
+programs run at once, whatever `-j` says.
 
 ### Installing
 

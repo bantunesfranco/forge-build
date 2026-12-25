@@ -182,18 +182,18 @@ impl Drop for PassThrough {
     }
 }
 
-/// How many test process groups can be registered at once.
-#[cfg(unix)]
-const SLOTS: usize = 256;
+/// How many test process groups can be registered at once. The test runner
+/// runs no more programs than this, so that none goes unregistered.
+pub const MAX_GROUPS: usize = 256;
 
 /// The process groups the second press kills; 0 is a free slot.
 #[cfg(unix)]
-struct Groups([AtomicI32; SLOTS]);
+struct Groups([AtomicI32; MAX_GROUPS]);
 
 #[cfg(unix)]
 impl Groups {
     const fn new() -> Groups {
-        Groups([const { AtomicI32::new(0) }; SLOTS])
+        Groups([const { AtomicI32::new(0) }; MAX_GROUPS])
     }
 
     fn register(&'static self, pgid: i32) -> GroupGuard {
@@ -241,9 +241,9 @@ impl Drop for GroupGuard {
 }
 
 /// Registers a test's process group (Unix), so that a second Ctrl-C kills it
-/// too: it is not in the terminal's group. There are 256 slots; when all are
-/// taken the group is left out, and would outlive a second press. On Windows
-/// this does nothing: the job objects kill the tests when forge exits.
+/// too: it is not in the terminal's group. There are [`MAX_GROUPS`] slots; when
+/// all are taken the group is left out, and would outlive a second press. On
+/// Windows this does nothing: the job objects kill the tests when forge exits.
 pub fn register_group(pgid: i32) -> GroupGuard {
     #[cfg(unix)]
     {
@@ -492,15 +492,15 @@ mod tests {
     #[test]
     fn a_full_table_leaves_further_groups_out() {
         static TABLE: Groups = Groups::new();
-        let mut guards: Vec<_> = (0..SLOTS as i32)
+        let mut guards: Vec<_> = (0..MAX_GROUPS as i32)
             .map(|i| TABLE.register(1000 + i))
             .collect();
         let extra = TABLE.register(5);
-        assert_eq!(registered(&TABLE).len(), SLOTS);
+        assert_eq!(registered(&TABLE).len(), MAX_GROUPS);
         assert!(!registered(&TABLE).contains(&5));
         // dropping the guard of a group that never got a slot frees none
         drop(extra);
-        assert_eq!(registered(&TABLE).len(), SLOTS);
+        assert_eq!(registered(&TABLE).len(), MAX_GROUPS);
         guards.pop();
         let _late = TABLE.register(5);
         assert!(registered(&TABLE).contains(&5));
