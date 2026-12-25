@@ -1852,6 +1852,9 @@ cxx = \"my-c++\"
             "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\n",
         )
         .unwrap();
+        // forge does not trust a file written in the clock tick of a compile's
+        // launch, as the test's files could be.
+        crate::tool_cache::settle();
         let (manifest, tc) = (root.join("project.toml"), root.join("tc.toml"));
         let mut all = vec![
             "--manifest",

@@ -26,6 +26,13 @@ impl Executor for VersionStub {
     }
 }
 
+/// Waits for the clock tick to end: forge does not trust a file written in the
+/// tick of a compile's launch, and a test's files would be. A tick is at most
+/// 16 ms (Windows).
+pub fn settle() {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
 /// A project directory with a `project.toml` and a `toolchain.toml`.
 pub struct Fixture {
     pub _dir: TempDir, // dropping it deletes the directory
@@ -58,6 +65,7 @@ impl Fixture {
         let p = self.root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
+        settle();
     }
 
     pub fn touch(&self, rel: &str) {

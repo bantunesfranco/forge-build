@@ -282,8 +282,13 @@ jobs:
       - name: Prepare the Wine prefix
         run: wineboot --init
 
+      # The skipped tests need the system time to be the clock that files are
+      # stamped by. Under Wine it can run ahead of the host's file times.
       - name: Rust tests (Windows build, under Wine)
-        run: cargo test --locked --target "$TARGET" --all-targets
+        run: >-
+          cargo test --locked --target "$TARGET" --all-targets --
+          --skip a_written_file_is_not_older_than_a_time_taken_before
+          --skip a_header_written_as_its_compile_starts_is_compiled_again
 
   coverage:
     name: Rust coverage (Ubuntu)

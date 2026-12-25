@@ -386,3 +386,42 @@ fn skipping_is_silent_without_verbose() {
     let stdout = scenario_output("quiet");
     assert!(!stdout.contains("Skipping"), "{stdout}");
 }
+
+/// Rewrites `util.h` as `util.c` compiles, as an editor saving would, right
+/// after the launch and after the compiler has read the header.
+struct Saving<'a>(&'a Fake);
+
+impl Executor for Saving<'_> {
+    fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+        let compile = spec.args.iter().any(|a| a == "-c");
+        if !compile || arg_after(&spec.args, "-c") != "util.c" {
+            return self.0.run(spec);
+        }
+        fs::write(spec.cwd.join("util.h"), "#define UTIL 2\n").unwrap();
+        let outcome = self.0.run(spec)?;
+        let out = arg_after(&spec.args, "-o");
+        let depfile = spec.cwd.join(arg_after(&spec.args, "-MF"));
+        fs::write(depfile, format!("{out}: util.c util.h\n")).unwrap();
+        Ok(outcome)
+    }
+}
+
+/// A file's time is read from a clock that can lag the precise one, so a write
+/// in the tick of the launch can carry the launch's own time, or look earlier
+/// than a precise launch time.
+#[test]
+fn a_header_written_as_its_compile_starts_is_compiled_again() {
+    let p = Project::new();
+    p.f.write("util.h", "#define UTIL 1\n");
+    let project = p.f.load_with(&p.f.invocation(), &VersionStub).unwrap();
+    let graph = Graph::from_project(&project).unwrap();
+    for _ in 0..5 {
+        let saving = Saving(&p.exec);
+        build(&project, &graph, &saving, common::jobs(1)).unwrap();
+        let ran = p.exec.take();
+        assert!(ran.iter().any(|r| r == compile_util()), "{ran:?}");
+    }
+    assert!(p.run().iter().any(|r| r == compile_util()));
+    // a header that is not touched is trusted
+    assert!(!p.run().iter().any(|r| r == compile_util()));
+}

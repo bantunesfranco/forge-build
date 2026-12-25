@@ -5,12 +5,13 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use crate::{
     config::vocab::{Compiler, Os},
     database::{self, Database, FileState, RecordEnv, Snapshot, TaskRecord},
+    deps::cache::nanos_since_epoch,
     executor::{CommandSpec, Executor, Outcome, path_arg},
     fingerprint, flags,
     graph::{Graph, Task, TaskId, TaskKind},
@@ -20,6 +21,7 @@ use crate::{
     planner::{self, DirtyReason},
     project::Project,
     run_log::{RunLog, TimingKind, TimingResult, TimingRow},
+    tool_cache::file_time,
 };
 
 pub struct BuildPlan {
@@ -312,8 +314,10 @@ pub fn db_path(project: &Project) -> PathBuf {
 /// * Declared inputs were hashed at launch, so an edit during the compile
 ///   makes the next build see a mismatch.
 /// * Headers are only known from the depfile, so they are hashed now. A source
-///   or header modified after launch could have been compiled in either
+///   or header modified at or after launch could have been compiled in either
 ///   state, so the record is withheld.
+/// * `launched_at` is a [`file_time`] taken before the command, in nanoseconds
+///   from the Unix epoch.
 ///
 /// The record's environment is left unknown: the database that will hold the
 /// record is what names it.
@@ -321,7 +325,7 @@ fn make_record(
     root: &Path,
     task: &Task,
     command_hash: [u8; 32],
-    launched_at: SystemTime,
+    launched_at: i128,
     inputs_at_launch: &Snapshot,
     produced: &HashSet<&PathBuf>,
     format: DepFormat,
@@ -346,7 +350,7 @@ fn make_record(
             let modified = fs::metadata(root.join(path))
                 .and_then(|m| m.modified())
                 .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-            if modified > launched_at {
+            if nanos_since_epoch(modified) >= launched_at {
                 return Err(format!("{} changed during the build", path.display()));
             }
         }
@@ -470,7 +474,8 @@ fn log_failed_start(log: &RunLog, task: &Task, why: &str) {
 
 /// What was known when a task was launched.
 struct Launch {
-    at: SystemTime,
+    /// The [`file_time`] just before.
+    at: i128,
     inputs: Snapshot,
     /// Milliseconds into the run, for `timings.tsv`.
     start_ms: u64,
@@ -624,7 +629,7 @@ pub fn build_logged(
 
                 // snapshot the inputs *before* the command can see them change
                 let launch = Launch {
-                    at: SystemTime::now(),
+                    at: file_time(),
                     inputs: database::states(root, task.all_inputs()),
                     start_ms: log.elapsed_ms(),
                 };
@@ -909,6 +914,8 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
 
     #[test]
@@ -923,5 +930,54 @@ mod tests {
         assert!(missing_program_hint("clang", &missing).is_none());
         let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
         assert!(missing_program_hint("cl", &denied).is_none());
+    }
+
+    /// The record of a compile of `a.c`, which included `h.h`, when the header
+    /// was last written `after` nanoseconds after the launch.
+    fn record_of_a_header_written(after: i64) -> Result<TaskRecord, String> {
+        let t = tempfile::tempdir().unwrap();
+        let launch = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |name: &str, text: &str, time: SystemTime| {
+            fs::write(t.path().join(name), text).unwrap();
+            let file = fs::File::options()
+                .write(true)
+                .open(t.path().join(name))
+                .unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let header = match u64::try_from(after) {
+            Ok(after) => launch + Duration::from_nanos(after),
+            Err(_) => launch - Duration::from_nanos(after.unsigned_abs()),
+        };
+        write("a.c", "", launch - Duration::from_secs(60));
+        write("h.h", "", header);
+        write("a.o", "", launch);
+        write("a.d", "a.o: a.c h.h\n", launch);
+        let task = Task {
+            kind: TaskKind::Compile,
+            target: 0,
+            lang: Lang::C,
+            inputs: vec!["a.c".into()],
+            implicit_inputs: vec![],
+            outputs: vec!["a.o".into(), "a.d".into()],
+        };
+        make_record(
+            t.path(),
+            &task,
+            [0; 32],
+            nanos_since_epoch(launch),
+            &database::states(t.path(), task.all_inputs()),
+            &HashSet::new(),
+            DepFormat::Makefile,
+        )
+    }
+
+    #[test]
+    fn a_header_written_at_or_after_the_launch_withholds_the_record() {
+        for after in [0, 1_000_000_000] {
+            let why = record_of_a_header_written(after).unwrap_err();
+            assert_eq!(why, "h.h changed during the build", "{after}");
+        }
+        record_of_a_header_written(-1_000_000).unwrap();
     }
 }

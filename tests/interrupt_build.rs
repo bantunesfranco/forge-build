@@ -295,6 +295,7 @@ fn make_fifo(path: &std::path::Path) {
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: `name` is a C string that outlives the call.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    common::settle();
 }
 
 /// Opens a FIFO to write, which returns once forge has opened it to read; forge
