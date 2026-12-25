@@ -18,6 +18,8 @@
   - `env = ["NAME", ...]` in the `[toolchain]` table of a toolchain file adds names, for compiles and links. The lists of the `--toolchain` file and the user toolchain file are added together.
   - `--verbose` and `forge explain` name the variable with its old and new value, for example `CPATH changed (was unset, now /opt/include)`. Values longer than 80 characters are shortened in the middle.
   - `dev/test_examples.py` checks it against the real compilers in CI.
+- **Removing a flag with its value:** an entry of `remove.flags` or `remove.link_flags` may be an array, such as `["-isystem", "/a"]`, which removes those entries only where they are next to each other in that order, so `-isystem /b` stays. A string is removed wherever it appears, as before. No other `remove.*` key takes an array.
+- `forge explain` lists what the `remove.*` keys took out of a target, in a `removed:` block with the table and key of each.
 
 ### Changed
 
@@ -32,7 +34,10 @@
 ### Fixed
 
 - A git dependency whose clone or checkout was interrupted is no longer reused as if it were complete: it is cloned again on the next run. A partial checkout left by an earlier version is not detected; delete `build/deps/<name>` if you suspect one.
-- Repeated entries in `flags` and `link_flags` are no longer dropped one by one, which split value-taking flags like `-isystem /a -isystem /b` into `-isystem /a /b`. Each list, as one key of one table writes it or as `pkg-config` or CMake answers for a dependency, is now kept whole, and a command takes it once however many ways it reaches it: the `link_flags` of `[workspace]` are on a link line once, not once per lib. Two lists with the same entries both count. This also applies to the `.pc` files of `forge install` and to `forge explain`. `remove.flags` and `remove.link_flags` still remove a value wherever it appears. A command that changes because of this runs again on the first build after upgrading.
+- Repeated entries in `flags` and `link_flags` are no longer dropped one by one, which split value-taking flags like `-isystem /a -isystem /b` into `-isystem /a /b`. Each list, as one key of one table writes it or as `pkg-config` or CMake answers for a dependency, is now kept whole, and a command takes it once however many ways it reaches it: the `link_flags` of `[workspace]` are on a link line once, not once per lib. Two lists with the same entries both count. This also applies to the `.pc` files of `forge install` and to `forge explain`. A string in `remove.flags` or `remove.link_flags` still removes a value wherever it appears. A command that changes because of this runs again on the first build after upgrading.
+- A flag that takes its value as the next word, such as `-include`, `-x`, `-Xlinker`, `-arch` or `--sysroot`, now keeps it in what `pkg-config` or CMake answers for a dependency. Before, the value went to the link flags: `-include config.h` compiled with a bare `-include` and linked with `config.h`. The CMake link probe drops `-rpath` with its directory, as it drops `-Wl,-rpath`.
+  - An MSVC-like link (`cl`, `clang-cl`) drops a GNU flag and value pair such as `-Xlinker <value>` from such an answer, with the warning that other GNU link options get.
+  - The dependency cache that 0.3.0 wrote is ignored once: the first build after upgrading probes `system` dependencies again and runs `cmake --build` for `cmake` ones.
 
 ## 0.3.0
 

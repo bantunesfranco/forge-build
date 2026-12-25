@@ -168,14 +168,31 @@ Rare, but needed when inheriting from `workspace` or a profile:
 
 ```toml
 remove.defines = ["NOMINMAX"]      # same visibility/condition suffixes allowed
+remove.flags   = ["-Wshadow", ["-isystem", "third_party/old"]]
 ```
 
-`remove.*` is applied after merging. It works entry by entry, and removes a
-value from `flags` or `link_flags` wherever it appears: removing `-isystem`
-removes every `-isystem`. In a target's own table it may only remove
-values that are present, and removing a non-existent value is an error. In
-`workspace` or a profile, a removal applies to every target, so a target that
-does not have the value is skipped instead.
+`remove.*` is applied after merging, to the merged list of the same key and
+visibility: `remove.flags` does not look in `flags.public`, and no removal
+reaches what a dependency passes on. Each entry of the list is one removal:
+
+- A **string** removes every entry equal to it, wherever it appears: removing
+  `-isystem` removes every `-isystem`. From a test's `args` it removes only the
+  first.
+- An **array of strings** is a sequence, and only `remove.flags` and
+  `remove.link_flags` take one. It removes those entries only where they are
+  next to each other in that order in the merged list, so
+  `["-isystem", "third_party/old"]` leaves `-isystem third_party/new` alone.
+  Every occurrence is removed, from left to right and without overlap. The
+  entries of an occurrence may come from several tables: what counts is that the
+  command would see them next to each other.
+
+An array in any other `remove.*` key, an empty array and an array with an entry
+that is not a string are errors.
+
+In a target's own table a removal may only name a value or sequence that is
+present, and removing one that is not is an error. In `workspace` or a profile,
+a removal applies to every target, so a target that does not have it is skipped
+instead; one that no target has is warned about.
 
 ### 4.5 Lookups
 
@@ -847,7 +864,9 @@ a warning instead of ignoring the private part.
 The tool provides `explain <target>`, which prints the fully merged result for
 the current platform, showing which table each value came from. For
 dependencies it also prints resolved lookups, including the final `lib_dir`
-after aliasing. This replaces the need to mentally assemble the manifest.
+after aliasing. A `removed:` block lists what `remove.*` keys took out, each
+entry as its key writes it, with its table and key. This replaces the need to
+mentally assemble the manifest.
 
 ### 11.1 Target platform and cross-compilation
 
@@ -870,6 +889,7 @@ after aliasing. This replaces the need to mentally assemble the manifest.
 | Two conditions in one key (`defines.windows.x86_64`)                                   | Error                                       |
 | Visibility on a key that doesn't accept it                                             | Error                                       |
 | `remove.*` in a target table of a value that isn't present                             | Error                                       |
+| An array in a `remove.*` list that is empty, holds a non-string, or is not in `remove.flags` or `remove.link_flags` | Error            |
 | Variant guard not matching selected option value                                       | Error                                       |
 | Unknown logical `system` name                                                          | Error                                       |
 | Logical system name placed in `deps`                                                   | Error                                       |

@@ -93,7 +93,7 @@ variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries
 | `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-j N] [-v] [--refresh-deps]` | Build the libraries and bins (or the named ones) in the `release` profile and copy them, their public headers and a `pkg-config` file per library to a prefix. See Installing below. |
 | `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. A new project also gets `tests/smoke.cpp` (or `.c`), a test with plain asserts, and a `[test.smoke]` table for it; for existing sources it does so only when there is no `tests/` directory and the generated globs would not match the file. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
 | `forge compdb` | Write `compile_commands.json` for editors without building anything (see Editor support). |
-| `forge explain [NAME\|PATH]` | With a lib, bin or dependency name: its merged configuration and where every value came from, then why its archive or link task would rebuild. With a path: why that file is rebuilt. With nothing: one line per task. |
+| `forge explain [NAME\|PATH]` | With a lib, bin or dependency name: its merged configuration and where every value came from (a `removed:` block lists what `remove.*` keys took out), then why its archive or link task would rebuild. With a path: why that file is rebuilt. With nothing: one line per task. |
 | `forge graph [NAME] [--dot]` | Print all tasks or a target's dependency closure; `--dot` emits Graphviz (`... \| dot -Tpng -o graph.png`). |
 | `forge clean [--all]` | Remove the selected profile's build directory, or all of `build/`. |
 | `forge update [DEP]` | Resolve git dependencies again and rewrite `project.lock`. Builds nothing. |
@@ -191,6 +191,19 @@ Targets are `[lib.<name>]` (a static library by default, or a shared one with
 `kind = "shared"`) and `[bin.<name>]` (an executable, `build/<profile>/bin/`). Unknown tables, keys and
 conditions are errors that name the key and the file. Tests are `[test.<name>]` and
 `[lib.<lib>.test.<name>]` (see Tests).
+
+`remove.*` drops values that a target inherits from `[workspace]` or a profile. A
+string removes every entry equal to it. In `remove.flags` and `remove.link_flags`,
+an array removes those entries only where they appear together in that order:
+
+```toml
+[workspace]
+flags.gcc_like = ["-Wshadow", "-isystem", "vendor/old", "-isystem", "vendor/new"]
+
+[bin.hello]
+# -Wshadow goes, and so does "-isystem vendor/old"; "-isystem vendor/new" stays.
+remove.flags.gcc_like = ["-Wshadow", ["-isystem", "vendor/old"]]
+```
 
 The dotted-key grammar is only lexically TOML: Forge has its own reader, and generic
 TOML tools or editors may flag `project.toml` files.
