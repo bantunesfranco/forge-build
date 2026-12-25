@@ -170,6 +170,47 @@ fn unix_nanos(ticks: i64) -> i128 {
     (i128::from(ticks) - 116_444_736_000_000_000) * 100
 }
 
+/// Now, by the clock that files are stamped by: a file changed from now on has
+/// no time before it. Linux and Windows stamp files by a clock that lags the
+/// precise one by up to a tick.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn file_time() -> i128 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the pointer is valid for writes of a `timespec`. A failure leaves
+    // 0, which every file counts as changed since.
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut now) };
+    i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec)
+}
+
+#[cfg(windows)]
+pub(crate) fn file_time() -> i128 {
+    use windows_sys::Win32::{
+        Foundation::FILETIME, System::SystemInformation::GetSystemTimeAsFileTime,
+    };
+    let mut now = FILETIME::default();
+    // SAFETY: the pointer is valid for writes of a `FILETIME`
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    unix_nanos(i64::from(now.dwHighDateTime) << 32 | i64::from(now.dwLowDateTime))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+pub(crate) fn file_time() -> i128 {
+    crate::deps::cache::nanos_since_epoch(std::time::SystemTime::now())
+}
+
+/// Waits until [`file_time`] has passed now, so that what was written before
+/// counts as older than a probe started after.
+#[cfg(test)]
+pub(crate) fn settle() {
+    let written = crate::deps::cache::nanos_since_epoch(std::time::SystemTime::now());
+    while file_time() <= written {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// The Xcode that the macOS tool shims run.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Xcode {
@@ -406,6 +447,28 @@ impl ToolKey {
         Some(ToolKey {
             files,
             xcode: xcode(host),
+        })
+    }
+
+    /// Whether a file of the key was written or changed at or after `time`, a
+    /// [`file_time`]: what was read of it may then be of what it was before,
+    /// while its stamp is of what it is now.
+    pub(crate) fn changed_since(&self, time: i128) -> bool {
+        const SECOND: i128 = 1_000_000_000;
+        self.files.iter().any(|(_, stamp)| match stamp {
+            FileStamp::Missing => false,
+            FileStamp::Present {
+                mtime_ns, ctime_ns, ..
+            } => {
+                // some filesystems keep whole seconds only
+                let whole = mtime_ns % SECOND == 0 && ctime_ns % SECOND == 0;
+                let time = if whole {
+                    time - time.rem_euclid(SECOND)
+                } else {
+                    time
+                };
+                *mtime_ns >= time || *ctime_ns >= time
+            }
         })
     }
 
@@ -1067,6 +1130,62 @@ mod tests {
         fs::write(&binary, "14.2.3").unwrap();
         set_mtime(&binary, then);
         assert!(!key.holds("gcc", &linux), "the same file");
+    }
+
+    #[test]
+    fn a_file_changed_at_or_after_a_time_is_told() {
+        const SECOND: i128 = 1_000_000_000;
+        let key = |mtime_ns, ctime_ns| ToolKey {
+            files: vec![
+                ("gone".into(), FileStamp::Missing),
+                (
+                    "tool".into(),
+                    FileStamp::Present {
+                        size: 1,
+                        mtime_ns,
+                        ctime_ns,
+                        device: 0,
+                        inode: 0,
+                        created_ns: 0,
+                    },
+                ),
+            ],
+            xcode: None,
+        };
+        let start = 7 * SECOND + 500;
+        for (mtime, ctime, changed) in [
+            (start - 1, start - 1, false),
+            (start, start - 1, true),
+            (start - 1, start, true),
+            (start + 1, 1, true),
+            // a filesystem that keeps whole seconds cuts off the rest
+            (7 * SECOND, 7 * SECOND, true),
+            (6 * SECOND, 6 * SECOND, false),
+            // one time of zero, as on OSTree, says nothing of the other
+            (0, 7 * SECOND + 1, false),
+        ] {
+            assert_eq!(
+                key(mtime, ctime).changed_since(start),
+                changed,
+                "{mtime} {ctime}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_written_file_is_not_older_than_a_time_taken_before() {
+        let (_t, root) = temp();
+        let file = root.join("clang");
+        for round in 0..50 {
+            let start = file_time();
+            tool(&file, "new");
+            let stamp = FileStamp::of(&file).unwrap();
+            let key = ToolKey {
+                files: vec![(file.clone(), stamp)],
+                xcode: None,
+            };
+            assert!(key.changed_since(start), "{round}");
+        }
     }
 
     #[test]

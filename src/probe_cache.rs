@@ -268,7 +268,9 @@ impl ProbeCache {
             return Err(io::Error::other("interrupted"));
         }
         let host = self.surroundings.host(probe);
-        // stamped before the probe, to see the binary replaced meanwhile
+        // taken before anything the probe reads is, to see a file replaced
+        // while it runs; the binary is also compared with what it was
+        let started = tool_cache::file_time();
         let before = tool_cache::resolve(&probe.program, &host)
             .and_then(|path| FileStamp::of(&path).map(|stamp| (path, stamp)));
         let outcome = exec.run(probe)?;
@@ -283,6 +285,7 @@ impl ProbeCache {
             && let said = format!("{}\n{}", outcome.stdout, outcome.stderr)
             && let Some(key) = ToolKey::new(&probe.program, &said, &host)
             && key.files.first() == Some(&before)
+            && !key.changed_since(started)
             && can_be_written(&key)
         {
             let entry = Entry {
@@ -406,6 +409,8 @@ mod tests {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
+        // a probe started from here on may keep what it says about them
+        tool_cache::settle();
     }
 
     /// The fake tool that `resolve` picks on this host.
@@ -858,6 +863,7 @@ mod tests {
                     .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
                     .unwrap(),
             }
+            tool_cache::settle();
             let before = fs::read(f.database()).unwrap();
             // the answer is the same, so nothing is to be built
             let command = f.build(f.surroundings());
@@ -875,6 +881,7 @@ mod tests {
         f.build(f.surroundings());
         f.exec.take();
         fs::write(f.bin().join("x86_64-pc-linux-gnu.cfg"), "-O2").unwrap();
+        tool_cache::settle();
         f.build(f.surroundings());
         assert_eq!(f.exec.take(), all_once());
     }
@@ -1056,6 +1063,21 @@ mod tests {
         f.exec.replaced = None;
         f.build(f.surroundings());
         assert_eq!(f.exec.take(), counts(&[("clang++", 1)]));
+    }
+
+    /// The binary is compared before and after; the other files of the key are
+    /// only looked at after the probe.
+    #[test]
+    fn a_file_of_installed_dir_replaced_during_its_probe_is_not_kept() {
+        let f = Fixture::new();
+        let mut real = Tools::at(&f.root.join("real"));
+        tool(&real.bin, "clang", "old");
+        real.replaced = Some("clang");
+        identity_in_a_command(&f, "clang", &real);
+        real.replaced = None;
+        identity_in_a_command(&f, "clang", &real);
+        identity_in_a_command(&f, "clang", &real);
+        assert_eq!(real.take(), counts(&[("clang", 2)]));
     }
 
     #[test]
