@@ -274,19 +274,23 @@ fn find_on_unix(program: &str, host: &Host) -> Option<PathBuf> {
         .find(|file| executable(file))
 }
 
-/// Whether `path` is a file that may be executed: the search passes over the
-/// others.
+/// Whether `path` is a file that this process may execute: the search passes
+/// over the others. `execvp` goes on past `EACCES`, which the mode alone does
+/// not foretell: execution may be for another user only, or the filesystem
+/// mounted `noexec`.
 fn executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return false;
-    };
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            // SAFETY: the pointer is to a string that ends in a NUL
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
     }
     #[cfg(not(unix))]
-    meta.is_file()
+    true
 }
 
 /// `resolve_exe` and `search_paths` in std's `sys/process/windows.rs`.
@@ -626,6 +630,34 @@ mod tests {
         let path = search(&[&root.join("a"), &root.join("b")]);
         let found = resolve("clang", &host(Os::Linux, &root, &path));
         assert_eq!(found, Some(root.join("b/clang")));
+    }
+
+    /// `execvp` asks whether *this* process may execute the file, not whether
+    /// anyone may, and goes on to the next entry if not.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_only_others_may_execute_is_passed_over_as_exec_does() {
+        // root may execute whatever anyone may
+        // SAFETY: always succeeds
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_t, root) = temp();
+        for dir in ["a", "b"] {
+            tool(
+                &root.join(dir).join("cc"),
+                &format!("#!/bin/sh\necho {dir}\n"),
+            );
+        }
+        set_mode(&root.join("a/cc"), 0o601);
+        let path = search(&[&root.join("a"), &root.join("b")]);
+        let ran = std::process::Command::new("cc")
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert_eq!(ran.stdout, b"b\n");
+        let found = resolve("cc", &host(Os::Linux, &root, &path));
+        assert_eq!(found, Some(root.join("b/cc")));
     }
 
     #[test]
