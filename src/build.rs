@@ -472,6 +472,9 @@ fn log_failed_start(log: &RunLog, task: &Task, why: &str) {
     });
 }
 
+/// How often the wait for a task's result looks at the flag.
+const POLL: Duration = Duration::from_millis(20);
+
 /// How many tasks run at once when `jobs` are asked for. Every running one
 /// must have a place among the recorded processes that signals reach.
 fn at_once(jobs: usize) -> usize {
@@ -503,7 +506,8 @@ pub fn build(
 /// for. A task that still succeeds is recorded like any other. One that fails
 /// with the flag set as it ends was stopped by the Ctrl-C: it is not recorded,
 /// printed or counted as a failure. What was recorded is saved and the result
-/// is [`BuildError::Interrupted`].
+/// is [`BuildError::Interrupted`]. It is also saved as soon as the flag is seen
+/// set, before the running tasks are waited for.
 pub fn build_logged(
     project: &Project,
     graph: &Graph,
@@ -561,6 +565,7 @@ pub fn build_logged(
     let mut kept = 0usize;
     let mut db_changed = adopted;
     let mut any_ran = false;
+    let mut saved_at_interrupt = false;
     // With the result, how long the task took and whether forge had been
     // interrupted when it ended.
     let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration, bool)>();
@@ -713,7 +718,28 @@ pub fn build_logged(
             }
 
             // 3. wait for one result
-            let (id, result, took, interrupted) = rx.recv().expect("worker dropped its sender");
+            let (id, result, took, interrupted) = loop {
+                if let Ok(done) = rx.try_recv() {
+                    break done;
+                }
+                // Whoever asked forge to stop may kill it before the running
+                // tasks have ended, so what has finished is saved now, and
+                // again at the end.
+                if !saved_at_interrupt && interrupt.is_set() {
+                    saved_at_interrupt = true;
+                    // A running task may leave a partial output, so no record
+                    // stands for it.
+                    for &id in launched.keys() {
+                        db_changed |= db.tasks.remove(&graph.tasks[id].outputs[0]).is_some();
+                    }
+                    if db_changed && let Err(e) = save(&mut db) {
+                        eprintln!("warning: {e}");
+                    }
+                }
+                if let Ok(done) = rx.recv_timeout(POLL) {
+                    break done;
+                }
+            };
             running -= 1;
             let task = &graph.tasks[id];
             let out = task.outputs[0].display();

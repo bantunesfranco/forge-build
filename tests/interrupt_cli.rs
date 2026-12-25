@@ -452,21 +452,106 @@ fn cmake_project(
         ),
     );
     f.write("vendor/d/CMakeLists.txt", "");
+    let path = scripts(tools.path(), &[("cmake", cmake), ("ninja", ninja)]);
+    Some((f, tools, path))
+}
+
+/// Unix: puts these shell scripts in `dir`, and gives the `PATH` that finds
+/// them first.
+#[cfg(unix)]
+fn scripts(dir: &Path, tools: &[(&str, &str)]) -> std::ffi::OsString {
     // Written by a shell: a file this process still had open for writing when
     // another test forked could not be run.
-    let write = "printf '#!/bin/sh\\n%s\\n' \"$1\" > cmake
-        printf '#!/bin/sh\\n%s\\n' \"$2\" > ninja
-        chmod +x cmake ninja";
-    let written = Command::new("sh")
-        .args(["-c", write, "sh", cmake, ninja])
-        .current_dir(tools.path())
-        .status()
-        .unwrap();
-    assert!(written.success());
-    let mut path = tools.path().as_os_str().to_owned();
+    let write = "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod +x \"$1\"";
+    for (name, body) in tools {
+        let written = Command::new("sh")
+            .args(["-c", write, "sh", name, body])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
+    let mut path = dir.as_os_str().to_owned();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap());
-    Some((f, tools, path))
+    path
+}
+
+/// What a dependency step found is on disk before the next one runs, so that a
+/// forge that is killed during that one keeps it.
+#[cfg(unix)]
+#[test]
+fn a_probe_is_saved_before_the_next_one_runs() {
+    let Some((f, tools)) = project(&[("a.c", "")]) else {
+        return;
+    };
+    let manifest = fs::read_to_string(f.manifest()).unwrap();
+    f.write(
+        "project.toml",
+        &format!(
+            "{manifest}deps = [\"one\", \"two\"]\n\
+             [dependency.one]\nkind = \"system\"\nfind = \"one\"\n\
+             [dependency.two]\nkind = \"system\"\nfind = \"two\"\n"
+        ),
+    );
+    // A `pkg-config` that finds `one` and is slow about `two`.
+    let dir = tools.path().to_str().unwrap();
+    let marker = f.root.join("started-two");
+    let marker = marker.to_str().unwrap();
+    let pkg_config = format!(
+        "for last; do :; done
+        if [ \"$last\" = two ]; then
+            echo $$ > '{marker}.new' && mv '{marker}.new' '{marker}' && exec sleep 300
+        fi
+        case \"$*\" in
+            *pc_path* | *pcfiledir*) echo '{dir}' ;;
+            *--cflags*) echo '-I{dir} -lz' ;;
+        esac"
+    );
+    // a probe is only recorded with the files that would show it out of date
+    fs::write(tools.path().join("one.pc"), "").unwrap();
+    let path = scripts(tools.path(), &[("pkg-config", &pkg_config)]);
+    let mut forge = Forge::build_with(&f, |command| {
+        command.env("PATH", path);
+    });
+    forge.wait_for_slow(1);
+    assert!(f.root.join("build/debug/deps.db").exists());
+    forge.signal(libc::SIGTERM);
+    assert_eq!(forge.wait_for_exit().code(), Some(143));
+    forge.output();
+}
+
+/// Whoever sends `SIGTERM` may send `SIGKILL` soon after, as `docker stop`
+/// does: what had finished is on disk by then.
+#[cfg(unix)]
+#[test]
+fn a_forge_killed_while_it_stops_keeps_what_had_finished() {
+    let sources = [
+        ("a.c", "// queued\n"),
+        ("b.c", "// queued\n"),
+        ("c.c", "// stuck\n"),
+    ];
+    let Some((f, _tools)) = project(&sources) else {
+        return;
+    };
+    let mut forge = Forge::build(&f);
+    forge.wait_for_slow(1);
+    forge.wait_until("two finished compiles", || {
+        build_log(&f.root).matches(", ok)").count() == 2
+    });
+    forge.signal(libc::SIGTERM);
+    let db = f.root.join("build/debug/forge.db");
+    forge.wait_until("the records to be saved", || db.exists());
+    forge.signal(libc::SIGKILL);
+    assert_eq!(forge.wait_for_exit().code(), None);
+    forge.output();
+
+    // the stuck compile outlived forge
+    f.write("release", "");
+    wait_until_gone(&f.root, "c.c");
+    f.write("fast", "");
+    let rest = compiled(&f.forge(&["build"]));
+    assert_eq!(rest, BTreeSet::from(["c.c".to_string()]));
 }
 
 /// What the dependency code starts is signalled like what the build starts.
@@ -538,7 +623,8 @@ fn a_second_interrupt_ends_forge_while_a_compile_ignores_the_first() {
     forge.interrupt();
     let status = forge.wait_for_exit();
     assert_eq!(status.code(), Some(130), "{status}");
-    // forge did not wait for the stuck compile, and saved nothing
+    // forge did not wait for the stuck compile; nothing had finished, so
+    // nothing was saved
     assert!(!f.root.join("released-b.c").exists());
     assert!(!f.root.join("build/debug/forge.db").exists());
 

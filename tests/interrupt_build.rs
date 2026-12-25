@@ -4,18 +4,18 @@
 mod common;
 
 #[cfg(unix)]
-use std::{cell::OnceCell, sync::mpsc};
+use std::cell::OnceCell;
 use std::{
     collections::BTreeSet,
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-use common::{Fixture, VersionStub};
+use common::{Fixture, VersionStub, exe};
 use forge_build::{
     build::{BuildError, BuildOptions, build_logged, db_path},
     config::ConfigError,
@@ -30,7 +30,6 @@ use forge_build::{
 };
 
 /// How long a test waits for another thread before it gives up.
-#[cfg(unix)]
 const PATIENCE: Duration = Duration::from_secs(20);
 
 const MANIFEST: &str = concat!(
@@ -202,12 +201,16 @@ impl Setup {
 
     /// The file names of the outputs `forge.db` has a record of.
     fn recorded(&self) -> BTreeSet<String> {
-        Database::load_or_empty(&db_path(&self.project()))
-            .tasks
-            .keys()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect()
+        recorded_in(&db_path(&self.project()))
     }
+}
+
+fn recorded_in(db: &Path) -> BTreeSet<String> {
+    Database::load_or_empty(db)
+        .tasks
+        .keys()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
 }
 
 fn pressing(at: &'static str, interrupt: &Interrupt, end: End) -> Fake {
@@ -287,6 +290,79 @@ fn nothing_starts_once_interrupted() {
     // Also when there is nothing to do.
     s.build(&exec, &Interrupt::new()).unwrap();
     assert_eq!(interrupted(s.build(&exec, &interrupt)), (0, 0, 0));
+}
+
+/// [`Fake`], but the compile of `source` says that it runs, then waits to be
+/// released, like one that does not stop when asked.
+struct Held {
+    fake: Fake,
+    source: &'static str,
+    started: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Executor for Held {
+    fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+        let held = |a: &[String]| a[0] == "-c" && a[1] == self.source;
+        if spec.args.windows(2).any(held) {
+            self.started.send(()).unwrap();
+            // longer than the test looks for, so that nothing is saved just
+            // because this gave up
+            let told = self.release.lock().unwrap().recv_timeout(PATIENCE * 3);
+            told.expect("never released");
+        }
+        self.fake.run(spec)
+    }
+}
+
+/// Whoever asks forge to stop may kill it before the running tasks have ended:
+/// what had finished is on disk before then, and no record stands for what is
+/// still running.
+#[test]
+fn what_had_finished_is_saved_at_the_interrupt_while_a_task_still_runs() {
+    // with nothing recorded before, and with a record of everything, of which
+    // the ones of the three compiles are then out of date
+    for built_before in [false, true] {
+        let s = Setup::new();
+        let [first, second, third] = s.order();
+        let mut kept = objects(&[first, second]);
+        if built_before {
+            s.build(&Fake::default(), &Interrupt::new()).unwrap();
+            for source in [first, second, third] {
+                s.f.write(source, "// changed\n");
+            }
+            // not running, and not yet rebuilt: its record stays
+            kept.insert(exe("app"));
+        }
+        let db = db_path(&s.project());
+        let interrupt = Interrupt::new();
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let exec = Held {
+            fake: Fake::default(),
+            source: third,
+            started,
+            release: Mutex::new(released),
+        };
+        let (while_running, result) = thread::scope(|scope| {
+            let build = scope.spawn(|| s.build_with(&exec, 1, &RunLog::disabled(), &interrupt));
+            has_started.recv_timeout(PATIENCE).expect("never started");
+            interrupt.set();
+            let give_up = Instant::now() + PATIENCE;
+            let mut on_disk = recorded_in(&db);
+            while on_disk != kept && Instant::now() < give_up {
+                thread::sleep(Duration::from_millis(5));
+                on_disk = recorded_in(&db);
+            }
+            release.send(()).unwrap();
+            (on_disk, build.join().unwrap())
+        });
+        assert_eq!(while_running, kept, "built before: {built_before}");
+        // and at the end, as ever
+        assert_eq!(interrupted(result), (3, 1, 0));
+        kept.extend(objects(&[third]));
+        assert_eq!(s.recorded(), kept, "built before: {built_before}");
+    }
 }
 
 #[cfg(unix)]
