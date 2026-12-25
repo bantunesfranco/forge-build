@@ -500,6 +500,15 @@ pub fn to_prepared(
         .extra
         .flags
         .add(&origin, "found", found.cflags.clone());
+    let mut drop_option = |option: &str| {
+        diags.warn_in(
+            &format!("dependency.{dep}"),
+            None,
+            format!(
+                "dependency `{dep}`: dropped link option `{option}`, which the MSVC-like linker does not take"
+            ),
+        );
+    };
     let mut link_flags = Vec::new();
     for lib in &found.libs {
         push_unique(&mut prepared.libs, lib.clone());
@@ -511,10 +520,18 @@ pub fn to_prepared(
     }
     let mut it = found.ldflags.iter();
     while let Some(flag) = it.next() {
-        // A value is its flag's, whatever it looks like.
+        // A value is its flag's, whatever it looks like. All these pairs are
+        // GNU options: an MSVC-like linker gets neither word.
         if value_flag(flag).is_some() {
-            link_flags.push(flag.clone());
-            link_flags.extend(it.next().cloned());
+            let value = it.next();
+            if !msvc {
+                link_flags.push(flag.clone());
+                link_flags.extend(value.cloned());
+            } else if let Some(value) = value {
+                drop_option(&format!("{flag} {value}"));
+            } else {
+                drop_option(flag);
+            }
             continue;
         }
         // A framework is a library, not a flag: as a `SystemLib` it is kept
@@ -522,13 +539,7 @@ pub fn to_prepared(
         let framework = (flag == "-framework").then(|| it.next()).flatten();
         let gnu_only = flag.starts_with("-Wl,") || flag == "-pthread" || framework.is_some();
         if msvc && gnu_only {
-            diags.warn_in(
-                &format!("dependency.{dep}"),
-                None,
-                format!(
-                    "dependency `{dep}`: dropped link option `{flag}`, which the MSVC-like linker does not take"
-                ),
-            );
+            drop_option(flag);
             continue;
         }
         match framework {
@@ -1498,6 +1509,35 @@ mod tests {
             ["-Xlinker", "-framework", "-Xlinker", "Cocoa"]
         );
         assert!(p.extra.system.is_empty(), "{:?}", p.extra.system);
+    }
+
+    #[test]
+    fn an_msvc_like_linker_gets_neither_word_of_a_gnu_pair() {
+        let found = split_flags(concat!(
+            "-Xlinker --no-undefined -weak_framework Cocoa -rpath /opt/lib -u sym ",
+            "-T layout.ld -arch arm64 other.lib -u"
+        ));
+        let mut diags = Diagnostics::default();
+        let p = to_prepared(&found, false, true, "dep", &mut diags);
+        assert_eq!(p.extra.link_flags.to_vec(), ["other.lib"]);
+        // The compile side of `-arch` is not the linker's business.
+        assert_eq!(p.extra.flags.to_vec(), ["-arch", "arm64"]);
+        let warnings: Vec<&str> = diags.items.iter().map(|(_, m)| m.as_str()).collect();
+        let dropped = [
+            "-Xlinker --no-undefined",
+            "-weak_framework Cocoa",
+            "-rpath /opt/lib",
+            "-u sym",
+            "-T layout.ld",
+            "-arch arm64",
+            "-u",
+        ];
+        let expected = dropped.map(|option| {
+            format!(
+                "dependency `dep`: dropped link option `{option}`, which the MSVC-like linker does not take"
+            )
+        });
+        assert_eq!(warnings, expected);
     }
 
     #[test]
