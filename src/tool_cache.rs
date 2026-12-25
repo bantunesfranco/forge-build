@@ -235,12 +235,14 @@ pub(crate) fn cl_pass(line: &str) -> Option<&str> {
 /// The files that decide what `probe_output` says about `binary`, which was
 /// run as `program`: the binary, the configuration files the output names, the
 /// compiler passes `cl /Bv` names and, for clang (the output has an
-/// `InstalledDir`), in that directory:
+/// `InstalledDir`):
 ///
-/// - the binary of the same name and the clang driver, which is what a launcher
-///   runs;
-/// - the configuration files clang would read there, present or not. Clang
-///   names them after the target and after the way it is run: `clang++` reads
+/// - in that directory, the binary of the same name and the clang driver, which
+///   is what a launcher runs;
+/// - there and beside `binary`, the configuration files clang would read,
+///   present or not. Clang looks beside its real executable, which need not be
+///   in `InstalledDir` (that of a symlink it is run through), and names the
+///   files after the target and after the way it is run: `clang++` reads
 ///   `clang++.cfg` even as a link to `clang`, and `cc` reads `clang.cfg` or
 ///   else `cc.cfg`.
 fn files_read(binary: &Path, program: &str, probe_output: &str, host: &Host) -> Vec<PathBuf> {
@@ -274,13 +276,15 @@ fn files_read(binary: &Path, program: &str, probe_output: &str, host: &Host) -> 
                 add(dir.join(name));
             }
             add(dir.join(driver));
-            if let Some(triple) = triple {
-                add(dir.join(format!("{triple}.cfg")));
-            }
-            for name in names.into_iter().flatten() {
-                add(dir.join(format!("{name}.cfg")));
+            for dir in [Some(dir.as_path()), binary.parent()].into_iter().flatten() {
                 if let Some(triple) = triple {
-                    add(dir.join(format!("{triple}-{name}.cfg")));
+                    add(dir.join(format!("{triple}.cfg")));
+                }
+                for name in names.into_iter().flatten() {
+                    add(dir.join(format!("{name}.cfg")));
+                    if let Some(triple) = triple {
+                        add(dir.join(format!("{triple}-{name}.cfg")));
+                    }
                 }
             }
         } else if let Some(file) = line.strip_prefix("Configuration file:") {
@@ -391,12 +395,18 @@ mod tests {
     /// The files stamped for `InstalledDir: <dir>`: the binary's name, the
     /// driver and the configuration files of each of `cfg_names`.
     fn beside(dir: &Path, driver: &str, name: &str, cfg_names: &[&str]) -> Vec<PathBuf> {
-        let triple = "x86_64-pc-linux-gnu";
         let mut files = vec![dir.join(name)];
         if driver != name {
             files.push(dir.join(driver));
         }
-        files.push(dir.join(format!("{triple}.cfg")));
+        files.extend(configs(dir, cfg_names));
+        files
+    }
+
+    /// The configuration files of each of `cfg_names` stamped in `dir`.
+    fn configs(dir: &Path, cfg_names: &[&str]) -> Vec<PathBuf> {
+        let triple = "x86_64-pc-linux-gnu";
+        let mut files = vec![dir.join(format!("{triple}.cfg"))];
         for cfg in cfg_names {
             files.push(dir.join(format!("{cfg}.cfg")));
             files.push(dir.join(format!("{triple}-{cfg}.cfg")));
@@ -595,7 +605,35 @@ mod tests {
         let key = ToolKey::new("clang++", &clang_output(&installed, &[]), &linux).unwrap();
         let mut expected = vec![root.join("llvm/clang")];
         expected.extend(beside(&installed, "clang", "clang", &["clang", "clang++"]));
+        expected.extend(configs(&root.join("llvm"), &["clang", "clang++"]));
         assert_eq!(paths(&key), expected);
+    }
+
+    /// As clang 18 run as `/usr/bin/clang` does: `InstalledDir` is the link's
+    /// directory, but the configuration files are looked for beside the file
+    /// the link leads to.
+    #[cfg(unix)]
+    #[test]
+    fn a_configuration_file_beside_the_real_clang_makes_the_key_stale() {
+        let (_t, root) = temp();
+        tool(&root.join("llvm/clang"), "");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        std::os::unix::fs::symlink(root.join("llvm/clang"), root.join("bin/clang")).unwrap();
+        let path = search(&[&root.join("bin")]);
+        let linux = host(Os::Linux, &root, &path);
+        let output = clang_output(&root.join("bin"), &[]);
+        let key = ToolKey::new("clang", &output, &linux).unwrap();
+        for cfg in [
+            "clang.cfg",
+            "clang++.cfg",
+            "x86_64-pc-linux-gnu.cfg",
+            "x86_64-pc-linux-gnu-clang.cfg",
+        ] {
+            assert!(key.holds("clang", &linux));
+            fs::write(root.join("llvm").join(cfg), "").unwrap();
+            assert!(!key.holds("clang", &linux), "{cfg}");
+            fs::remove_file(root.join("llvm").join(cfg)).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -643,6 +681,7 @@ mod tests {
         let mut expected = vec![root.join("bin/clang")];
         let real = root.join("real");
         expected.extend(beside(&real, "clang", "clang", &["clang", "clang++"]));
+        expected.extend(configs(&root.join("bin"), &["clang", "clang++"]));
         expected.extend([system, user]);
         assert_eq!(paths(&key), expected);
         assert!(matches!(
@@ -663,6 +702,7 @@ mod tests {
         let key = ToolKey::new("cc", &clang_output(&real, &[]), &linux).unwrap();
         let mut expected = vec![root.join("bin/cc")];
         expected.extend(beside(&real, "clang", "cc", &["cc", "clang", "clang++"]));
+        expected.extend(configs(&root.join("bin"), &["cc", "clang", "clang++"]));
         assert_eq!(paths(&key), expected);
         assert!(key.holds("cc", &linux));
         tool(&root.join("real/clang"), "newer");
