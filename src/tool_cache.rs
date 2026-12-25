@@ -232,6 +232,14 @@ pub(crate) fn cl_pass(line: &str) -> Option<&str> {
     .then_some(file)
 }
 
+/// `name` without the version it ends with, as `c++` of `c++-18`; `None` if it
+/// ends with none.
+fn unversioned(name: &str) -> Option<&str> {
+    let (base, version) = name.rsplit_once('-')?;
+    (!base.is_empty() && !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(base)
+}
+
 /// The files that decide what `probe_output` says about `binary`, which was
 /// run as `program`: the binary, the configuration files the output names, the
 /// compiler passes `cl /Bv` names and, for clang (the output has an
@@ -243,8 +251,8 @@ pub(crate) fn cl_pass(line: &str) -> Option<&str> {
 ///   present or not. Clang looks beside its real executable, which need not be
 ///   in `InstalledDir` (that of a symlink it is run through), and names the
 ///   files after the target and after the way it is run: `clang++` reads
-///   `clang++.cfg` even as a link to `clang`, and `cc` reads `clang.cfg` or
-///   else `cc.cfg`.
+///   `clang++.cfg` even as a link to `clang`, `cc` reads `clang.cfg` or else
+///   `cc.cfg`, and `c++-18` reads `c++.cfg`.
 fn files_read(binary: &Path, program: &str, probe_output: &str, host: &Host) -> Vec<PathBuf> {
     let driver = if host.os == Os::Windows {
         "clang.exe"
@@ -259,6 +267,7 @@ fn files_read(binary: &Path, program: &str, probe_output: &str, host: &Host) -> 
     let names = [
         stem(binary.as_os_str()),
         stem(OsStr::new(program)),
+        stem(OsStr::new(program)).and_then(unversioned),
         Some("clang"),
         Some("clang++"),
     ];
@@ -744,6 +753,43 @@ mod tests {
         }
         fs::write(dir.join(format!("{triple}.cfg")), "").unwrap();
         assert!(!key.holds("c++", &linux));
+    }
+
+    /// Clang names a default file after its mode, without the version the
+    /// program's name ends with.
+    #[test]
+    fn a_versioned_name_watches_the_configuration_files_of_the_name_without_it() {
+        for (program, mode) in [
+            ("c++-18", "c++"),
+            ("clang-cl-18", "clang-cl"),
+            ("clang-cpp-21", "clang-cpp"),
+        ] {
+            let (_t, root) = temp();
+            tool(&root.join("bin").join(program), "");
+            let path = search(&[&root.join("bin")]);
+            let linux = host(Os::Linux, &root, &path);
+            let dir = root.join("llvm");
+            fs::create_dir_all(&dir).unwrap();
+            let key = ToolKey::new(program, &clang_output(&dir, &[]), &linux).unwrap();
+            for cfg in [
+                format!("{mode}.cfg"),
+                format!("x86_64-pc-linux-gnu-{mode}.cfg"),
+            ] {
+                assert!(key.holds(program, &linux));
+                fs::write(dir.join(&cfg), "").unwrap();
+                assert!(!key.holds(program, &linux), "{program}: {cfg}");
+                fs::remove_file(dir.join(&cfg)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_trailing_number_is_a_version() {
+        assert_eq!(unversioned("c++-18"), Some("c++"));
+        assert_eq!(unversioned("clang-cl-18"), Some("clang-cl"));
+        for name in ["clang-cl", "clang++", "c++", "gcc-", "-18", "x-1a"] {
+            assert_eq!(unversioned(name), None, "{name}");
+        }
     }
 
     #[test]
