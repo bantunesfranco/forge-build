@@ -369,6 +369,15 @@ fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finis
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // The scheduler looked at the flag before this thread ran.
+    if interrupt.is_set() {
+        return Finished {
+            ending: Ending::Interrupted,
+            elapsed: Duration::ZERO,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+    }
     // Started in its own process group (Unix) or job object (Windows), so a
     // timeout or Ctrl-C can kill everything it started.
     let (mut child, tree) = match process_tree::spawn(&mut cmd) {
@@ -804,6 +813,26 @@ mod tests {
         interrupt.set();
         let ending = ending_of(waited, None, &interrupt);
         assert!(matches!(ending, Ending::Failed(why) if why == "exit 3"));
+    }
+
+    #[test]
+    fn a_worker_that_runs_after_the_interrupt_starts_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let flag = if cfg!(windows) { "/C" } else { "-c" };
+        let run = TestRun {
+            name: "t".into(),
+            program: PathBuf::from(if cfg!(windows) { "cmd" } else { "sh" }),
+            cwd: d.path().to_path_buf(),
+            args: vec![flag.into(), "echo x > started".into()],
+            timeout: None,
+        };
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        let finished = execute(&run, &[], &interrupt);
+        assert!(matches!(finished.ending, Ending::Interrupted));
+        // A program that was started and killed has taken some time.
+        assert_eq!(finished.elapsed, Duration::ZERO);
+        assert!(!d.path().join("started").exists());
     }
 
     #[cfg(unix)]
