@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::OnceLock,
     time::Instant,
 };
@@ -23,11 +23,11 @@ use crate::{
         Prepared, Step, StepEnd,
         cache::{CmakeEntry, DepCache, Input, input},
         command_line, git, record_cached, record_step,
-        system::{shell_words, split_tokens, to_prepared},
+        system::{shell_words, split_tokens, to_prepared, value_flag},
     },
     executor::{exit_signal, path_arg},
     flags::{archiver, cmake_build_type, position_independent, profile_args},
-    interrupt::{Interrupt, ended_by_ctrl_c},
+    interrupt::{self, Interrupt, ended_by_ctrl_c},
     lang::Lang,
     platform::Toolchains,
     run_log::{RunLog, TimingKind},
@@ -140,14 +140,10 @@ impl GeneratorEnv {
         GeneratorEnv {
             env_set: std::env::var_os("CMAKE_GENERATOR").is_some_and(|v| !v.is_empty()),
             ninja: !interrupt.is_set()
-                && Command::new("ninja")
-                    .arg("--version")
-                    .stdin(Stdio::null())
-                    .output()
-                    .is_ok_and(|o| {
-                        interrupt.note_exit(o.status);
-                        o.status.success()
-                    }),
+                && interrupt::output(Command::new("ninja").arg("--version")).is_ok_and(|o| {
+                    interrupt.note_exit(o.status);
+                    o.status.success()
+                }),
             windows_host: cfg!(windows),
         }
     }
@@ -505,11 +501,7 @@ fn cmake_version(interrupt: &Interrupt) -> Option<(u32, u32)> {
         return None;
     }
     *VERSION.get_or_init(|| {
-        let out = Command::new("cmake")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
+        let out = interrupt::output(Command::new("cmake").arg("--version")).ok()?;
         interrupt.note_exit(out.status);
         parse_cmake_version(&String::from_utf8_lossy(&out.stdout))
     })
@@ -572,7 +564,11 @@ fn probe_settings(
             "flags" => tokens.extend(words.filter(|w| w == "-pthread")),
             "libraries" | "libraryPath" => {
                 while let Some(word) = words.next() {
-                    if word == "-framework" {
+                    if word == "-rpath" {
+                        // As `-Wl,-rpath` below: not for forge's link line.
+                        words.next();
+                    } else if word == "-framework" || value_flag(&word).is_some() {
+                        // The value goes with its flag, wherever it points.
                         tokens.push(word);
                         tokens.extend(words.next());
                     } else if is_own(&word) || word.starts_with("-Wl,-rpath") {
@@ -681,10 +677,7 @@ const EXCERPT_LINES: usize = 30;
 
 /// Runs `cmake` with `args`. `Err` says why it could not be started.
 fn run_cmake(args: &[String]) -> Result<CmakeRun, String> {
-    let out = Command::new("cmake")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    let out = interrupt::output(Command::new("cmake").args(args))
         .map_err(|e| format!("cannot run cmake: {e} (is CMake installed and on PATH?)"))?;
     Ok(CmakeRun {
         code: out.status.code(),
@@ -1489,6 +1482,30 @@ mod tests {
         // No probe in the reply: nothing.
         let none = probe_settings(&t[..3], Path::new("/work/build"), false, "g", &mut diags);
         assert!(none.system.is_empty() && none.link_flags.is_empty());
+    }
+
+    #[test]
+    fn a_probe_link_flag_stays_with_its_separate_value_and_rpaths_are_dropped() {
+        let mut probe = target("forge_probe", "EXECUTABLE", &["forge_probe"], &[]);
+        probe.link = vec![
+            fragment("libraries", "-T /work/build/layout.ld -lm"),
+            fragment("libraries", "-u m.lib -weak_framework Cocoa"),
+            fragment("libraries", "-rpath /opt/x/lib -ldl"),
+        ];
+        let mut diags = Diagnostics::default();
+        let got = probe_settings(&[probe], Path::new("/work/build"), false, "d", &mut diags);
+        assert_eq!(
+            got.link_flags.to_vec(),
+            [
+                "-T",
+                "/work/build/layout.ld",
+                "-u",
+                "m.lib",
+                "-weak_framework",
+                "Cocoa"
+            ]
+        );
+        assert_eq!(got.system, [lib("m"), lib("dl")]);
     }
 
     #[test]

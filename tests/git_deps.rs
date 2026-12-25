@@ -6,10 +6,10 @@ mod common;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
-use common::{Fixture, compile_args_of};
+use common::{Fixture, compile_args_of, real_cxx};
 use forge_build::{
     config::{self, Diagnostics, Level},
     deps::{
@@ -495,6 +495,70 @@ fn damaged_checkout_is_repaired() {
     fs::remove_dir_all(src.join(".git")).unwrap();
     f.load().unwrap();
     assert_eq!(checkout_head(&f), up.head());
+}
+
+/// forge 0.3.0 marked no checkout. One with edits in it is moved aside, and
+/// said to be, before the clone that replaces it, which needs the network.
+#[test]
+fn an_edited_checkout_without_a_mark_is_set_aside_and_named() {
+    need_git!();
+    let Some(cxx) = real_cxx() else {
+        eprintln!("skipped: no C++ compiler");
+        return;
+    };
+    let up = Upstream::new();
+    let f = Fixture::with_toolchain(&manifest(&up.url(), "master"), &cxx, &cxx);
+    f.write("main.c", "int main(void) { return 0; }\n");
+    let graph = || f.forge(&["graph"]);
+    let out = graph();
+    assert!(out.status.success(), "{out:?}");
+    let header = f.root.join("build/deps/dep/source/include/dep.h");
+    let edit = || {
+        fs::write(&header, "#define DEP mine\n").unwrap();
+        fs::remove_file(f.root.join("build/deps/dep/source.verified")).unwrap();
+    };
+    // The warning of `out`, which names the one backup not in `seen`.
+    let warned = |out: &Output, seen: &mut Vec<String>| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let warnings: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.starts_with("warning: "))
+            .collect();
+        let new: Vec<String> = fs::read_dir(f.root.join("build/deps"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("dep.old-") && !seen.contains(name))
+            .collect();
+        let [backup] = &new[..] else {
+            panic!("{new:?}: {stderr}");
+        };
+        let [warning] = warnings[..] else {
+            panic!("{stderr}");
+        };
+        assert!(
+            warning.contains("`dep`")
+                && warning.contains("uncommitted changes")
+                && warning.contains(&format!("build/deps/{backup}")),
+            "{warning}"
+        );
+        let kept = f.root.join("build/deps").join(backup).join("include/dep.h");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "#define DEP mine\n");
+        seen.push(backup.clone());
+    };
+
+    let mut seen = Vec::new();
+    edit();
+    let out = graph();
+    assert!(out.status.success(), "{out:?}");
+    warned(&out, &mut seen);
+    assert_eq!(fs::read_to_string(&header).unwrap().trim(), "#define DEP 2");
+
+    // offline: the clone fails, and the edit is still named and there
+    edit();
+    fs::remove_dir_all(up.repo()).unwrap();
+    let out = graph();
+    assert!(!out.status.success(), "{out:?}");
+    warned(&out, &mut seen);
 }
 
 #[test]

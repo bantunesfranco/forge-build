@@ -318,7 +318,11 @@ fn item_text(project: &Project, unit: &Unit, key: &str, item: &Sourced) -> Strin
 fn origin_line(text: &str, item: &Sourced) -> String {
     let mut line = format!("{text:<24} {} ({})", item.origin, item.raw_key);
     if let Some(template) = &item.template {
-        let _ = write!(line, "  from \"{template}\"");
+        // The template of a removed sequence is an array, which quotes itself.
+        let _ = match item.value {
+            toml::Value::Array(_) => write!(line, "  from {template}"),
+            _ => write!(line, "  from \"{template}\""),
+        };
     }
     line
 }
@@ -578,6 +582,13 @@ fn merged_lines(out: &mut String, project: &Project, unit: &Unit) {
                 let text = item_text(project, unit, key, item);
                 let _ = writeln!(out, "    {}", origin_line(&text, item));
             }
+        }
+    }
+
+    if !unit.merged.removed.is_empty() {
+        out.push_str("  removed:\n");
+        for item in &unit.merged.removed {
+            let _ = writeln!(out, "    {}", origin_line(&shown(&item.value), item));
         }
     }
 

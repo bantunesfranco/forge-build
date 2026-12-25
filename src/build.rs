@@ -5,21 +5,23 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use crate::{
     config::vocab::{Compiler, Os},
     database::{self, Database, FileState, RecordEnv, Snapshot, TaskRecord},
+    deps::cache::nanos_since_epoch,
     executor::{CommandSpec, Executor, Outcome, path_arg},
     fingerprint, flags,
     graph::{Graph, Task, TaskId, TaskKind},
     headers::{self, DepFormat},
-    interrupt::Interrupt,
+    interrupt::{self, Interrupt},
     lang::Lang,
     planner::{self, DirtyReason},
     project::Project,
     run_log::{RunLog, TimingKind, TimingResult, TimingRow},
+    tool_cache::{as_stamped, file_time},
 };
 
 pub struct BuildPlan {
@@ -312,8 +314,11 @@ pub fn db_path(project: &Project) -> PathBuf {
 /// * Declared inputs were hashed at launch, so an edit during the compile
 ///   makes the next build see a mismatch.
 /// * Headers are only known from the depfile, so they are hashed now. A source
-///   or header modified after launch could have been compiled in either
-///   state, so the record is withheld.
+///   or header modified at or after launch could have been compiled in either
+///   state, so the record is withheld. A modification time of whole seconds is
+///   compared with the second of the launch ([`as_stamped`]).
+/// * `launched_at` is a [`file_time`] taken before the command, in nanoseconds
+///   from the Unix epoch.
 ///
 /// The record's environment is left unknown: the database that will hold the
 /// record is what names it.
@@ -321,7 +326,7 @@ fn make_record(
     root: &Path,
     task: &Task,
     command_hash: [u8; 32],
-    launched_at: SystemTime,
+    launched_at: i128,
     inputs_at_launch: &Snapshot,
     produced: &HashSet<&PathBuf>,
     format: DepFormat,
@@ -346,7 +351,8 @@ fn make_record(
             let modified = fs::metadata(root.join(path))
                 .and_then(|m| m.modified())
                 .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-            if modified > launched_at {
+            let modified = nanos_since_epoch(modified);
+            if modified >= as_stamped(launched_at, &[modified]) {
                 return Err(format!("{} changed during the build", path.display()));
             }
         }
@@ -468,9 +474,19 @@ fn log_failed_start(log: &RunLog, task: &Task, why: &str) {
     });
 }
 
+/// How often the wait for a task's result looks at the flag.
+const POLL: Duration = Duration::from_millis(20);
+
+/// How many tasks run at once when `jobs` are asked for. Every running one
+/// must have a place among the recorded processes that signals reach.
+fn at_once(jobs: usize) -> usize {
+    jobs.clamp(1, interrupt::MAX_CHILDREN)
+}
+
 /// What was known when a task was launched.
 struct Launch {
-    at: SystemTime,
+    /// The [`file_time`] just before.
+    at: i128,
     inputs: Snapshot,
     /// Milliseconds into the run, for `timings.tsv`.
     start_ms: u64,
@@ -492,7 +508,8 @@ pub fn build(
 /// for. A task that still succeeds is recorded like any other. One that fails
 /// with the flag set as it ends was stopped by the Ctrl-C: it is not recorded,
 /// printed or counted as a failure. What was recorded is saved and the result
-/// is [`BuildError::Interrupted`].
+/// is [`BuildError::Interrupted`]. It is also saved as soon as the flag is seen
+/// set, before the running tasks are waited for.
 pub fn build_logged(
     project: &Project,
     graph: &Graph,
@@ -502,7 +519,7 @@ pub fn build_logged(
     interrupt: &Interrupt,
 ) -> Result<(), BuildError> {
     let root = project.root.as_path();
-    let jobs = opts.jobs.max(1);
+    let jobs = at_once(opts.jobs);
     let n = graph.tasks.len();
 
     let BuildPlan {
@@ -550,6 +567,7 @@ pub fn build_logged(
     let mut kept = 0usize;
     let mut db_changed = adopted;
     let mut any_ran = false;
+    let mut saved_at_interrupt = false;
     // With the result, how long the task took and whether forge had been
     // interrupted when it ended.
     let (tx, rx) = mpsc::channel::<(TaskId, io::Result<Outcome>, Duration, bool)>();
@@ -624,7 +642,7 @@ pub fn build_logged(
 
                 // snapshot the inputs *before* the command can see them change
                 let launch = Launch {
-                    at: SystemTime::now(),
+                    at: file_time(),
                     inputs: database::states(root, task.all_inputs()),
                     start_ms: log.elapsed_ms(),
                 };
@@ -702,7 +720,28 @@ pub fn build_logged(
             }
 
             // 3. wait for one result
-            let (id, result, took, interrupted) = rx.recv().expect("worker dropped its sender");
+            let (id, result, took, interrupted) = loop {
+                if let Ok(done) = rx.try_recv() {
+                    break done;
+                }
+                // Whoever asked forge to stop may kill it before the running
+                // tasks have ended, so what has finished is saved now, and
+                // again at the end.
+                if !saved_at_interrupt && interrupt.is_set() {
+                    saved_at_interrupt = true;
+                    // A running task may leave a partial output, so no record
+                    // stands for it.
+                    for &id in launched.keys() {
+                        db_changed |= db.tasks.remove(&graph.tasks[id].outputs[0]).is_some();
+                    }
+                    if db_changed && let Err(e) = save(&mut db) {
+                        eprintln!("warning: {e}");
+                    }
+                }
+                if let Ok(done) = rx.recv_timeout(POLL) {
+                    break done;
+                }
+            };
             running -= 1;
             let task = &graph.tasks[id];
             let out = task.outputs[0].display();
@@ -909,7 +948,17 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
+
+    #[test]
+    fn no_more_tasks_run_at_once_than_processes_can_be_recorded() {
+        assert_eq!(at_once(0), 1);
+        assert_eq!(at_once(8), 8);
+        assert_eq!(at_once(interrupt::MAX_CHILDREN), interrupt::MAX_CHILDREN);
+        assert_eq!(at_once(usize::MAX), interrupt::MAX_CHILDREN);
+    }
 
     #[test]
     fn a_missing_cl_gets_a_developer_prompt_hint() {
@@ -923,5 +972,71 @@ mod tests {
         assert!(missing_program_hint("clang", &missing).is_none());
         let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
         assert!(missing_program_hint("cl", &denied).is_none());
+    }
+
+    /// A launch on a whole second.
+    const LAUNCH: Duration = Duration::from_secs(1_700_000_000);
+
+    /// The record of a compile of `a.c`, which included `h.h`, when it was
+    /// launched at `launch` and the header last written `after` nanoseconds
+    /// after that, both times since the epoch.
+    fn record_of_a_header_written(launch: Duration, after: i64) -> Result<TaskRecord, String> {
+        let t = tempfile::tempdir().unwrap();
+        let launch = SystemTime::UNIX_EPOCH + launch;
+        let write = |name: &str, text: &str, time: SystemTime| {
+            fs::write(t.path().join(name), text).unwrap();
+            let file = fs::File::options()
+                .write(true)
+                .open(t.path().join(name))
+                .unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let header = match u64::try_from(after) {
+            Ok(after) => launch + Duration::from_nanos(after),
+            Err(_) => launch - Duration::from_nanos(after.unsigned_abs()),
+        };
+        write("a.c", "", launch - Duration::from_secs(60));
+        write("h.h", "", header);
+        write("a.o", "", launch);
+        write("a.d", "a.o: a.c h.h\n", launch);
+        let task = Task {
+            kind: TaskKind::Compile,
+            target: 0,
+            lang: Lang::C,
+            inputs: vec!["a.c".into()],
+            implicit_inputs: vec![],
+            outputs: vec!["a.o".into(), "a.d".into()],
+        };
+        make_record(
+            t.path(),
+            &task,
+            [0; 32],
+            nanos_since_epoch(launch),
+            &database::states(t.path(), task.all_inputs()),
+            &HashSet::new(),
+            DepFormat::Makefile,
+        )
+    }
+
+    #[test]
+    fn a_header_written_at_or_after_the_launch_withholds_the_record() {
+        for after in [0, 1_000_000_000] {
+            let why = record_of_a_header_written(LAUNCH, after).unwrap_err();
+            assert_eq!(why, "h.h changed during the build", "{after}");
+        }
+        record_of_a_header_written(LAUNCH, -1_000_000).unwrap();
+    }
+
+    /// A filesystem that keeps whole seconds cuts off the rest, so a header
+    /// written after the launch can have a time before it.
+    #[test]
+    fn a_header_stamped_with_the_whole_second_of_the_launch_withholds_the_record() {
+        let launch = LAUNCH + Duration::from_millis(500);
+        let why = record_of_a_header_written(launch, -500_000_000).unwrap_err();
+        assert_eq!(why, "h.h changed during the build");
+        // the second before
+        record_of_a_header_written(launch, -1_500_000_000).unwrap();
+        // a time with a part of a second is taken as it is
+        record_of_a_header_written(launch, -1_000_000).unwrap();
     }
 }

@@ -93,7 +93,7 @@ variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries
 | `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-j N] [-v] [--refresh-deps]` | Build the libraries and bins (or the named ones) in the `release` profile and copy them, their public headers and a `pkg-config` file per library to a prefix. See Installing below. |
 | `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. A new project also gets `tests/smoke.cpp` (or `.c`), a test with plain asserts, and a `[test.smoke]` table for it; for existing sources it does so only when there is no `tests/` directory and the generated globs would not match the file. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
 | `forge compdb` | Write `compile_commands.json` for editors without building anything (see Editor support). |
-| `forge explain [NAME\|PATH]` | With a lib, bin or dependency name: its merged configuration and where every value came from, then why its archive or link task would rebuild. With a path: why that file is rebuilt. With nothing: one line per task. |
+| `forge explain [NAME\|PATH]` | With a lib, bin or dependency name: its merged configuration and where every value came from (a `removed:` block lists what `remove.*` keys took out), then why its archive or link task would rebuild. With a path: why that file is rebuilt. With nothing: one line per task. |
 | `forge graph [NAME] [--dot]` | Print all tasks or a target's dependency closure; `--dot` emits Graphviz (`... \| dot -Tpng -o graph.png`). |
 | `forge clean [--all]` | Remove the selected profile's build directory, or all of `build/`. |
 | `forge update [DEP]` | Resolve git dependencies again and rewrite `project.lock`. Builds nothing. |
@@ -118,13 +118,18 @@ The directory holding the manifest is the project root. Every relative path mean
 the same thing wherever you run the command, and compilers run with the root as
 their working directory.
 
-### Ctrl-C
+### Ctrl-C and signals
 
 Stopping `build`, `test`, `run` or `install` with Ctrl-C keeps the work already done.
-The compiles that are running get the same Ctrl-C and stop, nothing new starts, and
-the tasks that finished are recorded, so the next build redoes only the rest. `forge`
-prints what it kept, for example `Build interrupted: kept 12 finished task(s)`, and
-exits with code 130.
+On Linux and macOS `SIGTERM` and `SIGHUP` stop them the same way, and `forge` passes
+the signal it got on to the processes it started, also when it was sent to `forge`
+alone (`kill <forge pid>`, as some IDEs and CI runners do). Nothing new starts, and
+the tasks that finished are recorded, so the next build redoes only the rest. They
+are saved as soon as the signal arrives, and again at the end, so they are not lost
+if a `SIGKILL` follows. `forge` prints what it kept, for example `Build interrupted:
+kept 12 finished task(s)`, and exits with 128 plus the number of the first signal:
+130 for Ctrl-C (`SIGINT`), 143 for `SIGTERM` and 129 for `SIGHUP`. Messages and logs
+say `interrupted` for all of them.
 
 - **`forge test`** starts no further test and kills the running ones, with every
   process they started. The summary is `Test run interrupted: P passed, F failed, N
@@ -136,17 +141,23 @@ exits with code 130.
   itself with the program (as `cargo run` does), so it keeps forge's process id, and
   `kill -INT <pid>` and other signals reach it directly. On Windows `forge` waits,
   leaves Ctrl-C and Ctrl-Break to the program, and exits with its code.
-- **A second Ctrl-C** ends `forge` at once, also with code 130, and saves nothing
-  more: during a build, what that build had finished is not recorded. Use it if
-  something ignores the first one. Running tests are still killed.
-- **A signal sent to `forge` alone** (`kill -INT <forge pid>`, as some IDEs and CI
-  runners do) does not reach the compilers: those already running finish, and are
-  kept, before `forge` stops.
-- If `forge` is started with `SIGINT` ignored, for example by `forge build &` in a
-  script, it stays ignored.
+- **A second Ctrl-C** ends `forge` at once, with the same exit code, and saves nothing
+  more: a task that finished after the first signal may not be recorded. On Linux and
+  macOS it also kills the compiles, tools and tests that are running. Use it if
+  something ignores the first one. A second `SIGTERM` or `SIGHUP` is ignored, as one
+  request to stop often arrives as two signals; after either of them it takes two
+  Ctrl-Cs.
+- **A signal sent to `forge` alone** reaches what `forge` started, not what those
+  started in turn: a compiler's own passes or linker, or the `make` or `ninja` under
+  `cmake`, run to the end, and `forge` waits for them. That can take seconds, or as
+  long as the build of a CMake dependency. A signal to the whole process group
+  (`kill -- -<pgid>`, and what a terminal's Ctrl-C sends) stops everything at once.
+- A signal that was ignored when `forge` started stays ignored, for example `SIGINT`
+  for `forge build &` in a script, or `SIGHUP` under `nohup`.
 
-On Windows, Ctrl-Break does the same as Ctrl-C. `SIGTERM` and `SIGHUP` are not
-handled: they end `forge` at once.
+On Windows, Ctrl-Break does the same as Ctrl-C. Closing the console window, or a
+shutdown that Windows reports to `forge`, saves the finished work too, within the few
+seconds that Windows allows. A logoff is not handled.
 
 ## Editor support
 
@@ -191,6 +202,22 @@ Targets are `[lib.<name>]` (a static library by default, or a shared one with
 `kind = "shared"`) and `[bin.<name>]` (an executable, `build/<profile>/bin/`). Unknown tables, keys and
 conditions are errors that name the key and the file. Tests are `[test.<name>]` and
 `[lib.<lib>.test.<name>]` (see Tests).
+
+`remove.*` drops values that a target inherits from `[workspace]` or a profile. A
+string removes every entry equal to it. In `remove.flags` and `remove.link_flags`,
+an array removes those entries only where they appear together in that order. These
+two keys search both the private and the public list unless they name one
+(`remove.flags.private`, `remove.flags.public`); other keys search one list, the
+private one unless they say `.public`.
+
+```toml
+[workspace]
+flags.gcc_like = ["-Wshadow", "-isystem", "vendor/old", "-isystem", "vendor/new"]
+
+[bin.hello]
+# -Wshadow goes, and so does "-isystem vendor/old"; "-isystem vendor/new" stays.
+remove.flags.gcc_like = ["-Wshadow", ["-isystem", "vendor/old"]]
+```
 
 The dotted-key grammar is only lexically TOML: Forge has its own reader, and generic
 TOML tools or editors may flag `project.toml` files.
@@ -381,7 +408,12 @@ its code in a consumer twice if the consumer uses both.
 or `system` (`find`, tried with `pkg-config` and then CMake's `find-package`; for a
 cross build see Cross builds below).
 Git dependencies are checked out under `build/deps/` and removed by
-`forge clean --all`. Their submodules are fetched recursively.
+`forge clean --all`. Their submodules are fetched recursively. forge manages these
+checkouts: edits made in one can be overwritten when the locked commit changes. A
+checkout left by forge 0.3.0 or older is checked once. One with uncommitted changes, or that
+git cannot read, is moved to `build/deps/<name>.old-<time>` with a warning, and the
+dependency is cloned again, which needs the network. `forge clean --all` removes these
+backups too.
 
 `project.lock` sits next to `project.toml` and records the commit each git
 dependency resolved to. Commit it. Builds use the pinned commit; `forge update`
@@ -592,17 +624,37 @@ the first reason that applies:
 | `<path> changed` | A source, a header, or a linked library differs from what was recorded. |
 
 **Compiler identity.** Forge asks each compiler and the archiver what it is
-(`--version`, or `cl /Bv`) and keeps the answer in `build/tools.db`, so that a build
-with nothing to do need not start them. It asks again when the program that the name
-resolves to changes (another file, size or modification time), when a clang
-configuration file changes, or, on macOS, when the selected Xcode, `DEVELOPER_DIR` or
-`TOOLCHAINS` changes. Scripts (`#!`, `.bat`, `.cmd`) and known launchers (`ccache`,
-`sccache`, `distcc`, `icecc`, `buildcache` and the MPI wrappers `mpicc`, `mpicxx` and
-`mpic++`) are asked on every build. A compiled launcher under another name that runs a
-compiler elsewhere is not seen through; after upgrading the compiler behind one, run
+(`--version`, or `cl /Bv`) and keeps the answer in `build/tools.db`, so that it need
+not start them again. Only the answer of a successful run is kept (`cl /Bv` ends with
+an error for want of a source file, so its answer counts if it names the compiler's
+passes). A program that fails is asked on every build: Apple's `ar`, and some BSD
+ones, reject `--version`, so there even a build with nothing to do starts `ar`.
+
+A program is asked again when:
+
+- the name is found by another path, or leads to another file;
+- that file, or another one the answer depends on, is changed or replaced. Size,
+  modification and change times and the file's identity (device and inode, on
+  Windows also the creation time) are compared, so a replacement with the same size
+  and modification time is noticed. The other files are, for clang, the driver in
+  its `InstalledDir` and the configuration files it names or could read beside its
+  binary, present or not, and for `cl` the programs and DLLs that `/Bv` names;
+- `CLANG_NO_DEFAULT_CONFIG` or `CCC_OVERRIDE_OPTIONS` changes;
+- on macOS, the selected Xcode, `DEVELOPER_DIR` or `TOOLCHAINS` changes.
+
+Scripts (`#!`, `.bat`, `.cmd`) and known launchers are asked on every build:
+`ccache`, `sccache`, `distcc`, `icecc`, `buildcache`, the MPI wrappers `mpicc`,
+`mpicxx` and `mpic++`, `snap`, `mise`, `swiftly` and, on Windows, Scoop and
+Chocolatey shims. A compiled launcher under another name that runs a compiler
+elsewhere is not seen through; after upgrading the compiler behind one, run
 `forge clean --all`. That (or deleting `build/tools.db`) forces a re-check, which a new
 clang configuration file in a system or user configuration directory needs too;
 `forge clean` without `--all` keeps the file.
+
+The locale is not compared. `LANG` and `LC_MESSAGES` (`VSLANG` for `cl`) translate
+part of what a compiler prints, so a kept answer can be in the language of an earlier
+build, and when the program is next asked, its new answer can rebuild everything it
+compiled.
 
 **Content, not timestamps.** Files are compared by BLAKE3 hash of their bytes, so
 touching a file does nothing and a restored older file is noticed.
@@ -639,7 +691,9 @@ and are left to the linker.
 
 - Only successful tasks are recorded. A failed task never looks up to date.
 - Inputs are hashed before a task launches, so an edit during a compile is seen next time.
-- A source or header modified after a task launched is not recorded, so it is rebuilt.
+- A source or header modified at or after a task's launch is not recorded, so the task
+  runs again. Files are stamped by a clock that can lag by a few milliseconds, so one
+  written just before the launch can count too.
 - A missing, corrupt or wrong-version database means a full rebuild, with a warning
   (a `forge.db` of an earlier version is converted instead).
 - The database is written to a temporary file and renamed, so an interrupted write
@@ -764,7 +818,8 @@ cargo build --release && python3 dev/test_examples.py   # the example projects
 
 Unit tests live next to the code. Integration tests in `tests/` drive the real
 pipeline with real compilers (`gcc`/`g++`, `ar`) in temporary directories
-and skip themselves when a tool is missing.
+and skip themselves when a tool is missing. The Ctrl-C tests that need `rustc` fail
+without it, unless `FORGE_TEST_NO_RUSTC=1` is set.
 
 CI (`.github/workflows/ci.yml`) runs clippy and the Rust tests on Linux, macOS and
 Windows, builds the examples with gcc and clang (Linux), Apple clang (macOS), MSVC,
@@ -776,8 +831,12 @@ Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, 
 
 - **A new header earlier in the include path that shadows an existing one** is not
   detected. Make and Ninja share this limit.
-- **A small timing window:** a header edited within milliseconds after its compile
-  starts can be recorded as clean.
+- **Coarse file times:** on a filesystem that keeps modification times only to the
+  second (HFS+, ext3), a file written just before a compile starts, within the same
+  second, makes that compile run once more. FAT keeps them to two seconds, and there
+  a header edited just after its compile starts can still be recorded as clean.
+- **Git checkouts under `build/deps` belong to forge:** edits made there can be
+  overwritten when the locked commit changes (see Dependencies).
 - **Deferred features** are listed in section 15 of the [manifest specification](docs/manifest-spec.md).
 
 ## Roadmap

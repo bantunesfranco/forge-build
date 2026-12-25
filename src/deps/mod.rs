@@ -218,8 +218,9 @@ pub fn reached(c: &Configured) -> BTreeSet<usize> {
 /// none or its configuration changed.
 ///
 /// What the probes and builds found is kept in the build directory's
-/// `deps.db` (see [`cache`]): a result is reused while everything it depends
-/// on is as it was, unless `Project::refresh_deps` is set.
+/// `deps.db` (see [`cache`]), written as each is found: a result is reused while
+/// everything it depends on is as it was, unless `Project::refresh_deps` is
+/// set.
 ///
 /// Once `Project::interrupt` is set no step starts, a step that ends is not
 /// recorded or reported as failed, and the result is
@@ -334,6 +335,8 @@ fn prepare_pending(
         {
             project.prepared.insert(unit, prepared);
         }
+        // Now: forge can be stopped, and then killed, during the next step.
+        cache.save();
     }
     Ok(())
 }

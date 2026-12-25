@@ -2,9 +2,10 @@
 //! rustc: it has to die of Ctrl-C, or ignore it, on Unix and on Windows. It
 //! writes whatever output it is asked for. A source that says `slow` or
 //! `stuck` keeps it running until the file `release` appears, a `stuck` one
-//! through Ctrl-C too. Of the sources that say `queued`, the first two to be
-//! compiled finish and the later ones are slow. While the file `fast` exists
-//! nothing waits.
+//! through Ctrl-C too, and on Unix through `SIGTERM` and `SIGHUP`. A waiting
+//! one on Unix leaves the number of the signal it gets in `signalled-<source>`.
+//! Of the sources that say `queued`, the first two to be compiled finish and
+//! the later ones are slow. While the file `fast` exists nothing waits.
 
 use std::{
     env, fs,
@@ -12,6 +13,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -48,27 +52,72 @@ fn one_of_two() -> bool {
 /// Marks that it runs, then waits for `release`. It gives up in the end, so
 /// that a failed test leaves no process behind for good.
 fn wait(source: &str, stuck: bool) {
+    #[cfg(unix)]
+    watch_signals();
+    #[cfg(windows)]
     if stuck {
         ignore_ctrl_c();
     }
-    fs::write(format!("started-{source}"), "").unwrap();
+    mark(
+        &format!("started-{source}"),
+        &std::process::id().to_string(),
+    );
     let give_up = Instant::now() + Duration::from_secs(300);
     while !Path::new("release").exists() {
         assert!(Instant::now() < give_up, "never released");
         thread::sleep(Duration::from_millis(10));
+        #[cfg(unix)]
+        take_signal(source, stuck);
     }
     fs::write(format!("released-{source}"), "").unwrap();
 }
 
+/// Writes `name`, which is whole from the moment it is there.
+fn mark(name: &str, contents: &str) {
+    let new = format!("{name}.new");
+    fs::write(&new, contents).unwrap();
+    fs::rename(new, name).unwrap();
+}
+
+/// The signal that has come and is not yet dealt with; 0 if none has.
 #[cfg(unix)]
-fn ignore_ctrl_c() {
-    unsafe extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+    fn raise(signum: i32) -> i32;
+}
+
+/// Catches `SIGHUP`, `SIGINT` and `SIGTERM`.
+#[cfg(unix)]
+fn watch_signals() {
+    extern "C" fn note(signum: i32) {
+        SIGNAL.store(signum, Ordering::SeqCst);
     }
-    const SIGINT: i32 = 2;
-    const SIG_IGN: usize = 1;
-    // SAFETY: plain integers; ignoring a signal runs no code of ours.
-    unsafe { signal(SIGINT, SIG_IGN) };
+    for signum in [1, 2, 15] {
+        // SAFETY: the handler has the signature `signal` asks for, lives as
+        // long as the program and only stores to an atomic.
+        unsafe { signal(signum, note as extern "C" fn(i32) as usize) };
+    }
+}
+
+/// Records the signal that came, then dies of it, unless it is `stuck`.
+#[cfg(unix)]
+fn take_signal(source: &str, stuck: bool) {
+    let signum = SIGNAL.swap(0, Ordering::SeqCst);
+    if signum == 0 {
+        return;
+    }
+    mark(&format!("signalled-{source}"), &signum.to_string());
+    if !stuck {
+        const SIG_DFL: usize = 0;
+        // SAFETY: plain integers; the default action runs no code of ours.
+        unsafe {
+            signal(signum, SIG_DFL);
+            raise(signum);
+        }
+    }
 }
 
 #[cfg(windows)]

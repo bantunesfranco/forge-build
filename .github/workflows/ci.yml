@@ -253,6 +253,7 @@ jobs:
   # MinGW and run with Wine as the test runner. It checks Windows path and
   # process handling without a Windows machine. Tests that need a real
   # compiler, CMake or git skip themselves (Wine cannot start Linux programs).
+  # Those that need rustc fail unless FORGE_TEST_NO_RUSTC says there is none.
   wine:
     name: Rust tests under Wine
     # Pinned: Rust's Windows std needs bcryptprimitives.dll, which Wine 6
@@ -263,6 +264,7 @@ jobs:
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER: wine
       WINEDEBUG: -all
+      FORGE_TEST_NO_RUSTC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -282,8 +284,18 @@ jobs:
       - name: Prepare the Wine prefix
         run: wineboot --init
 
+      # Both skipped tests compare the time forge takes before a compile with a
+      # file's time. Real Windows takes both from one clock; under Wine the
+      # system time can run ahead of the host's file times.
+      # - a_written_file_is_not_older_than_a_time_taken_before: a file written
+      #   just after that time looks older than it.
+      # - a_header_written_as_its_compile_starts_is_compiled_again: so does a
+      #   header saved as the compile starts, and its record is kept.
       - name: Rust tests (Windows build, under Wine)
-        run: cargo test --locked --target "$TARGET" --all-targets
+        run: >-
+          cargo test --locked --target "$TARGET" --all-targets --
+          --skip a_written_file_is_not_older_than_a_time_taken_before
+          --skip a_header_written_as_its_compile_starts_is_compiled_again
 
   coverage:
     name: Rust coverage (Ubuntu)

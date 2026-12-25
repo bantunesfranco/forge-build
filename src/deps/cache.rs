@@ -25,8 +25,9 @@ use crate::{
     project::Project,
 };
 
-/// Bump when the on-disk layout changes. An older file is ignored.
-pub const DEPS_DB_VERSION: u32 = 1;
+/// Bump when the on-disk layout changes, or when what a result holds for the
+/// same inputs does. An older file is ignored.
+pub const DEPS_DB_VERSION: u32 = 2;
 
 /// The cache file, in the build directory.
 pub const DEPS_DB_FILE: &str = "deps.db";

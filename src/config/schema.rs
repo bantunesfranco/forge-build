@@ -811,6 +811,9 @@ fn parse_entries(
                 format!("`{raw}` must be a value, not a table"),
             ));
         }
+        if key.remove {
+            check_sequences(origin, raw, &key.name, value)?;
+        }
         entries.push(Entry {
             key,
             raw_key: raw.clone(),
@@ -818,6 +821,37 @@ fn parse_entries(
         });
     }
     Ok(entries)
+}
+
+/// An entry of a `remove.flags` or `remove.link_flags` list may be an array of
+/// strings, removing those entries only where they are next to each other in
+/// that order (spec 4.4). No other removal takes an array.
+fn check_sequences(
+    origin: &str,
+    raw: &str,
+    name: &str,
+    value: &toml::Value,
+) -> Result<(), ConfigError> {
+    for entry in value.as_array().into_iter().flatten() {
+        let Some(sequence) = entry.as_array() else {
+            continue;
+        };
+        let problem = if !matches!(name, "flags" | "link_flags") {
+            "only `remove.flags` and `remove.link_flags` take an array as an entry"
+        } else if sequence.is_empty() {
+            "a sequence cannot be empty"
+        } else if sequence.iter().any(|x| !x.is_str()) {
+            "every entry of a sequence must be a string"
+        } else {
+            continue;
+        };
+        return Err(ConfigError::at_key(
+            origin,
+            raw,
+            format!("`{raw}`: {problem}, found `{entry}`"),
+        ));
+    }
+    Ok(())
 }
 
 /// For a dotted key such as `requires.tool` or `options.GLFW_X`, whose first
@@ -1702,6 +1736,67 @@ sources = ["tests/smoke.cpp"]
                 .tests
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_sequence_is_taken_only_by_removals_of_raw_flags() {
+        for table in [
+            "workspace",
+            "profile.debug",
+            "feature.f",
+            "lib.l",
+            "bin.b",
+            "test.t",
+        ] {
+            for key in [
+                "remove.flags",
+                "remove.flags.public",
+                "remove.flags.windows",
+                "remove.link_flags",
+                "remove.link_flags.public.linux",
+            ] {
+                m(&format!("[{table}]\n{key} = [\"-a\", [\"-b\", \"c\"]]\n")).unwrap();
+            }
+        }
+        for (table, key) in [
+            ("workspace", "remove.defines"),
+            ("profile.debug", "remove.include.public"),
+            ("feature.f", "remove.system.linux"),
+            ("lib.l", "remove.sources"),
+            ("bin.b", "remove.deps"),
+            ("test.t", "remove.args"),
+            ("test.t", "remove.labels"),
+            ("test.t", "remove.programs"),
+        ] {
+            let e = err(&format!("[{table}]\n{key} = [\"a\", [\"-b\", \"c\"]]\n"));
+            assert!(
+                e.starts_with(&format!("{table}: "))
+                    && e.contains(&format!("`{key}`"))
+                    && e.contains(r#"`["-b", "c"]`"#)
+                    && e.contains("only `remove.flags` and `remove.link_flags`"),
+                "{e}"
+            );
+        }
+        for key in ["remove.flags", "remove.link_flags.windows"] {
+            let e = err(&format!("[lib.l]\n{key} = [[]]\n"));
+            assert!(
+                e.starts_with("lib.l: ")
+                    && e.contains(&format!("`{key}`"))
+                    && e.contains("`[]`")
+                    && e.contains("empty"),
+                "{e}"
+            );
+            for bad in [r#"["-a", 3]"#, r#"["-a", ["b"]]"#, "[true]"] {
+                let e = err(&format!("[lib.l]\n{key} = [{bad}]\n"));
+                assert!(
+                    e.starts_with("lib.l: ")
+                        && e.contains(&format!("`{key}`"))
+                        && e.contains(&format!("`{bad}`"))
+                        && e.contains("must be a string"),
+                    "{e}"
+                );
+            }
+        }
     }
 
     #[test]

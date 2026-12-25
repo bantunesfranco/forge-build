@@ -435,7 +435,13 @@ def test_features(temp_root: Path) -> None:
     )
 
     explanation = forge(project, "explain", "features").stdout
-    if "LEVEL_SCALE=4" not in explanation or "FEATURES_LEGACY" in explanation:
+    # The removed define is named once: on its line of the `removed:` block.
+    legacy = [line for line in explanation.splitlines() if "FEATURES_LEGACY" in line]
+    if (
+        "LEVEL_SCALE=4" not in explanation
+        or len(legacy) != 1
+        or "(remove.defines.public)" not in legacy[0]
+    ):
         raise IntegrationTestFailure(
             "forge explain features did not show the merged configuration:\n"
             f"{explanation}"

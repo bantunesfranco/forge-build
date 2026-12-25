@@ -5,7 +5,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::Instant,
 };
 
@@ -25,7 +25,7 @@ use crate::{
         command_line, record_cached, record_step,
     },
     executor::path_arg,
-    interrupt::Interrupt,
+    interrupt::{self, Interrupt},
     platform::gnu_triple,
     project::Project,
     run_log::TimingKind,
@@ -60,6 +60,28 @@ pub type LoggedRunner<'a> =
 /// `-static` is not one: it would make the whole bin static.
 fn is_link_option(token: &str) -> bool {
     token.starts_with("-Wl,") || token == "-rdynamic"
+}
+
+/// The side of a build that a flag and its separate value are for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Compile,
+    Link,
+    Both,
+}
+
+/// The side of `token` when it is a flag that takes the next token as its
+/// value, and the two are passed on as they are. `-I`, `-isystem`, `-D`, `-L`,
+/// `-l` and `-framework` are not here: what they name is read.
+pub(super) fn value_flag(token: &str) -> Option<Side> {
+    match token {
+        "-include" | "-imacros" | "-iquote" | "-idirafter" | "-iprefix" | "-iwithprefix"
+        | "-iwithprefixbefore" | "-isysroot" | "-x" | "-target" | "--sysroot" | "-Xclang"
+        | "-Xpreprocessor" | "-MF" | "-MT" | "-MQ" => Some(Side::Compile),
+        "-Xlinker" | "-weak_framework" | "-rpath" | "-u" | "-T" => Some(Side::Link),
+        "-arch" => Some(Side::Both),
+        _ => None,
+    }
 }
 
 /// The value of a flag written as `-X value` or `-Xvalue`, when `token` is
@@ -123,8 +145,9 @@ pub fn shell_words(text: &str) -> Vec<String> {
 
 /// Sorts the tokens of a `pkg-config` or `cmake --find-package` answer.
 /// `-I`, `-L`, `-l` and `-D` accept their value as the next token, `-isystem`
-/// always does, and `-framework` keeps both tokens together. A bare token is a
-/// library file and goes to the linker.
+/// always does, and `-framework` keeps both tokens together. A flag of
+/// `value_flag` keeps the next token with it, on its side. Any other bare token
+/// is a library file and goes to the linker.
 pub fn split_flags(tokens: &str) -> Found {
     split_tokens(shell_words(tokens))
 }
@@ -154,6 +177,14 @@ pub fn split_tokens(tokens: Vec<String>) -> Found {
             if let Some(name) = it.next() {
                 found.ldflags.push(token.to_owned());
                 found.ldflags.push(name);
+            }
+        } else if let Some(side) = value_flag(token) {
+            let pair: Vec<String> = std::iter::once(token.to_owned()).chain(it.next()).collect();
+            if side != Side::Link {
+                found.cflags.extend_from_slice(&pair);
+            }
+            if side != Side::Compile {
+                found.ldflags.extend(pair);
             }
         } else if token == "-static" {
             // Not forwarded: see `is_link_option`.
@@ -393,21 +424,20 @@ fn run_process(
     log: &mut String,
     interrupt: &Interrupt,
 ) -> Result<String, String> {
-    let out = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| {
-            let message = if e.kind() == std::io::ErrorKind::NotFound {
-                format!("{program} is not installed or not on PATH")
-            } else {
-                format!("cannot run {program}: {e}")
-            };
-            log.push_str(&format!("{message}\n"));
-            message
-        })?;
+        .current_dir(std::env::temp_dir());
+    let out = interrupt::output(&mut command).map_err(|e| {
+        let message = if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{program} is not installed or not on PATH")
+        } else {
+            format!("cannot run {program}: {e}")
+        };
+        log.push_str(&format!("{message}\n"));
+        message
+    })?;
     interrupt.note_exit(out.status);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -469,6 +499,15 @@ pub fn to_prepared(
         .extra
         .flags
         .add(&origin, "found", found.cflags.clone());
+    let mut drop_option = |option: &str| {
+        diags.warn_in(
+            &format!("dependency.{dep}"),
+            None,
+            format!(
+                "dependency `{dep}`: dropped link option `{option}`, which the MSVC-like linker does not take"
+            ),
+        );
+    };
     let mut link_flags = Vec::new();
     for lib in &found.libs {
         push_unique(&mut prepared.libs, lib.clone());
@@ -480,18 +519,26 @@ pub fn to_prepared(
     }
     let mut it = found.ldflags.iter();
     while let Some(flag) = it.next() {
+        // A value is its flag's, whatever it looks like. All these pairs are
+        // GNU options: an MSVC-like linker gets neither word.
+        if value_flag(flag).is_some() {
+            let value = it.next();
+            if !msvc {
+                link_flags.push(flag.clone());
+                link_flags.extend(value.cloned());
+            } else if let Some(value) = value {
+                drop_option(&format!("{flag} {value}"));
+            } else {
+                drop_option(flag);
+            }
+            continue;
+        }
         // A framework is a library, not a flag: as a `SystemLib` it is kept
         // apart from its neighbours and rendered by the link step.
         let framework = (flag == "-framework").then(|| it.next()).flatten();
         let gnu_only = flag.starts_with("-Wl,") || flag == "-pthread" || framework.is_some();
         if msvc && gnu_only {
-            diags.warn_in(
-                &format!("dependency.{dep}"),
-                None,
-                format!(
-                    "dependency `{dep}`: dropped link option `{flag}`, which the MSVC-like linker does not take"
-                ),
-            );
+            drop_option(flag);
             continue;
         }
         match framework {
@@ -1377,6 +1424,119 @@ mod tests {
         );
         assert!(!p.extra.link_flags.iter().any(|f| f == "-framework"));
         assert!(diags.items.is_empty());
+    }
+
+    /// The compile and the link side of a `pkg-config` answer.
+    fn sides(answer: &str) -> (Vec<String>, Vec<String>) {
+        let found = split_flags(answer);
+        (found.cflags, found.ldflags)
+    }
+
+    #[test]
+    fn a_compile_flag_keeps_its_separate_value_on_the_compile_side() {
+        for flag in [
+            "-include",
+            "-imacros",
+            "-iquote",
+            "-idirafter",
+            "-iprefix",
+            "-iwithprefix",
+            "-iwithprefixbefore",
+            "-isysroot",
+            "-x",
+            "-target",
+            "--sysroot",
+            "-Xclang",
+            "-Xpreprocessor",
+            "-MF",
+            "-MT",
+            "-MQ",
+        ] {
+            let (cflags, ldflags) = sides(&format!("{flag} value -Wall"));
+            assert_eq!(cflags, [flag, "value", "-Wall"], "{flag}");
+            assert!(ldflags.is_empty(), "{flag}: {ldflags:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_flag_keeps_its_separate_value_on_the_link_side() {
+        for flag in ["-Xlinker", "-weak_framework", "-rpath", "-u", "-T"] {
+            let (cflags, ldflags) = sides(&format!("{flag} value -Wl,x"));
+            assert_eq!(ldflags, [flag, "value", "-Wl,x"], "{flag}");
+            assert!(cflags.is_empty(), "{flag}: {cflags:?}");
+        }
+    }
+
+    #[test]
+    fn arch_and_its_value_go_to_both_sides() {
+        let (cflags, ldflags) = sides("-arch arm64 -arch x86_64");
+        assert_eq!(cflags, ["-arch", "arm64", "-arch", "x86_64"]);
+        assert_eq!(ldflags, ["-arch", "arm64", "-arch", "x86_64"]);
+    }
+
+    #[test]
+    fn the_value_is_taken_even_when_it_looks_like_a_flag() {
+        let (cflags, ldflags) = sides("-Xlinker --no-undefined -Xclang -DX -Xlinker -lfoo");
+        assert_eq!(cflags, ["-Xclang", "-DX"]);
+        assert_eq!(ldflags, ["-Xlinker", "--no-undefined", "-Xlinker", "-lfoo"]);
+    }
+
+    #[test]
+    fn a_value_taking_flag_at_the_end_is_kept_alone_on_its_side() {
+        assert_eq!(sides("-include"), (vec!["-include".into()], vec![]));
+        assert_eq!(sides("-Xlinker"), (vec![], vec!["-Xlinker".into()]));
+        assert_eq!(sides("-arch"), (vec!["-arch".into()], vec!["-arch".into()]));
+    }
+
+    #[test]
+    fn a_joined_form_takes_no_value() {
+        let (cflags, ldflags) = sides("-iquotedir -xc++ -Ttext=0 --sysroot=/sdk lib.a");
+        assert_eq!(
+            cflags,
+            ["-iquotedir", "-xc++", "-Ttext=0", "--sysroot=/sdk"]
+        );
+        assert_eq!(ldflags, ["lib.a"]);
+    }
+
+    #[test]
+    fn a_frameworks_name_after_xlinker_stays_with_its_xlinker() {
+        let found = split_flags("-Xlinker -framework -Xlinker Cocoa");
+        let mut diags = Diagnostics::default();
+        let p = to_prepared(&found, false, false, "dep", &mut diags);
+        assert_eq!(
+            p.extra.link_flags.to_vec(),
+            ["-Xlinker", "-framework", "-Xlinker", "Cocoa"]
+        );
+        assert!(p.extra.system.is_empty(), "{:?}", p.extra.system);
+    }
+
+    #[test]
+    fn an_msvc_like_linker_gets_neither_word_of_a_gnu_pair() {
+        let found = split_flags(concat!(
+            "-Xlinker --no-undefined -weak_framework Cocoa -rpath /opt/lib -u sym ",
+            "-T layout.ld -arch arm64 other.lib -u"
+        ));
+        let mut diags = Diagnostics::default();
+        let p = to_prepared(&found, false, true, "dep", &mut diags);
+        assert_eq!(p.extra.link_flags.to_vec(), ["other.lib"]);
+        // The compile side of `-arch` is not the linker's business.
+        assert_eq!(p.extra.flags.to_vec(), ["-arch", "arm64"]);
+        let warnings: Vec<&str> = diags.items.iter().map(|(_, m)| m.as_str()).collect();
+        let dropped = [
+            "-Xlinker --no-undefined",
+            "-weak_framework Cocoa",
+            "-rpath /opt/lib",
+            "-u sym",
+            "-T layout.ld",
+            "-arch arm64",
+            "-u",
+        ];
+        let expected = dropped.map(|option| {
+            format!(
+                "dependency `dep`: dropped link option `{option}`, which the MSVC-like linker does not take"
+            )
+        });
+        assert_eq!(warnings, expected);
     }
 
     #[test]

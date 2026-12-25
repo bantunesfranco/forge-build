@@ -558,7 +558,7 @@ fn utc_fields(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 /// `20261223T190512Z`.
-fn run_dir_stamp(secs: u64) -> String {
+pub(crate) fn run_dir_stamp(secs: u64) -> String {
     let (y, mo, d, h, mi, s) = utc_fields(secs);
     format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
 }

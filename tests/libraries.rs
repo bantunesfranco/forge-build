@@ -9,7 +9,7 @@ use std::{
     sync::Mutex,
 };
 
-use common::{Fixture, VersionStub, compile_args_of, exe, jobs, real_cxx, task_of};
+use common::{Fixture, VersionStub, compile_args_of, exe, jobs, real_cxx, settle, task_of};
 use forge_build::{
     build::{build, command_for},
     config::Level,
@@ -596,6 +596,7 @@ fn make_static_lib(f: &Fixture, cxx: &str, ar: &str, value: i32) {
     fs::create_dir_all(root.join(file.parent().unwrap())).unwrap();
     let _ = fs::remove_file(root.join(&file));
     run(Command::new(ar).arg("rcs").arg(&file).arg("libsrc/foo.o"));
+    settle();
 }
 
 #[test]
