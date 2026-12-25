@@ -22,8 +22,10 @@ use crate::config::vocab::Os;
 pub const XCODE_SELECT_LINK: &str = "/var/db/xcode_select_link";
 
 /// The compiler launchers known by name, without extension: the caches and
-/// distributors, and the MPI wrappers (Open MPI's all link to `opal_wrapper`).
-const LAUNCHERS: [&str; 9] = [
+/// distributors, the MPI wrappers (Open MPI's all link to `opal_wrapper`), and
+/// what picks a version of another program (`/snap/bin`, mise's shims and
+/// Swiftly's `clang` link to these).
+const LAUNCHERS: [&str; 12] = [
     "ccache",
     "sccache",
     "distcc",
@@ -33,6 +35,9 @@ const LAUNCHERS: [&str; 9] = [
     "mpicxx",
     "mpic++",
     "opal_wrapper",
+    "snap",
+    "mise",
+    "swiftly",
 ];
 
 /// The surroundings a program is run in.
@@ -333,8 +338,9 @@ fn find_on_windows(program: &str, host: &Host) -> Option<PathBuf> {
 }
 
 /// Whether `binary` may run a compiler that no part of a key would show: it is
-/// a script or a known launcher. A file that cannot be read may be either.
-fn is_launcher(binary: &Path) -> bool {
+/// a script, a known launcher or, on Windows, a shim. A file that cannot be
+/// read may be any of these.
+fn is_launcher(binary: &Path, os: Os) -> bool {
     // names and extensions count without case, so `mpiCC` is `mpicc`
     let is_one_of = |part: Option<&OsStr>, names: &[&str]| {
         part.and_then(OsStr::to_str)
@@ -345,6 +351,21 @@ fn is_launcher(binary: &Path) -> bool {
         || is_one_of(binary.extension(), &["bat", "cmd"])
     {
         return true;
+    }
+    if os == Os::Windows && is_one_of(binary.extension(), &["exe"]) {
+        let directory = binary.parent();
+        // Scoop: `gcc.exe` reads where to go from `gcc.shim` beside it
+        if !matches!(binary.with_extension("shim").try_exists(), Ok(false))
+            // Chocolatey makes its shims in its `bin` directory, with no file
+            // beside them to tell them by
+            || is_one_of(directory.and_then(Path::file_name), &["bin"])
+                && is_one_of(
+                    directory.and_then(Path::parent).and_then(Path::file_name),
+                    &["chocolatey"],
+                )
+        {
+            return true;
+        }
     }
     let mut start = [0; 2];
     match File::open(binary).and_then(|mut file| file.read_exact(&mut start)) {
@@ -454,7 +475,7 @@ impl ToolKey {
     pub fn new(program: &str, probe_output: &str, host: &Host) -> Option<ToolKey> {
         let found = find(program, host)?;
         let binary = followed(&found)?;
-        if is_launcher(&binary) {
+        if is_launcher(&binary, host.os) {
             return None;
         }
         let files = files_read(&binary, program, probe_output, host)
@@ -1301,6 +1322,10 @@ mod tests {
             "mpic++",
             "mpiCC",
             "opal_wrapper",
+            // what `/snap/bin`, mise's shims and Swiftly's `clang` link to
+            "snap",
+            "mise",
+            "swiftly",
         ] {
             let file = format!("{name}.exe");
             tool(&root.join(&file), "a program");
@@ -1315,6 +1340,46 @@ mod tests {
         let linux = host(Os::Linux, &root, &path);
         assert_eq!(ToolKey::new("ccache", "", &linux), None);
         assert!(ToolKey::new("ccache-gcc", "", &linux).is_some());
+    }
+
+    /// Scoop's shims read where to go from the `.shim` file beside them, and
+    /// Chocolatey makes its shims in its `bin` directory.
+    #[test]
+    fn a_windows_shim_has_no_key() {
+        let (_t, root) = temp();
+        for file in [
+            "scoop/shims/gcc.exe",
+            "scoop/shims/gcc-13.2.exe",
+            "Chocolatey/bin/gcc.exe",
+            "chocolatey/lib/gcc.exe",
+            "plain/bin/gcc.exe",
+        ] {
+            tool(&root.join(file), "a program");
+        }
+        for file in ["scoop/shims/gcc.shim", "scoop/shims/gcc-13.2.shim"] {
+            fs::write(root.join(file), "path = \"C:/gcc.exe\"").unwrap();
+        }
+        let path = search(&[&root]);
+        let windows = host(Os::Windows, &root, &path);
+        let linux = host(Os::Linux, &root, &path);
+        for (file, shim) in [
+            ("scoop/shims/gcc.exe", true),
+            ("scoop/shims/gcc-13.2.exe", true),
+            ("Chocolatey/bin/gcc.exe", true),
+            ("chocolatey/lib/gcc.exe", false),
+            ("plain/bin/gcc.exe", false),
+        ] {
+            let program = root.join(file);
+            let program = program.to_str().unwrap();
+            assert!(resolve(program, &windows).is_some(), "{file}");
+            assert_eq!(
+                ToolKey::new(program, "", &windows).is_none(),
+                shim,
+                "{file}"
+            );
+            // only Windows has them
+            assert!(ToolKey::new(program, "", &linux).is_some(), "{file}");
+        }
     }
 
     #[test]
