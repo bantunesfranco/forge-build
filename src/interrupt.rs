@@ -9,6 +9,10 @@
 //! changes until [`install`] is called, nor then for a signal that forge was
 //! started with ignored.
 //!
+//! On Windows the console sends these events to every process that shares it,
+//! so none is passed on. The closing of the console, a logoff and a shutdown
+//! set the flag as Ctrl-C does, but never end forge at once.
+//!
 //! On Unix the handler runs in signal context, so everything it reaches is
 //! limited to atomics, `kill` and `_exit`: no allocation, lock or output.
 
@@ -464,7 +468,8 @@ fn end_at_once() -> ! {
 /// Installs the Ctrl-C handler; calling it again changes nothing. Unix:
 /// `SIGINT`, `SIGTERM` and `SIGHUP`, each unless it is ignored (as `SIGINT` is
 /// for `cmd &` in a script, `SIGHUP` under `nohup`): then the ignore is kept, as
-/// make does. Windows: Ctrl-C and Ctrl-Break.
+/// make does. Windows: Ctrl-C and Ctrl-Break, and the console events for its
+/// closing, a logoff and a shutdown.
 pub fn install() -> io::Result<()> {
     handler::install()
 }
@@ -573,13 +578,18 @@ mod handler {
     use std::{
         io,
         sync::{Mutex, PoisonError},
+        thread,
+        time::Duration,
     };
 
     use windows_sys::{
         Win32::{
             Foundation::{FALSE, TRUE},
             System::{
-                Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
+                Console::{
+                    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT,
+                    CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
+                },
                 Threading::ExitProcess,
             },
         },
@@ -588,15 +598,47 @@ mod handler {
 
     use super::{EXIT_CODE, Interrupt, Press};
 
+    /// How long the handler waits for forge to end by itself when Windows is
+    /// about to end it. Longer than Windows waits by default (5 s), so that
+    /// it is Windows that decides.
+    const CLOSING_WAIT: Duration = Duration::from_secs(10);
+
     /// Runs on a thread Windows starts for the event.
     unsafe extern "system" fn on_console_event(event: u32) -> BOOL {
-        if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
-            return FALSE;
-        }
-        if Interrupt::process().press() == Press::Second {
+        on_event(
+            &Interrupt::process(),
+            event,
             // SAFETY: plain Win32 call without pointers. The job objects close
             // with the process, which kills the tests.
-            unsafe { ExitProcess(EXIT_CODE as u32) };
+            || unsafe { ExitProcess(EXIT_CODE as u32) },
+            || thread::sleep(CLOSING_WAIT),
+        )
+    }
+
+    /// What the handler does with `event`: `end` is what ends forge at once,
+    /// `wait` what gives the rest of it time.
+    fn on_event(
+        interrupt: &Interrupt,
+        event: u32,
+        end: impl FnOnce(),
+        wait: impl FnOnce(),
+    ) -> BOOL {
+        match event {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+                if interrupt.press() == Press::Second {
+                    end();
+                }
+            }
+            // For these Windows ends the process as soon as the handler
+            // returns, whatever it returns, and after some seconds if it does
+            // not. So it stays, while the other threads stop as for Ctrl-C,
+            // save what finished and exit, which ends this one too.
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
+                // Not a press: it never counts toward ending forge at once.
+                interrupt.set();
+                wait();
+            }
+            _ => return FALSE,
         }
         // Handled: the default handler, which ends the process, is not run.
         TRUE
@@ -615,6 +657,49 @@ mod handler {
             *installed = true;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// What the handler returned, and whether it ended forge or waited.
+        fn handled(interrupt: &Interrupt, event: u32) -> (BOOL, bool, bool) {
+            let (mut ended, mut waited) = (false, false);
+            let result = on_event(interrupt, event, || ended = true, || waited = true);
+            (result, ended, waited)
+        }
+
+        #[test]
+        fn a_second_ctrl_c_or_break_ends_forge_at_once() {
+            for second in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+                let interrupt = Interrupt::new();
+                assert_eq!(handled(&interrupt, CTRL_C_EVENT), (TRUE, false, false));
+                assert!(interrupt.is_set());
+                assert_eq!(handled(&interrupt, second), (TRUE, true, false));
+            }
+        }
+
+        #[test]
+        fn a_closing_console_sets_the_flag_and_waits_and_is_no_press() {
+            for event in [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
+                let interrupt = Interrupt::new();
+                assert_eq!(handled(&interrupt, event), (TRUE, false, true), "{event}");
+                assert!(interrupt.is_set());
+                assert_eq!(interrupt.exit_code(), 130);
+                // it was not the first press
+                assert_eq!(handled(&interrupt, CTRL_C_EVENT), (TRUE, false, false));
+                // and after a press it is not the second
+                assert_eq!(handled(&interrupt, event), (TRUE, false, true), "{event}");
+            }
+        }
+
+        #[test]
+        fn an_unknown_event_is_left_to_the_next_handler() {
+            let interrupt = Interrupt::new();
+            assert_eq!(handled(&interrupt, 99), (FALSE, false, false));
+            assert!(!interrupt.is_set());
+        }
     }
 }
 
