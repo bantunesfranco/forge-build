@@ -6,7 +6,8 @@ mod common;
 
 use std::{
     collections::BTreeSet,
-    fs,
+    ffi::OsStr,
+    fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     thread,
@@ -19,8 +20,21 @@ use common::{Fixture, exe, in_own_group};
 /// needs, for a machine that is busy with the other tests.
 const PATIENCE: Duration = Duration::from_secs(120);
 
+/// Called when rustc cannot be run: fails the test rather than let it pass
+/// without running, unless `declared`, the value of `FORGE_TEST_NO_RUSTC`, says
+/// that there is no rustc to run.
+fn skip_without_rustc(error: &io::Error, declared: Option<&OsStr>) {
+    assert!(
+        declared == Some(OsStr::new("1")),
+        "cannot run rustc, which builds this test's compiler: {error} \
+         (set FORGE_TEST_NO_RUSTC=1 to skip the tests that need it)"
+    );
+    eprintln!("skipped: cannot run rustc");
+}
+
 /// A project whose bin is compiled by `tests/fixtures/slow_cc.rs` from these
-/// sources; `None` without a rustc to build that with (as under Wine).
+/// sources; `None` where there is declared to be no rustc to build that with
+/// (as under Wine).
 fn project(sources: &[(&str, &str)]) -> Option<(Fixture, tempfile::TempDir)> {
     let tools = tempfile::tempdir().unwrap();
     let compiler = tools.path().join(exe("slow_cc"));
@@ -29,9 +43,13 @@ fn project(sources: &[(&str, &str)]) -> Option<(Fixture, tempfile::TempDir)> {
         .arg(&compiler)
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/slow_cc.rs"))
         .status();
-    let Ok(built) = built else {
-        eprintln!("skipped: cannot run rustc");
-        return None;
+    let built = match built {
+        Ok(built) => built,
+        Err(e) => {
+            let declared = std::env::var_os("FORGE_TEST_NO_RUSTC");
+            skip_without_rustc(&e, declared.as_deref());
+            return None;
+        }
     };
     assert!(built.success(), "rustc cannot build the slow compiler");
 
@@ -176,6 +194,21 @@ fn compiled(out: &Output) -> BTreeSet<String> {
         .filter_map(|l| l.strip_prefix("Compiling "))
         .map(str::to_string)
         .collect()
+}
+
+#[test]
+fn a_missing_rustc_is_skipped_only_where_it_is_declared() {
+    let missing = || io::Error::from(io::ErrorKind::NotFound);
+    skip_without_rustc(&missing(), Some(OsStr::new("1")));
+    for declared in [None, Some(""), Some("0")] {
+        let run = || skip_without_rustc(&missing(), declared.map(OsStr::new));
+        let panic = std::panic::catch_unwind(run).expect_err("skipped");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.starts_with("cannot run rustc") && message.contains("FORGE_TEST_NO_RUSTC=1"),
+            "{message}"
+        );
+    }
 }
 
 #[test]

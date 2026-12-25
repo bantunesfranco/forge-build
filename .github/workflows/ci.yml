@@ -253,6 +253,7 @@ jobs:
   # MinGW and run with Wine as the test runner. It checks Windows path and
   # process handling without a Windows machine. Tests that need a real
   # compiler, CMake or git skip themselves (Wine cannot start Linux programs).
+  # Those that need rustc fail unless FORGE_TEST_NO_RUSTC says there is none.
   wine:
     name: Rust tests under Wine
     # Pinned: Rust's Windows std needs bcryptprimitives.dll, which Wine 6
@@ -263,6 +264,7 @@ jobs:
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER: wine
       WINEDEBUG: -all
+      FORGE_TEST_NO_RUSTC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
