@@ -419,9 +419,9 @@ impl Drop for Spawning {
 /// exists until it is recorded ([`register_group`] for a test), a press that
 /// ended forge would leave it running. Drop the guard once it is recorded, or
 /// the start has failed. If the second press came meanwhile, dropping the last
-/// such guard kills all that is recorded and ends forge. For a test, take the
-/// guard before the last look at the flag, so that no start begins unseen. On
-/// Windows this does nothing.
+/// such guard kills all that is recorded and ends forge. Take the guard before
+/// the last look at the flag, so that no start begins unseen. On Windows this
+/// does nothing.
 pub fn spawning() -> Spawning {
     #[cfg(unix)]
     PROCESSES.start();
@@ -431,13 +431,27 @@ pub fn spawning() -> Spawning {
 /// Runs `command` as [`Command::output`] does (no input, both outputs
 /// captured), and has the process recorded while it runs, so that forge can
 /// signal it (Unix). Every process forge waits for is started through this, but
-/// for the test programs, which have a group each.
+/// for the test programs, which have a group each. Once forge is interrupted
+/// nothing is started, and the error says so.
 pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
+    output_unless(command, &Interrupt::process())
+}
+
+/// [`output`], with `interrupt` as the flag that stops the start.
+fn output_unless(command: &mut Command, interrupt: &Interrupt) -> io::Result<Output> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let spawning = spawning();
+    // The caller looked at the flag before this start was counted: a second
+    // press since then may have found none under way, and be ending forge.
+    let stopping = interrupt.is_set();
+    #[cfg(unix)]
+    let stopping = stopping || PROCESSES.exit_pending.load(Ordering::SeqCst);
+    if stopping {
+        return Err(io::Error::other("interrupted"));
+    }
     let child = command.spawn()?;
     #[cfg(unix)]
     let recorded = PROCESSES.record(&PROCESS, child.id() as i32, send);
@@ -996,6 +1010,16 @@ mod tests {
         killed.clear();
         TABLE.kill_all(|target, _| killed.push(target));
         assert_eq!(killed, [-300, 100, 200]);
+    }
+
+    #[test]
+    fn nothing_is_started_once_interrupted() {
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        // a start would fail too, but not with this
+        let mut command = Command::new("forge-test-no-such-program");
+        let error = output_unless(&mut command, &interrupt).unwrap_err();
+        assert_eq!(error.to_string(), "interrupted");
     }
 
     #[cfg(unix)]
