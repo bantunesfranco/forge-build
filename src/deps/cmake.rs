@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::OnceLock,
     time::Instant,
 };
@@ -27,7 +27,7 @@ use crate::{
     },
     executor::{exit_signal, path_arg},
     flags::{archiver, cmake_build_type, position_independent, profile_args},
-    interrupt::{Interrupt, ended_by_ctrl_c},
+    interrupt::{self, Interrupt, ended_by_ctrl_c},
     lang::Lang,
     platform::Toolchains,
     run_log::{RunLog, TimingKind},
@@ -140,14 +140,10 @@ impl GeneratorEnv {
         GeneratorEnv {
             env_set: std::env::var_os("CMAKE_GENERATOR").is_some_and(|v| !v.is_empty()),
             ninja: !interrupt.is_set()
-                && Command::new("ninja")
-                    .arg("--version")
-                    .stdin(Stdio::null())
-                    .output()
-                    .is_ok_and(|o| {
-                        interrupt.note_exit(o.status);
-                        o.status.success()
-                    }),
+                && interrupt::output(Command::new("ninja").arg("--version")).is_ok_and(|o| {
+                    interrupt.note_exit(o.status);
+                    o.status.success()
+                }),
             windows_host: cfg!(windows),
         }
     }
@@ -505,11 +501,7 @@ fn cmake_version(interrupt: &Interrupt) -> Option<(u32, u32)> {
         return None;
     }
     *VERSION.get_or_init(|| {
-        let out = Command::new("cmake")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
+        let out = interrupt::output(Command::new("cmake").arg("--version")).ok()?;
         interrupt.note_exit(out.status);
         parse_cmake_version(&String::from_utf8_lossy(&out.stdout))
     })
@@ -685,10 +677,7 @@ const EXCERPT_LINES: usize = 30;
 
 /// Runs `cmake` with `args`. `Err` says why it could not be started.
 fn run_cmake(args: &[String]) -> Result<CmakeRun, String> {
-    let out = Command::new("cmake")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    let out = interrupt::output(Command::new("cmake").args(args))
         .map_err(|e| format!("cannot run cmake: {e} (is CMake installed and on PATH?)"))?;
     Ok(CmakeRun {
         code: out.status.code(),

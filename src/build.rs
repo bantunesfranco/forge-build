@@ -16,7 +16,7 @@ use crate::{
     fingerprint, flags,
     graph::{Graph, Task, TaskId, TaskKind},
     headers::{self, DepFormat},
-    interrupt::Interrupt,
+    interrupt::{self, Interrupt},
     lang::Lang,
     planner::{self, DirtyReason},
     project::Project,
@@ -472,6 +472,12 @@ fn log_failed_start(log: &RunLog, task: &Task, why: &str) {
     });
 }
 
+/// How many tasks run at once when `jobs` are asked for. Every running one
+/// must have a place among the recorded processes that signals reach.
+fn at_once(jobs: usize) -> usize {
+    jobs.clamp(1, interrupt::MAX_CHILDREN)
+}
+
 /// What was known when a task was launched.
 struct Launch {
     /// The [`file_time`] just before.
@@ -507,7 +513,7 @@ pub fn build_logged(
     interrupt: &Interrupt,
 ) -> Result<(), BuildError> {
     let root = project.root.as_path();
-    let jobs = opts.jobs.max(1);
+    let jobs = at_once(opts.jobs);
     let n = graph.tasks.len();
 
     let BuildPlan {
@@ -917,6 +923,14 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
+
+    #[test]
+    fn no_more_tasks_run_at_once_than_processes_can_be_recorded() {
+        assert_eq!(at_once(0), 1);
+        assert_eq!(at_once(8), 8);
+        assert_eq!(at_once(interrupt::MAX_CHILDREN), interrupt::MAX_CHILDREN);
+        assert_eq!(at_once(usize::MAX), interrupt::MAX_CHILDREN);
+    }
 
     #[test]
     fn a_missing_cl_gets_a_developer_prompt_hint() {

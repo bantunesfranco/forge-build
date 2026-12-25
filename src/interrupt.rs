@@ -1,7 +1,7 @@
 //! Ctrl-C (`docs/superpowers/specs/2026-12-25-ctrl-c-design.md`). The first
 //! press sets a flag that the loops which start work read through an
-//! [`Interrupt`]; a second press kills the registered test process groups and
-//! ends forge with code 130. While a [`PassThrough`] guard is alive a press
+//! [`Interrupt`]; a second press kills the processes forge has started, the
+//! test programs with all theirs, and ends forge with code 130. While a [`PassThrough`] guard is alive a press
 //! only sets the flag. Nothing changes until [`install`] is called, nor then
 //! if forge was started with `SIGINT` ignored.
 //!
@@ -10,7 +10,7 @@
 
 use std::{
     io,
-    process::ExitStatus,
+    process::{Command, ExitStatus, Output, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -52,7 +52,15 @@ pub(crate) fn sigint_is_ignored() -> bool {
 #[cfg(all(test, unix))]
 pub(crate) fn registered_groups() -> Vec<i32> {
     let mut found = Vec::new();
-    GROUPS.for_each(|pgid| found.push(pgid));
+    PROCESSES.groups.for_each(|pgid| found.push(pgid));
+    found
+}
+
+/// The recorded child processes, for the tests of what records them.
+#[cfg(all(test, unix))]
+pub(crate) fn recorded_children() -> Vec<i32> {
+    let mut found = Vec::new();
+    PROCESSES.children.for_each(|pid| found.push(pid));
     found
 }
 
@@ -189,13 +197,69 @@ impl Drop for PassThrough {
 /// runs no more programs than this, so that none goes unregistered.
 pub const MAX_GROUPS: usize = 256;
 
-/// The process groups the second press kills, and what it has to know about
-/// those that are still to be registered.
+/// How many child processes can be recorded at once: far above any number of
+/// jobs that helps, for 4 KiB of memory. The build runs no more tasks than this
+/// at once, so that no compile goes unrecorded.
+pub const MAX_CHILDREN: usize = 1024;
+
+/// A table of process or group ids that the signal handler can read. 0 is a
+/// free slot.
 #[cfg(unix)]
-struct Groups {
-    /// 0 is a free slot.
-    slots: [AtomicI32; MAX_GROUPS],
-    /// How many programs are being started: one may run without a slot yet.
+struct Slots<const N: usize>([AtomicI32; N]);
+
+#[cfg(unix)]
+impl<const N: usize> Slots<N> {
+    const fn new() -> Slots<N> {
+        Slots([const { AtomicI32::new(0) }; N])
+    }
+
+    /// Puts `id` in a free slot. It gets none if all are taken, or if it is
+    /// not one that `kill` can be given: negated, 1 would be every process and
+    /// 0 forge's own group.
+    fn take(&'static self, id: i32) -> Slot {
+        let slot = (id > 1)
+            .then(|| {
+                self.0.iter().find(|slot| {
+                    slot.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                })
+            })
+            .flatten();
+        Slot(slot)
+    }
+
+    fn for_each(&self, mut f: impl FnMut(i32)) {
+        for slot in &self.0 {
+            let id = slot.load(Ordering::SeqCst);
+            if id != 0 {
+                f(id);
+            }
+        }
+    }
+}
+
+/// A taken slot of a table, or none; dropping this frees it.
+#[derive(Debug)]
+struct Slot(#[cfg(unix)] Option<&'static AtomicI32>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(slot) = self.0 {
+            slot.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What forge has started and the second press kills, and what it has to know
+/// about what is still to be recorded.
+#[cfg(unix)]
+struct Processes {
+    /// The process groups of the test programs.
+    groups: Slots<MAX_GROUPS>,
+    /// Every other process, all in forge's own group.
+    children: Slots<MAX_CHILDREN>,
+    /// How many processes are being started: one may run without a slot yet.
     spawning: AtomicUsize,
     /// The second press has come; with `spawning` above 0 it could not end
     /// forge, and the last start to finish does.
@@ -203,23 +267,31 @@ struct Groups {
 }
 
 #[cfg(unix)]
-impl Groups {
-    const fn new() -> Groups {
-        Groups {
-            slots: [const { AtomicI32::new(0) }; MAX_GROUPS],
+impl Processes {
+    const fn new() -> Processes {
+        Processes {
+            groups: Slots::new(),
+            children: Slots::new(),
             spawning: AtomicUsize::new(0),
             exit_pending: AtomicBool::new(false),
         }
     }
 
-    /// Kills the registered groups with `kill`. True if forge is to end now,
-    /// false if a start is under way and ends forge when it is over.
-    fn second_press(&self, kill: impl FnMut(i32)) -> bool {
-        // Both before the table is read. A start that is over by now has its
-        // group in it, and one that is not will see `exit_pending`.
+    /// Kills every group and child with `kill`, which takes what `kill(2)`
+    /// does.
+    fn kill_all(&self, mut kill: impl FnMut(i32, i32)) {
+        self.groups.for_each(|pgid| kill(-pgid, libc::SIGKILL));
+        self.children.for_each(|pid| kill(pid, libc::SIGKILL));
+    }
+
+    /// Kills all there is with `kill`. True if forge is to end now, false if
+    /// a start is under way and ends forge when it is over.
+    fn second_press(&self, kill: impl FnMut(i32, i32)) -> bool {
+        // Both before the tables are read. A start that is over by now has its
+        // process in one, and one that is not will see `exit_pending`.
         self.exit_pending.store(true, Ordering::SeqCst);
         let end = self.spawning.load(Ordering::SeqCst) == 0;
-        self.for_each(kill);
+        self.kill_all(kill);
         end
     }
 
@@ -227,55 +299,22 @@ impl Groups {
         self.spawning.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// One start is over. True if the caller is to kill the registered groups
-    /// and end forge.
+    /// One start is over. True if the caller is to kill all there is and end
+    /// forge.
     fn started(&self) -> bool {
         self.spawning.fetch_sub(1, Ordering::SeqCst) == 1
             && self.exit_pending.load(Ordering::SeqCst)
     }
-
-    fn register(&'static self, pgid: i32) -> GroupGuard {
-        // Negated for `kill`, 1 would be every process and 0 forge's own group.
-        let slot = (pgid > 1)
-            .then(|| {
-                self.slots.iter().find(|slot| {
-                    slot.compare_exchange(0, pgid, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                })
-            })
-            .flatten();
-        GroupGuard { slot }
-    }
-
-    fn for_each(&self, mut f: impl FnMut(i32)) {
-        for slot in &self.slots {
-            let pgid = slot.load(Ordering::SeqCst);
-            if pgid != 0 {
-                f(pgid);
-            }
-        }
-    }
 }
 
 #[cfg(unix)]
-static GROUPS: Groups = Groups::new();
+static PROCESSES: Processes = Processes::new();
 
 /// A registered process group; dropping this unregisters it.
 #[derive(Debug)]
 #[must_use = "the group is unregistered when the guard is dropped"]
 pub struct GroupGuard {
-    /// `None`: the group got no slot.
-    #[cfg(unix)]
-    slot: Option<&'static AtomicI32>,
-}
-
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(slot) = self.slot {
-            slot.store(0, Ordering::SeqCst);
-        }
-    }
+    _slot: Slot,
 }
 
 /// Registers a test's process group (Unix), so that a second Ctrl-C kills it
@@ -285,12 +324,14 @@ impl Drop for GroupGuard {
 pub fn register_group(pgid: i32) -> GroupGuard {
     #[cfg(unix)]
     {
-        GROUPS.register(pgid)
+        GroupGuard {
+            _slot: PROCESSES.groups.take(pgid),
+        }
     }
     #[cfg(windows)]
     {
         let _ = pgid;
-        GroupGuard {}
+        GroupGuard { _slot: Slot() }
     }
 }
 
@@ -302,32 +343,52 @@ pub struct Spawning {}
 impl Drop for Spawning {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if GROUPS.started() {
-            GROUPS.for_each(kill_group);
+        if PROCESSES.started() {
+            PROCESSES.kill_all(send);
             end_at_once();
         }
     }
 }
 
-/// Holds off a second Ctrl-C while a test is started (Unix): from before the
-/// program exists until [`register_group`] has its group, a press that ended
-/// forge would leave it running. Drop the guard once the group is registered,
-/// or the start has failed. If the second press came meanwhile, dropping the
-/// last such guard kills the registered groups and ends forge. Take the guard
-/// before the last look at the flag, so that no start begins unseen. On
-/// Windows this does nothing: the job objects kill the tests.
+/// Holds off a second Ctrl-C while a process is started (Unix): from before it
+/// exists until it is recorded ([`register_group`] for a test), a press that
+/// ended forge would leave it running. Drop the guard once it is recorded, or
+/// the start has failed. If the second press came meanwhile, dropping the last
+/// such guard kills all that is recorded and ends forge. For a test, take the
+/// guard before the last look at the flag, so that no start begins unseen. On
+/// Windows this does nothing.
 pub fn spawning() -> Spawning {
     #[cfg(unix)]
-    GROUPS.start();
+    PROCESSES.start();
     Spawning {}
 }
 
-/// Kills the process group `pgid`. Safe to call from the signal handler.
+/// Runs `command` as [`Command::output`] does (no input, both outputs
+/// captured), and has the process recorded while it runs, so that forge can
+/// signal it (Unix). Every process forge waits for is started through this, but
+/// for the test programs, which have a group each.
+pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let spawning = spawning();
+    let child = command.spawn()?;
+    #[cfg(unix)]
+    let recorded = PROCESSES.children.take(child.id() as i32);
+    drop(spawning);
+    let out = child.wait_with_output();
+    // Right after the wait has reaped it, its id is free for another process.
+    #[cfg(unix)]
+    drop(recorded);
+    out
+}
+
+/// `kill(2)`. Safe to call from the signal handler.
 #[cfg(unix)]
-fn kill_group(pgid: i32) {
-    // SAFETY: `kill` takes plain integers and touches no memory of ours. A
-    // negative pid addresses the process group.
-    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+fn send(target: i32, signal: i32) {
+    // SAFETY: `kill` takes plain integers and touches no memory of ours.
+    unsafe { libc::kill(target, signal) };
 }
 
 /// Ends forge as the second press does. Safe to call from the signal handler.
@@ -359,11 +420,11 @@ pub fn restore_default() -> io::Result<()> {
 mod handler {
     use std::{io, mem, ptr};
 
-    use super::{GROUPS, PROCESS, Press, end_at_once, kill_group};
+    use super::{PROCESS, PROCESSES, Press, end_at_once, send};
 
     /// Runs in signal context: atomics, `kill` and `_exit` only.
     extern "C" fn on_sigint(_signal: libc::c_int) {
-        if PROCESS.press() == Press::Second && GROUPS.second_press(kill_group) {
+        if PROCESS.press() == Press::Second && PROCESSES.second_press(send) {
             end_at_once();
         }
     }
@@ -542,81 +603,121 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn registered(groups: &Groups) -> Vec<i32> {
+    fn held<const N: usize>(slots: &Slots<N>) -> Vec<i32> {
         let mut found = Vec::new();
-        groups.for_each(|pgid| found.push(pgid));
+        slots.for_each(|id| found.push(id));
         found
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_group_is_registered_until_its_guard_is_dropped() {
-        static TABLE: Groups = Groups::new();
-        let a = TABLE.register(100);
-        let b = TABLE.register(200);
-        assert_eq!(registered(&TABLE), [100, 200]);
+    fn an_id_is_held_until_its_slot_is_dropped() {
+        static TABLE: Slots<4> = Slots::new();
+        let a = TABLE.take(100);
+        let b = TABLE.take(200);
+        assert_eq!(held(&TABLE), [100, 200]);
         drop(a);
-        assert_eq!(registered(&TABLE), [200]);
+        assert_eq!(held(&TABLE), [200]);
         // the freed slot is used again
-        let c = TABLE.register(300);
-        assert_eq!(registered(&TABLE), [300, 200]);
+        let c = TABLE.take(300);
+        assert_eq!(held(&TABLE), [300, 200]);
         drop((b, c));
-        assert!(registered(&TABLE).is_empty());
+        assert!(held(&TABLE).is_empty());
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_full_table_leaves_further_groups_out() {
-        static TABLE: Groups = Groups::new();
-        let mut guards: Vec<_> = (0..MAX_GROUPS as i32)
-            .map(|i| TABLE.register(1000 + i))
+    fn a_full_table_leaves_further_ids_out() {
+        static TABLE: Slots<MAX_CHILDREN> = Slots::new();
+        let mut slots: Vec<_> = (0..MAX_CHILDREN as i32)
+            .map(|i| TABLE.take(1000 + i))
             .collect();
-        let extra = TABLE.register(5);
-        assert_eq!(registered(&TABLE).len(), MAX_GROUPS);
-        assert!(!registered(&TABLE).contains(&5));
-        // dropping the guard of a group that never got a slot frees none
+        let extra = TABLE.take(5);
+        assert_eq!(held(&TABLE).len(), MAX_CHILDREN);
+        assert!(!held(&TABLE).contains(&5));
+        // dropping one that never got a slot frees none
         drop(extra);
-        assert_eq!(registered(&TABLE).len(), MAX_GROUPS);
-        guards.pop();
-        let _late = TABLE.register(5);
-        assert!(registered(&TABLE).contains(&5));
+        assert_eq!(held(&TABLE).len(), MAX_CHILDREN);
+        slots.pop();
+        let _late = TABLE.take(5);
+        assert!(held(&TABLE).contains(&5));
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_second_press_ends_forge_at_once_when_nothing_is_being_started() {
-        static TABLE: Groups = Groups::new();
-        let _group = TABLE.register(100);
+    fn an_id_that_kill_reads_as_many_processes_is_never_held() {
+        static TABLE: Slots<4> = Slots::new();
+        let slots = [TABLE.take(0), TABLE.take(1), TABLE.take(-1)];
+        assert!(held(&TABLE).is_empty(), "{slots:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_press_kills_all_and_ends_forge_when_nothing_is_being_started() {
+        static TABLE: Processes = Processes::new();
+        let _group = TABLE.groups.take(100);
+        let _child = TABLE.children.take(200);
         TABLE.start();
         assert!(!TABLE.started(), "no press: nothing to end");
         let mut killed = Vec::new();
-        assert!(TABLE.second_press(|pgid| killed.push(pgid)));
-        assert_eq!(killed, [100]);
+        assert!(TABLE.second_press(|target, signal| killed.push((target, signal))));
+        assert_eq!(killed, [(-100, libc::SIGKILL), (200, libc::SIGKILL)]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_second_press_during_a_start_leaves_the_end_to_the_last_one() {
-        static TABLE: Groups = Groups::new();
-        let _earlier = TABLE.register(100);
+        static TABLE: Processes = Processes::new();
+        let _early = TABLE.children.take(100);
         TABLE.start();
         TABLE.start();
         let mut killed = Vec::new();
-        assert!(!TABLE.second_press(|pgid| killed.push(pgid)));
+        assert!(!TABLE.second_press(|target, _| killed.push(target)));
         assert_eq!(killed, [100]);
-        let _first = TABLE.register(200);
-        assert!(!TABLE.started(), "another start is under way");
-        let _second = TABLE.register(300);
+
+        // the two that were starting now record their processes
+        let _late = TABLE.children.take(200);
+        assert!(!TABLE.started(), "one is still starting");
+        let _last = TABLE.groups.take(300);
         assert!(TABLE.started());
-        assert_eq!(registered(&TABLE), [100, 200, 300]);
+        killed.clear();
+        TABLE.kill_all(|target, _| killed.push(target));
+        assert_eq!(killed, [-300, 100, 200]);
     }
 
     #[cfg(unix)]
     #[test]
-    fn ids_that_would_signal_more_than_one_group_are_not_registered() {
-        static TABLE: Groups = Groups::new();
-        // `kill(-1, ..)` is every process, `kill(0, ..)` forge's own group.
-        let _guards = [-7, 0, 1].map(|pgid| TABLE.register(pgid));
-        assert!(registered(&TABLE).is_empty());
+    fn a_process_is_recorded_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "echo $$ > pid.new && mv pid.new pid
+            until [ -e go ]; do sleep 0.01; done
+            echo out; echo err >&2; cat";
+        let out = std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                let mut command = Command::new("sh");
+                output(command.args(["-c", script]).current_dir(dir.path()))
+            });
+            let file = dir.path().join("pid");
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !file.exists() {
+                assert!(std::time::Instant::now() < give_up, "did not start");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let pid: i32 = std::fs::read_to_string(file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let while_running = recorded_children();
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            assert!(while_running.contains(&pid), "{pid} {while_running:?}");
+            let out = run.join().unwrap().unwrap();
+            assert!(!recorded_children().contains(&pid));
+            out
+        });
+        // as `Command::output`: both captured, and no input for `cat` to copy
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr, b"err\n");
     }
 }

@@ -5,7 +5,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::Instant,
 };
 
@@ -25,7 +25,7 @@ use crate::{
         command_line, record_cached, record_step,
     },
     executor::path_arg,
-    interrupt::Interrupt,
+    interrupt::{self, Interrupt},
     platform::gnu_triple,
     project::Project,
     run_log::TimingKind,
@@ -424,21 +424,20 @@ fn run_process(
     log: &mut String,
     interrupt: &Interrupt,
 ) -> Result<String, String> {
-    let out = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| {
-            let message = if e.kind() == std::io::ErrorKind::NotFound {
-                format!("{program} is not installed or not on PATH")
-            } else {
-                format!("cannot run {program}: {e}")
-            };
-            log.push_str(&format!("{message}\n"));
-            message
-        })?;
+        .current_dir(std::env::temp_dir());
+    let out = interrupt::output(&mut command).map_err(|e| {
+        let message = if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{program} is not installed or not on PATH")
+        } else {
+            format!("cannot run {program}: {e}")
+        };
+        log.push_str(&format!("{message}\n"));
+        message
+    })?;
     interrupt.note_exit(out.status);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);

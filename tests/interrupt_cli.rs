@@ -114,7 +114,8 @@ impl Forge {
                 .unwrap()
                 .filter_map(|entry| {
                     let name = entry.unwrap().file_name().into_string().ok()?;
-                    Some(name.strip_prefix("started-")?.to_string())
+                    let source = name.strip_prefix("started-")?;
+                    (!source.ends_with(".new")).then(|| source.to_string())
                 })
                 .collect();
             running.len() == count
@@ -174,6 +175,24 @@ fn interrupt_group(child: &Child) {
     // SAFETY: plain integers; the group's id is that of its first process.
     let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
     assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Waits until the slow compile of `source`, which forge has started, is no
+/// more. Nothing here started it, so there is no child to wait for.
+#[cfg(unix)]
+fn wait_until_gone(root: &Path, source: &str) {
+    let pid = fs::read_to_string(root.join(format!("started-{source}"))).unwrap();
+    let pid: i32 = pid.parse().unwrap();
+    let give_up = Instant::now() + PATIENCE;
+    // SAFETY: `kill` takes plain integers; signal 0 only asks whether it is
+    // there.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            Instant::now() < give_up,
+            "the compile of {source} still runs"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The `build.log` of the only run so far; empty before there is one.
@@ -317,13 +336,19 @@ fn a_second_interrupt_ends_forge_while_a_compile_ignores_the_first() {
     assert!(!f.root.join("released-b.c").exists());
     assert!(!f.root.join("build/debug/forge.db").exists());
 
-    // Let the compile go before reading forge's output: on Windows it holds
-    // forge's pipes open. Then the directory can be removed.
-    f.write("release", "");
-    let give_up = Instant::now() + PATIENCE;
-    while !f.root.join("released-b.c").exists() {
-        assert!(Instant::now() < give_up, "the stuck compile is gone");
-        thread::sleep(Duration::from_millis(10));
+    // Unix: it was killed, as nothing else would have stopped it.
+    #[cfg(unix)]
+    wait_until_gone(&f.root, "b.c");
+    // Windows: it goes on. Let it end before reading forge's output, as it
+    // holds forge's pipes open. Then the directory can be removed.
+    #[cfg(windows)]
+    {
+        f.write("release", "");
+        let give_up = Instant::now() + PATIENCE;
+        while !f.root.join("released-b.c").exists() {
+            assert!(Instant::now() < give_up, "the stuck compile is gone");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     forge.output();
 }

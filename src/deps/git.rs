@@ -3,7 +3,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,7 +11,7 @@ use crate::{
     config::{ConfigError, Diagnostics},
     deps::lockfile::{LockEntry, Lockfile},
     executor::path_arg,
-    interrupt::Interrupt,
+    interrupt::{self, Interrupt},
     run_log::run_dir_stamp,
 };
 
@@ -81,14 +81,11 @@ fn git_bytes(
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .envs(env.iter().map(|(k, v)| (*k, v)))
-        .stdin(Stdio::null());
+        .envs(env.iter().map(|(k, v)| (*k, v)));
     if let Some(ssh) = default_ssh_command(|name| std::env::var_os(name).is_some()) {
         command.env("GIT_SSH_COMMAND", ssh);
     }
-    let out = command
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    let out = interrupt::output(&mut command).map_err(|e| format!("cannot run git: {e}"))?;
     // git can report the Ctrl-C before forge's handler has run.
     interrupt.note_exit(out.status);
     if interrupt.is_set() {

@@ -4,7 +4,7 @@ use std::{
     process::{Command, ExitStatus},
 };
 
-use crate::interrupt::ended_by_ctrl_c;
+use crate::interrupt::{self, ended_by_ctrl_c};
 
 /// Formats filesystem paths for native command-line tools. `canonicalize`
 /// returns Windows verbatim paths (`\\?\C:\...`), which many tools don't
@@ -83,11 +83,12 @@ pub struct ProcessExecutor;
 
 impl Executor for ProcessExecutor {
     fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
-        let out = Command::new(&spec.program) // argument array, never a shell string
+        let mut command = Command::new(&spec.program); // argument array, never a shell string
+        command
             .args(&spec.args)
             .current_dir(&spec.cwd)
-            .envs(spec.env.iter().map(|(k, v)| (k, v)))
-            .output()?;
+            .envs(spec.env.iter().map(|(k, v)| (k, v)));
+        let out = interrupt::output(&mut command)?;
         Ok(Outcome {
             code: out.status.code(),
             signal: exit_signal(out.status),

@@ -51,7 +51,10 @@ fn wait(source: &str, stuck: bool) {
     if stuck {
         ignore_ctrl_c();
     }
-    fs::write(format!("started-{source}"), "").unwrap();
+    // With the process id, and whole from the moment it is there.
+    let marker = format!("started-{source}");
+    fs::write(format!("{marker}.new"), std::process::id().to_string()).unwrap();
+    fs::rename(format!("{marker}.new"), marker).unwrap();
     let give_up = Instant::now() + Duration::from_secs(300);
     while !Path::new("release").exists() {
         assert!(Instant::now() < give_up, "never released");
