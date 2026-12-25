@@ -10,8 +10,8 @@
 //! started with ignored.
 //!
 //! On Windows the console sends these events to every process that shares it,
-//! so none is passed on. The closing of the console, a logoff and a shutdown
-//! set the flag as Ctrl-C does, but never end forge at once.
+//! so none is passed on. The closing of the console and a shutdown set the flag
+//! as Ctrl-C does, but never end forge at once.
 //!
 //! On Unix the handler runs in signal context, so everything it reaches is
 //! limited to atomics, `kill` and `_exit`: no allocation, lock or output.
@@ -469,7 +469,7 @@ fn end_at_once() -> ! {
 /// `SIGINT`, `SIGTERM` and `SIGHUP`, each unless it is ignored (as `SIGINT` is
 /// for `cmd &` in a script, `SIGHUP` under `nohup`): then the ignore is kept, as
 /// make does. Windows: Ctrl-C and Ctrl-Break, and the console events for its
-/// closing, a logoff and a shutdown.
+/// closing and a shutdown.
 pub fn install() -> io::Result<()> {
     handler::install()
 }
@@ -629,11 +629,16 @@ mod handler {
                     end();
                 }
             }
+            // A logoff is left to the default handler: only services are sent
+            // this event, it does not say who logs off, and Windows does not
+            // end a service for it. Handled, the logoff of any user would
+            // stop a build that a service runs.
+            CTRL_LOGOFF_EVENT => return FALSE,
             // For these Windows ends the process as soon as the handler
             // returns, whatever it returns, and after some seconds if it does
             // not. So it stays, while the other threads stop as for Ctrl-C,
             // save what finished and exit, which ends this one too.
-            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
+            CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT => {
                 // Not a press: it never counts toward ending forge at once.
                 interrupt.set();
                 wait();
@@ -682,7 +687,7 @@ mod handler {
 
         #[test]
         fn a_closing_console_sets_the_flag_and_waits_and_is_no_press() {
-            for event in [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
+            for event in [CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT] {
                 let interrupt = Interrupt::new();
                 assert_eq!(handled(&interrupt, event), (TRUE, false, true), "{event}");
                 assert!(interrupt.is_set());
@@ -694,11 +699,14 @@ mod handler {
             }
         }
 
+        /// A service is sent a logoff whoever logs off, and goes on.
         #[test]
-        fn an_unknown_event_is_left_to_the_next_handler() {
-            let interrupt = Interrupt::new();
-            assert_eq!(handled(&interrupt, 99), (FALSE, false, false));
-            assert!(!interrupt.is_set());
+        fn a_logoff_and_an_unknown_event_are_left_to_the_next_handler() {
+            for event in [CTRL_LOGOFF_EVENT, 99] {
+                let interrupt = Interrupt::new();
+                assert_eq!(handled(&interrupt, event), (FALSE, false, false));
+                assert!(!interrupt.is_set(), "{event}");
+            }
         }
     }
 }
