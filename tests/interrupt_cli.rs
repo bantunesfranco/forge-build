@@ -211,6 +211,59 @@ fn an_interrupted_build_keeps_what_finished_and_the_next_one_does_the_rest() {
     assert!(stdout.contains("Build is up to date"), "{out:?}");
 }
 
+/// Unix: `ninja` and `cmake` are scripts, and the `ninja` one dies of a
+/// `SIGINT` as it would of the terminal's, before forge's handler has run.
+#[cfg(unix)]
+#[test]
+fn no_cmake_starts_after_a_ninja_probe_that_ctrl_c_ended() {
+    // A shell cannot take back a `SIGINT` that it inherited as ignored.
+    // SAFETY: zero is valid for the struct; no new action is passed.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: `current` is ours to write.
+    let rc = unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) };
+    if rc == 0 && current.sa_sigaction == libc::SIG_IGN {
+        eprintln!("skipped: SIGINT is ignored");
+        return;
+    }
+    let Some((f, tools)) = project(&[("a.c", "")]) else {
+        return;
+    };
+    let manifest = fs::read_to_string(f.manifest()).unwrap();
+    f.write(
+        "project.toml",
+        &format!(
+            "{manifest}deps = [\"d\"]\n[dependency.d]\npath = \"vendor/d\"\n\
+             kind = \"cmake\"\nexpose = {{ target = \"d\" }}\n"
+        ),
+    );
+    f.write("vendor/d/CMakeLists.txt", "");
+    // Written by a shell: a file this process still had open for writing when
+    // another test forked could not be run.
+    let script = "printf '#!/bin/sh\\nkill -INT $$\\n' > ninja
+        printf '#!/bin/sh\\n: > \"%s\"\\n' \"$PWD/cmake-ran\" > cmake
+        chmod +x ninja cmake";
+    let written = Command::new("sh")
+        .args(["-c", script])
+        .current_dir(tools.path())
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let mut path = tools.path().as_os_str().to_owned();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .current_dir(&f.root)
+        .arg("--toolchain")
+        .arg(f.root.join("toolchain.toml"))
+        .arg("build")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    assert!(!tools.path().join("cmake-ran").exists(), "{out:?}");
+}
+
 #[test]
 fn a_second_interrupt_ends_forge_while_a_compile_ignores_the_first() {
     let Some((f, _tools)) = project(&[("a.c", "// slow\n"), ("b.c", "// stuck\n")]) else {

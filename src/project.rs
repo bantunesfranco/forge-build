@@ -224,8 +224,15 @@ impl Project {
         let mut probes =
             ProbeCache::load(root.join(BUILD_ROOT).join(probe_cache::FILE), surroundings);
         probes.interrupt = inv.interrupt.clone();
-        Self::configure_manifest(&m, root, inv, exec, prepare, probes)
-            .map_err(|e| m.locations.locate(e))
+        Self::configure_manifest(&m, root, inv, exec, prepare, probes).map_err(|e| {
+            // Whatever went wrong once Ctrl-C was pressed is its doing, a
+            // probe that was not run for it included.
+            if inv.interrupt.is_set() {
+                ConfigError::Interrupted
+            } else {
+                m.locations.locate(e)
+            }
+        })
     }
 
     fn configure_manifest(

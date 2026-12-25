@@ -2181,8 +2181,8 @@ cxx = \"my-c++\"
         assert!(lines.last().unwrap().contains("FAILED: dependency.glfw"));
     }
 
-    /// [`Tools`], pressing Ctrl-C at the command that has `at` among its
-    /// arguments, which then succeeds.
+    /// [`Tools`], pressing Ctrl-C at the command that runs `at` or has it among
+    /// its arguments, which then succeeds.
     struct Interrupting {
         at: &'static str,
         interrupt: Interrupt,
@@ -2190,7 +2190,7 @@ cxx = \"my-c++\"
 
     impl Executor for Interrupting {
         fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
-            if spec.args.iter().any(|a| a == self.at) {
+            if spec.program == self.at || spec.args.iter().any(|a| a == self.at) {
                 self.interrupt.set();
             }
             Tools { fail: None }.run(spec)
@@ -2256,7 +2256,8 @@ cxx = \"my-c++\"
     #[test]
     fn a_command_interrupted_while_loading_says_the_same() {
         let (_t, root) = project_dir();
-        let (e, interrupt) = interrupted_at(&root, &["build"], "--version");
+        // the C compiler is the last thing loading asks: the C++ one comes first
+        let (e, interrupt) = interrupted_at(&root, &["build"], "clang");
         assert_eq!(
             error_report(e.as_ref()),
             ["Build interrupted: kept 0 finished task(s)"]

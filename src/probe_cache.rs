@@ -181,7 +181,8 @@ pub(crate) struct ProbeCache {
     path: PathBuf,
     surroundings: Surroundings,
     state: Mutex<State>,
-    /// Once set, no answer is kept: the Ctrl-C may have ended the program.
+    /// Once set, no program is asked, and no answer of one that was running is
+    /// kept: the Ctrl-C may have ended it.
     pub(crate) interrupt: Interrupt,
 }
 
@@ -238,7 +239,8 @@ impl ProbeCache {
             .then(|| entry.outcome())
     }
 
-    /// The answer to `probe`: the kept one, else what `exec` gives. Whatever a
+    /// The answer to `probe`: the kept one, else what `exec` gives, which is
+    /// not asked once forge is interrupted. Whatever a
     /// program that exited answered is kept, with an error too (Apple's `ar`
     /// has no `--version`): the key covers the program, so it would answer the
     /// same again. A launcher has no key, and one that a signal ended may do
@@ -246,6 +248,11 @@ impl ProbeCache {
     fn run<E: Executor + ?Sized>(&self, probe: &CommandSpec, exec: &E) -> io::Result<Outcome> {
         if let Some(outcome) = self.hit(probe) {
             return Ok(outcome);
+        }
+        // A program started now would not get the Ctrl-C, and forge would
+        // wait for it.
+        if self.interrupt.is_set() {
+            return Err(io::Error::other("interrupted"));
         }
         let host = self.surroundings.host(probe);
         // stamped before the probe, to see the binary replaced meanwhile
@@ -662,6 +669,15 @@ mod tests {
         }
     }
 
+    /// Answers as its [`Banner`] does, with a Ctrl-C while it runs.
+    struct Pressed<'a>(Interrupt, &'a Banner);
+    impl Executor for Pressed<'_> {
+        fn run(&self, probe: &CommandSpec) -> io::Result<Outcome> {
+            self.0.set();
+            self.1.run(probe)
+        }
+    }
+
     #[test]
     fn what_a_probe_answers_once_interrupted_is_not_kept() {
         let f = Fixture::new();
@@ -669,13 +685,30 @@ mod tests {
         let banner = Banner("Version 19.40 for x64", AtomicUsize::new(0));
         let mut cache = ProbeCache::load(f.database(), f.surroundings());
         cache.interrupt = Interrupt::new();
-        cache.interrupt.set();
         // A probe that Ctrl-C ended may look like any other error.
-        compiler_identity(&cache.through(&banner), "cl", &f.root);
-        compiler_identity(&cache.through(&banner), "cl", &f.root);
-        assert_eq!(banner.1.load(Ordering::Relaxed), 2);
+        let pressed = Pressed(cache.interrupt.clone(), &banner);
+        compiler_identity(&cache.through(&pressed), "cl", &f.root);
+        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
         cache.save();
         assert!(!f.database().exists());
+    }
+
+    #[test]
+    fn once_interrupted_no_program_is_asked_and_what_is_kept_is_given() {
+        let f = Fixture::new();
+        tool(&f.bin(), "cl", "tool");
+        tool(&f.bin(), "clang", "another tool");
+        let banner = Banner("Version 19.40 for x64", AtomicUsize::new(0));
+        let mut cache = ProbeCache::load(f.database(), f.surroundings());
+        cache.interrupt = Interrupt::new();
+        let kept = compiler_identity(&cache.through(&banner), "cl", &f.root);
+        cache.interrupt.set();
+
+        let again = compiler_identity(&cache.through(&banner), "cl", &f.root);
+        assert_eq!(again, kept);
+        let unasked = compiler_identity(&cache.through(&banner), "clang", &f.root);
+        assert_eq!(unasked, "clang\n<version unavailable>");
+        assert_eq!(banner.1.load(Ordering::Relaxed), 1);
     }
 
     /// A probe that `SIGINT` ended.

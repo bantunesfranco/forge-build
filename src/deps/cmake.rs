@@ -139,14 +139,15 @@ impl GeneratorEnv {
     fn probe(interrupt: &Interrupt) -> GeneratorEnv {
         GeneratorEnv {
             env_set: std::env::var_os("CMAKE_GENERATOR").is_some_and(|v| !v.is_empty()),
-            ninja: Command::new("ninja")
-                .arg("--version")
-                .stdin(Stdio::null())
-                .output()
-                .is_ok_and(|o| {
-                    interrupt.note_exit(o.status);
-                    o.status.success()
-                }),
+            ninja: !interrupt.is_set()
+                && Command::new("ninja")
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .output()
+                    .is_ok_and(|o| {
+                        interrupt.note_exit(o.status);
+                        o.status.success()
+                    }),
             windows_host: cfg!(windows),
         }
     }
@@ -492,9 +493,17 @@ fn parse_cmake_version(text: &str) -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-/// The version of the `cmake` on `PATH`, read once.
+/// The version of the `cmake` on `PATH`, read once. It is not asked once
+/// forge is interrupted.
 fn cmake_version(interrupt: &Interrupt) -> Option<(u32, u32)> {
     static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    if let Some(version) = VERSION.get() {
+        return *version;
+    }
+    // Not kept: nothing was asked.
+    if interrupt.is_set() {
+        return None;
+    }
     *VERSION.get_or_init(|| {
         let out = Command::new("cmake")
             .arg("--version")
@@ -895,6 +904,12 @@ pub fn build_cmake(
     let compilers = (compiler != Compiler::Msvc).then_some((&*toolchains.c, &*toolchains.cxx));
     let runtime = cmake_runtime(compiler, c.platform.os, build_type);
     let env = GeneratorEnv::probe(interrupt);
+    let version = cmake_version(interrupt);
+    // A probe that was not run, or was cut short, says nothing: going on would
+    // reset a configuration that may well still hold.
+    if interrupt.is_set() {
+        return Err("cmake was interrupted".to_string());
+    }
     let mut tool_args = generator_args(&u.name, compiler, env)?;
     let ar = archiver(
         compiler,
@@ -903,13 +918,7 @@ pub fn build_cmake(
         toolchains.ar.as_deref(),
     )?;
     tool_args.extend(archiver_args(&ar, &find_program)?);
-    let probe = probe_script_for(
-        &u.name,
-        &dep.expose,
-        &dep.cmake_options,
-        cmake_version(interrupt),
-        diags,
-    );
+    let probe = probe_script_for(&u.name, &dep.expose, &dep.cmake_options, version, diags);
     if let Some(script) = &probe {
         let file = build.join(PROBE_FILE);
         if jobs.is_some() {
