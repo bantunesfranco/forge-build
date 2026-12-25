@@ -1,7 +1,8 @@
 //! Ctrl-C end to end: the real `forge`, a compiler that takes its time and a
 //! real interrupt sent to the process group. Unix: `SIGINT`, as a terminal
-//! sends it. Windows: Ctrl-Break, which forge takes like Ctrl-C and which,
-//! unlike Ctrl-C, can be sent to one process group.
+//! sends it, and also `SIGINT`, `SIGTERM` and `SIGHUP` sent to forge alone.
+//! Windows: Ctrl-Break, which forge takes like Ctrl-C and which, unlike Ctrl-C,
+//! can be sent to one process group.
 mod common;
 
 use std::{
@@ -76,6 +77,11 @@ struct Forge {
 
 impl Forge {
     fn build(f: &Fixture) -> Forge {
+        Forge::build_with(f, |_| {})
+    }
+
+    /// [`Forge::build`], after `adjust` has had the command.
+    fn build_with(f: &Fixture, adjust: impl FnOnce(&mut Command)) -> Forge {
         let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
         command
             .current_dir(&f.root)
@@ -85,6 +91,7 @@ impl Forge {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         in_own_group(&mut command);
+        adjust(&mut command);
         Forge {
             child: Some(command.spawn().unwrap()),
             root: f.root.clone(),
@@ -114,6 +121,7 @@ impl Forge {
                 .unwrap()
                 .filter_map(|entry| {
                     let name = entry.unwrap().file_name().into_string().ok()?;
+                    // not one that is still being written
                     let source = name.strip_prefix("started-")?;
                     (!source.ends_with(".new")).then(|| source.to_string())
                 })
@@ -129,6 +137,21 @@ impl Forge {
 
     fn interrupt(&self) {
         interrupt_group(self.child.as_ref().unwrap());
+    }
+
+    /// `signal` to forge alone, as `kill <pid>` sends it.
+    #[cfg(unix)]
+    fn signal(&self, signal: libc::c_int) {
+        let pid = self.child.as_ref().unwrap().id() as i32;
+        // SAFETY: `kill` takes plain integers.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    /// Fails if forge ends within the time a signal takes to end it.
+    #[cfg(unix)]
+    fn assert_stays(&mut self, what: &str) {
+        thread::sleep(Duration::from_millis(500));
+        assert!(self.status().is_none(), "{what} ended forge");
     }
 
     /// Waits for forge to end.
@@ -182,7 +205,7 @@ fn interrupt_group(child: &Child) {
 #[cfg(unix)]
 fn wait_until_gone(root: &Path, source: &str) {
     let pid = fs::read_to_string(root.join(format!("started-{source}"))).unwrap();
-    let pid: i32 = pid.parse().unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
     let give_up = Instant::now() + PATIENCE;
     // SAFETY: `kill` takes plain integers; signal 0 only asks whether it is
     // there.
@@ -193,6 +216,22 @@ fn wait_until_gone(root: &Path, source: &str) {
         );
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The number of the signal the waiting compile of `source` got, if any.
+#[cfg(unix)]
+fn signalled(root: &Path, source: &str) -> Option<i32> {
+    let number = fs::read_to_string(root.join(format!("signalled-{source}"))).ok()?;
+    Some(number.parse().unwrap())
+}
+
+/// What forge says on stderr after a build it was stopped in.
+fn kept(count: usize) -> String {
+    format!("Build interrupted: kept {count} finished task(s)\n")
+}
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n")
 }
 
 /// The `build.log` of the only run so far; empty before there is one.
@@ -243,11 +282,11 @@ fn an_interrupted_build_keeps_what_finished_and_the_next_one_does_the_rest() {
     let status = forge.wait_for_exit();
     let out = forge.output();
     assert_eq!(status.code(), Some(130), "{out:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
-        "Build interrupted: kept 2 finished task(s)\n",
-        "{out:?}"
-    );
+    assert_eq!(stderr_of(&out), kept(2), "{out:?}");
+    #[cfg(unix)]
+    for source in &unfinished {
+        assert_eq!(signalled(&f.root, source), Some(libc::SIGINT), "{source}");
+    }
     let log = build_log(&f.root);
     let last = log.lines().last().unwrap_or_default();
     assert!(
@@ -261,6 +300,195 @@ fn an_interrupted_build_keeps_what_finished_and_the_next_one_does_the_rest() {
     let out = f.forge(&["build"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Build is up to date"), "{out:?}");
+}
+
+/// A signal sent to forge alone reaches no compiler by itself: forge passes it
+/// on, so that the running ones stop, and keeps what had finished.
+#[cfg(unix)]
+fn forge_alone_stops_its_compiles(signal: libc::c_int, code: i32) {
+    let sources = ["a.c", "b.c", "c.c", "d.c"].map(|name| (name, "// queued\n"));
+    let Some((f, _tools)) = project(&sources) else {
+        return;
+    };
+    let mut forge = Forge::build(&f);
+    let unfinished = forge.wait_for_slow(2);
+    forge.signal(signal);
+    // the slow ones run far longer than this waits, unless they are stopped
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(code), "{out:?}");
+    assert_eq!(stderr_of(&out), kept(2), "{out:?}");
+    for source in &unfinished {
+        assert_eq!(signalled(&f.root, source), Some(signal), "{source}");
+        assert!(!f.root.join(format!("released-{source}")).exists());
+    }
+    let log = build_log(&f.root);
+    let last = log.lines().last().unwrap_or_default();
+    assert!(last.ends_with("s, interrupted)"), "{log}");
+
+    f.write("fast", "");
+    assert_eq!(compiled(&f.forge(&["build"])), unfinished);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sigterm_to_forge_alone_stops_its_compiles_and_exits_143() {
+    forge_alone_stops_its_compiles(libc::SIGTERM, 143);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sigint_to_forge_alone_stops_its_compiles_and_exits_130() {
+    forge_alone_stops_its_compiles(libc::SIGINT, 130);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sighup_to_forge_alone_stops_its_compiles_and_exits_129() {
+    forge_alone_stops_its_compiles(libc::SIGHUP, 129);
+}
+
+/// A project whose `a.c` dies of a signal and whose `b.c` ignores them all,
+/// with forge sent a `SIGTERM` that both have had.
+#[cfg(unix)]
+fn stopping_with_a_stuck_compile() -> Option<(Fixture, tempfile::TempDir, Forge)> {
+    let (f, tools) = project(&[("a.c", "// slow\n"), ("b.c", "// stuck\n")])?;
+    let mut forge = Forge::build(&f);
+    forge.wait_for_slow(2);
+    forge.signal(libc::SIGTERM);
+    forge.wait_until("the signal to reach both compiles", || {
+        signalled(&f.root, "b.c") == Some(libc::SIGTERM)
+            && build_log(&f.root).contains(", interrupted)")
+    });
+    Some((f, tools, forge))
+}
+
+/// One request to stop often arrives as two signals: only a second Ctrl-C
+/// gives up on what has not ended.
+#[cfg(unix)]
+#[test]
+fn a_second_sigterm_or_sighup_does_not_end_forge() {
+    let Some((f, _tools, mut forge)) = stopping_with_a_stuck_compile() else {
+        return;
+    };
+    forge.signal(libc::SIGTERM);
+    forge.signal(libc::SIGHUP);
+    forge.assert_stays("a second signal");
+    f.write("release", "");
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(143), "{out:?}");
+    // the one that ignored it finished, and is recorded
+    assert_eq!(stderr_of(&out), kept(1), "{out:?}");
+    assert!(f.root.join("build/debug/forge.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_repeated_sigint_ends_forge_at_once_and_kills_its_compiles() {
+    let Some((f, _tools, mut forge)) = stopping_with_a_stuck_compile() else {
+        return;
+    };
+    forge.signal(libc::SIGINT);
+    forge.assert_stays("the first SIGINT");
+    // more than once, should the one above not have been taken yet
+    let give_up = Instant::now() + PATIENCE;
+    while forge.status().is_none() {
+        forge.signal(libc::SIGINT);
+        assert!(Instant::now() < give_up, "forge did not end");
+        thread::sleep(Duration::from_millis(200));
+    }
+    let status = forge.wait_for_exit();
+    // the code of the first signal
+    assert_eq!(status.code(), Some(143), "{status}");
+    wait_until_gone(&f.root, "b.c");
+    assert!(!f.root.join("released-b.c").exists());
+    assert!(!f.root.join("build/debug/forge.db").exists());
+    forge.output();
+}
+
+/// As under `nohup`: what was ignored when forge started stays ignored.
+#[cfg(unix)]
+#[test]
+fn a_signal_forge_was_started_with_ignored_stops_nothing() {
+    use std::os::unix::process::CommandExt;
+    let Some((f, _tools)) = project(&[("a.c", "// slow\n")]) else {
+        return;
+    };
+    let mut forge = Forge::build_with(&f, |command| {
+        // SAFETY: the closure runs between fork and exec, where `signal` is
+        // allowed. It runs after the one that sets the default.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+    });
+    forge.wait_for_slow(1);
+    forge.signal(libc::SIGHUP);
+    forge.assert_stays("an ignored SIGHUP");
+    f.write("release", "");
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(0), "{out:?}");
+    assert_eq!(signalled(&f.root, "a.c"), None);
+}
+
+/// Unix: a project with a CMake dependency, and in `tools` a `cmake` and a
+/// `ninja` that are these shell scripts; with them, the `PATH` that finds them.
+#[cfg(unix)]
+fn cmake_project(
+    cmake: &str,
+    ninja: &str,
+) -> Option<(Fixture, tempfile::TempDir, std::ffi::OsString)> {
+    let (f, tools) = project(&[("a.c", "")])?;
+    let manifest = fs::read_to_string(f.manifest()).unwrap();
+    f.write(
+        "project.toml",
+        &format!(
+            "{manifest}deps = [\"d\"]\n[dependency.d]\npath = \"vendor/d\"\n\
+             kind = \"cmake\"\nexpose = {{ target = \"d\" }}\n"
+        ),
+    );
+    f.write("vendor/d/CMakeLists.txt", "");
+    // Written by a shell: a file this process still had open for writing when
+    // another test forked could not be run.
+    let write = "printf '#!/bin/sh\\n%s\\n' \"$1\" > cmake
+        printf '#!/bin/sh\\n%s\\n' \"$2\" > ninja
+        chmod +x cmake ninja";
+    let written = Command::new("sh")
+        .args(["-c", write, "sh", cmake, ninja])
+        .current_dir(tools.path())
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let mut path = tools.path().as_os_str().to_owned();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    Some((f, tools, path))
+}
+
+/// What the dependency code starts is signalled like what the build starts.
+#[cfg(unix)]
+#[test]
+fn a_sigterm_to_forge_alone_stops_a_running_cmake() {
+    let cmake = "if [ \"$1\" = --version ]; then echo 'cmake version 3.28.0'; exit; fi
+        echo $$ > started-cmake.new && mv started-cmake.new started-cmake
+        exec sleep 300";
+    let Some((f, _tools, path)) = cmake_project(cmake, "exit 1") else {
+        return;
+    };
+    let mut forge = Forge::build_with(&f, |command| {
+        command.env("PATH", path);
+    });
+    forge.wait_for_slow(1);
+    forge.signal(libc::SIGTERM);
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(143), "{out:?}");
+    assert_eq!(stderr_of(&out), kept(0), "{out:?}");
+    wait_until_gone(&f.root, "cmake");
 }
 
 /// Unix: `ninja` and `cmake` are scripts, and the `ninja` one dies of a
@@ -277,32 +505,10 @@ fn no_cmake_starts_after_a_ninja_probe_that_ctrl_c_ended() {
         eprintln!("skipped: SIGINT is ignored");
         return;
     }
-    let Some((f, tools)) = project(&[("a.c", "")]) else {
+    let ran = "cmake-ran";
+    let Some((f, _tools, path)) = cmake_project(&format!(": > {ran}"), "kill -INT $$") else {
         return;
     };
-    let manifest = fs::read_to_string(f.manifest()).unwrap();
-    f.write(
-        "project.toml",
-        &format!(
-            "{manifest}deps = [\"d\"]\n[dependency.d]\npath = \"vendor/d\"\n\
-             kind = \"cmake\"\nexpose = {{ target = \"d\" }}\n"
-        ),
-    );
-    f.write("vendor/d/CMakeLists.txt", "");
-    // Written by a shell: a file this process still had open for writing when
-    // another test forked could not be run.
-    let script = "printf '#!/bin/sh\\nkill -INT $$\\n' > ninja
-        printf '#!/bin/sh\\n: > \"%s\"\\n' \"$PWD/cmake-ran\" > cmake
-        chmod +x ninja cmake";
-    let written = Command::new("sh")
-        .args(["-c", script])
-        .current_dir(tools.path())
-        .status()
-        .unwrap();
-    assert!(written.success());
-    let mut path = tools.path().as_os_str().to_owned();
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap());
 
     let out = Command::new(env!("CARGO_BIN_EXE_forge"))
         .current_dir(&f.root)
@@ -313,7 +519,7 @@ fn no_cmake_starts_after_a_ninja_probe_that_ctrl_c_ended() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(130), "{out:?}");
-    assert!(!tools.path().join("cmake-ran").exists(), "{out:?}");
+    assert!(!f.root.join(ran).exists(), "{out:?}");
 }
 
 #[test]

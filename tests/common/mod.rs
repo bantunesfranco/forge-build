@@ -169,11 +169,13 @@ pub fn in_own_group(command: &mut Command) {
     command.process_group(0);
     // SAFETY: the closure runs between fork and exec, where only
     // async-signal-safe calls are allowed; `signal` is one. A test run that
-    // ignores `SIGINT` would have forge ignore it too.
+    // ignores `SIGINT`, `SIGTERM` or `SIGHUP` would have forge ignore it too.
     unsafe {
         command.pre_exec(|| {
-            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
-                return Err(std::io::Error::last_os_error());
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
