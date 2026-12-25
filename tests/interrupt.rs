@@ -137,6 +137,34 @@ fn helper_that_presses_twice() {
 }
 
 #[test]
+fn a_second_press_while_a_test_is_started_ends_forge_once_it_is_registered() {
+    let sleep = Sleep::start();
+    let helper = "helper_that_is_pressed_while_starting";
+    let child = run_helper(helper, PGID, sleep.pgid(), libc::SIG_DFL);
+    assert_eq!(child.status.code(), Some(130), "{child:?}");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(stdout.contains("not registered yet"), "{child:?}");
+    assert_eq!(sleep.wait().signal(), Some(libc::SIGKILL));
+}
+
+/// Does nothing unless run by the test above.
+#[test]
+fn helper_that_is_pressed_while_starting() {
+    let Some(pgid) = passed_group() else {
+        return;
+    };
+    interrupt::install().unwrap();
+    let starting = interrupt::spawning();
+    press();
+    press();
+    // Both presses returned: the program being started has no slot yet.
+    println!("not registered yet");
+    let _registered = interrupt::register_group(pgid);
+    drop(starting);
+    panic!("forge did not end once the group was registered");
+}
+
+#[test]
 fn an_inherited_ignore_of_sigint_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("kept");

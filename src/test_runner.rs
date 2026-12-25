@@ -376,6 +376,9 @@ fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finis
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Counted as starting until the program's group is registered, so that no
+    // second press ends forge in between and leaves it running.
+    let spawning = interrupt::spawning();
     // The scheduler looked at the flag before this thread ran.
     if interrupt.is_set() {
         return Finished {
@@ -401,6 +404,7 @@ fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finis
     // The group does not get the terminal's Ctrl-C, so the second press, which
     // ends forge at once, has to know it.
     let group = interrupt::register_group(child.id() as i32);
+    drop(spawning);
     let stdout = Capture::start(child.stdout.take());
     let stderr = Capture::start(child.stderr.take());
 

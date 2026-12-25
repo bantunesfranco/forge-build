@@ -186,21 +186,56 @@ impl Drop for PassThrough {
 /// runs no more programs than this, so that none goes unregistered.
 pub const MAX_GROUPS: usize = 256;
 
-/// The process groups the second press kills; 0 is a free slot.
+/// The process groups the second press kills, and what it has to know about
+/// those that are still to be registered.
 #[cfg(unix)]
-struct Groups([AtomicI32; MAX_GROUPS]);
+struct Groups {
+    /// 0 is a free slot.
+    slots: [AtomicI32; MAX_GROUPS],
+    /// How many programs are being started: one may run without a slot yet.
+    spawning: AtomicUsize,
+    /// The second press has come; with `spawning` above 0 it could not end
+    /// forge, and the last start to finish does.
+    exit_pending: AtomicBool,
+}
 
 #[cfg(unix)]
 impl Groups {
     const fn new() -> Groups {
-        Groups([const { AtomicI32::new(0) }; MAX_GROUPS])
+        Groups {
+            slots: [const { AtomicI32::new(0) }; MAX_GROUPS],
+            spawning: AtomicUsize::new(0),
+            exit_pending: AtomicBool::new(false),
+        }
+    }
+
+    /// Kills the registered groups with `kill`. True if forge is to end now,
+    /// false if a start is under way and ends forge when it is over.
+    fn second_press(&self, kill: impl FnMut(i32)) -> bool {
+        // Both before the table is read. A start that is over by now has its
+        // group in it, and one that is not will see `exit_pending`.
+        self.exit_pending.store(true, Ordering::SeqCst);
+        let end = self.spawning.load(Ordering::SeqCst) == 0;
+        self.for_each(kill);
+        end
+    }
+
+    fn start(&self) {
+        self.spawning.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// One start is over. True if the caller is to kill the registered groups
+    /// and end forge.
+    fn started(&self) -> bool {
+        self.spawning.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.exit_pending.load(Ordering::SeqCst)
     }
 
     fn register(&'static self, pgid: i32) -> GroupGuard {
         // Negated for `kill`, 1 would be every process and 0 forge's own group.
         let slot = (pgid > 1)
             .then(|| {
-                self.0.iter().find(|slot| {
+                self.slots.iter().find(|slot| {
                     slot.compare_exchange(0, pgid, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 })
@@ -210,7 +245,7 @@ impl Groups {
     }
 
     fn for_each(&self, mut f: impl FnMut(i32)) {
-        for slot in &self.0 {
+        for slot in &self.slots {
             let pgid = slot.load(Ordering::SeqCst);
             if pgid != 0 {
                 f(pgid);
@@ -256,6 +291,50 @@ pub fn register_group(pgid: i32) -> GroupGuard {
     }
 }
 
+/// A program being started; dropping this says that it is over.
+#[derive(Debug)]
+#[must_use = "the start is over when the guard is dropped"]
+pub struct Spawning {}
+
+impl Drop for Spawning {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if GROUPS.started() {
+            GROUPS.for_each(kill_group);
+            end_at_once();
+        }
+    }
+}
+
+/// Holds off a second Ctrl-C while a test is started (Unix): from before the
+/// program exists until [`register_group`] has its group, a press that ended
+/// forge would leave it running. Drop the guard once the group is registered,
+/// or the start has failed. If the second press came meanwhile, dropping the
+/// last such guard kills the registered groups and ends forge. Take the guard
+/// before the last look at the flag, so that no start begins unseen. On
+/// Windows this does nothing: the job objects kill the tests.
+pub fn spawning() -> Spawning {
+    #[cfg(unix)]
+    GROUPS.start();
+    Spawning {}
+}
+
+/// Kills the process group `pgid`. Safe to call from the signal handler.
+#[cfg(unix)]
+fn kill_group(pgid: i32) {
+    // SAFETY: `kill` takes plain integers and touches no memory of ours. A
+    // negative pid addresses the process group.
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+}
+
+/// Ends forge as the second press does. Safe to call from the signal handler.
+#[cfg(unix)]
+fn end_at_once() -> ! {
+    // SAFETY: `_exit` takes a plain integer and, unlike `exit`, is safe to
+    // call from a signal handler.
+    unsafe { libc::_exit(EXIT_CODE) }
+}
+
 /// Installs the Ctrl-C handler; calling it again changes nothing. Unix:
 /// `SIGINT`, unless it is ignored (as for `cmd &` in a script): then the
 /// ignore is kept, as make does, and the flag is never set. Windows: Ctrl-C
@@ -277,19 +356,12 @@ pub fn restore_default() -> io::Result<()> {
 mod handler {
     use std::{io, mem, ptr};
 
-    use super::{EXIT_CODE, GROUPS, PROCESS, Press};
+    use super::{GROUPS, PROCESS, Press, end_at_once, kill_group};
 
     /// Runs in signal context: atomics, `kill` and `_exit` only.
     extern "C" fn on_sigint(_signal: libc::c_int) {
-        if PROCESS.press() == Press::Second {
-            GROUPS.for_each(|pgid| {
-                // SAFETY: `kill` takes plain integers and touches no memory of
-                // ours. A negative pid addresses the process group.
-                unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            });
-            // SAFETY: `_exit` takes a plain integer and, unlike `exit`, is
-            // safe to call from a signal handler.
-            unsafe { libc::_exit(EXIT_CODE) };
+        if PROCESS.press() == Press::Second && GROUPS.second_press(kill_group) {
+            end_at_once();
         }
     }
 
@@ -504,6 +576,35 @@ mod tests {
         guards.pop();
         let _late = TABLE.register(5);
         assert!(registered(&TABLE).contains(&5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_press_ends_forge_at_once_when_nothing_is_being_started() {
+        static TABLE: Groups = Groups::new();
+        let _group = TABLE.register(100);
+        TABLE.start();
+        assert!(!TABLE.started(), "no press: nothing to end");
+        let mut killed = Vec::new();
+        assert!(TABLE.second_press(|pgid| killed.push(pgid)));
+        assert_eq!(killed, [100]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_press_during_a_start_leaves_the_end_to_the_last_one() {
+        static TABLE: Groups = Groups::new();
+        let _earlier = TABLE.register(100);
+        TABLE.start();
+        TABLE.start();
+        let mut killed = Vec::new();
+        assert!(!TABLE.second_press(|pgid| killed.push(pgid)));
+        assert_eq!(killed, [100]);
+        let _first = TABLE.register(200);
+        assert!(!TABLE.started(), "another start is under way");
+        let _second = TABLE.register(300);
+        assert!(TABLE.started());
+        assert_eq!(registered(&TABLE), [100, 200, 300]);
     }
 
     #[cfg(unix)]
