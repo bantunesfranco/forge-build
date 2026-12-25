@@ -133,6 +133,129 @@ fn a_failed_build_does_not_run_the_program() {
     assert!(stderr.contains("error:"), "{stderr}");
 }
 
+/// Counts its `SIGINT`s and, after the second, ends with a code of its own.
+/// Gives up after 30 seconds.
+#[cfg(unix)]
+const HANDLES_CTRL_C: &str = concat!(
+    "#include <csignal>\n",
+    "#include <cstdio>\n",
+    "#include <unistd.h>\n",
+    "static volatile std::sig_atomic_t presses = 0;\n",
+    "static void press(int) { presses = presses + 1; }\n",
+    "static void mark(const char* name) { std::fclose(std::fopen(name, \"w\")); }\n",
+    "int main() {\n",
+    "  std::signal(SIGINT, press);\n",
+    "  mark(\"started\");\n",
+    "  for (int i = 0, seen = 0; i < 600; i++) {\n",
+    "    if (presses > seen) { seen = presses; mark(seen == 1 ? \"first\" : \"second\"); }\n",
+    "    if (seen >= 2) return 42;\n",
+    "    usleep(50000);\n",
+    "  }\n",
+    "  return 3;\n",
+    "}\n",
+);
+
+/// Leaves `SIGINT` to its default, which ends it. Gives up after 30 seconds.
+#[cfg(unix)]
+const DIES_OF_CTRL_C: &str = concat!(
+    "#include <cstdio>\n",
+    "#include <unistd.h>\n",
+    "int main() {\n",
+    "  std::fclose(std::fopen(\"started\", \"w\"));\n",
+    "  sleep(30);\n",
+    "  return 3;\n",
+    "}\n",
+);
+
+/// Runs `forge run` in a process group of its own, as a terminal would, and
+/// sends the group a `SIGINT` each time the program has made the next of
+/// `marks`. Returns what forge ended with.
+#[cfg(unix)]
+fn run_and_press(f: &Fixture, marks: &[&str]) -> Output {
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
+    command
+        .current_dir(&f.root)
+        .arg("--toolchain")
+        .arg(f.root.join("toolchain.toml"))
+        .arg("run")
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the closure runs between fork and exec, where only
+    // async-signal-safe calls are allowed; `signal` is one. A test run that
+    // ignores `SIGINT` would have forge ignore it too.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut forge = command.spawn().unwrap();
+    let group = forge.id() as i32;
+    // SAFETY: `kill` takes plain integers; a negative pid is the group.
+    let signal_group = |signal| unsafe { libc::kill(-group, signal) };
+
+    // the first mark waits for the build too
+    let give_up = Instant::now() + Duration::from_secs(120);
+    let wait_until = |done: &mut dyn FnMut() -> bool| {
+        while !done() {
+            if Instant::now() >= give_up {
+                signal_group(libc::SIGKILL);
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    };
+    for mark in marks {
+        let mut ended = false;
+        let there = wait_until(&mut || {
+            ended = forge.try_wait().unwrap().is_some();
+            ended || f.root.join(mark).exists()
+        });
+        if !there || ended {
+            break;
+        }
+        assert_eq!(signal_group(libc::SIGINT), 0);
+    }
+    wait_until(&mut || forge.try_wait().unwrap().is_some());
+    forge.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_is_the_programs_while_it_runs() {
+    let Some(f) = fixture() else {
+        eprintln!("skipped: no C++ compiler");
+        return;
+    };
+    // The program handles both presses and chooses how to end; a second press
+    // does not end forge.
+    f.write("app.cpp", HANDLES_CTRL_C);
+    let out = run_and_press(&f, &["started", "first"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(42), "{out:?} {stdout}{stderr}");
+    assert!(f.root.join("second").exists());
+    assert!(!stderr.contains("interrupted"), "{stderr}");
+
+    // The press ends the program: forge lives to report it as 128 + 2.
+    std::fs::remove_file(f.root.join("started")).unwrap();
+    f.write("app.cpp", DIES_OF_CTRL_C);
+    let out = run_and_press(&f, &["started"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(130), "{out:?} {stdout}{stderr}");
+    assert!(!stderr.contains("interrupted"), "{stderr}");
+}
+
 #[test]
 fn run_names_the_bins_when_there_are_several() {
     let Some(f) = fixture() else {
