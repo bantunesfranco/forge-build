@@ -3,10 +3,10 @@ use std::{
     env::current_dir,
     error::Error,
     fmt, fs,
-    io::Write,
+    io::{self, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::Command,
     sync::Arc,
 };
 
@@ -467,8 +467,9 @@ impl CommandLog {
 }
 
 /// Runs the command line of this process and returns the process exit code:
-/// 0, except that `forge run` exits with the program's own code. Failures are
-/// errors.
+/// 0, except that `forge run` exits with the program's own code. (On Unix it
+/// does not return from a `forge run` that starts its program: the process
+/// becomes the program.) Failures are errors.
 pub fn run() -> Result<i32, Box<dyn Error>> {
     let mut args = Cli::parse();
     // Before any work, so that no Ctrl-C ends forge with tasks unrecorded.
@@ -961,9 +962,7 @@ fn select_bin<'a>(project: &'a Project, name: Option<&str>) -> Result<&'a str, S
 }
 
 /// What `forge run` does with the result of its build: ends the build's log
-/// and, after a success, runs the program. From here on Ctrl-C is the
-/// program's: it gets it from the terminal and decides how to end, and forge
-/// waits for it and passes its exit code on.
+/// and, after a success, runs the program, unless Ctrl-C came first.
 fn run_built(
     project: &Project,
     name: &str,
@@ -971,8 +970,11 @@ fn run_built(
     built: Result<(), Box<dyn Error>>,
     log: &CommandLog,
 ) -> Result<i32, Box<dyn Error>> {
-    // The guard before the check, so that no press falls between the check and
-    // the program's start.
+    // Windows: forge stays while the program runs, and Ctrl-C is the
+    // program's, which gets it from the console and decides how to end. The
+    // guard comes before the check, so that no press falls between the check
+    // and the program's start.
+    #[cfg(windows)]
     let _program = project.interrupt.pass_through();
     let built = built.and_then(|()| match project.interrupt.is_set() {
         true => Err(NotRun.into()),
@@ -983,8 +985,7 @@ fn run_built(
 }
 
 /// Runs the built bin: arguments verbatim, standard streams, environment and
-/// working directory inherited. Returns the program's exit code (128 plus the
-/// signal on Unix when a signal killed it).
+/// working directory inherited. See [`start`] for what comes back.
 fn run_bin(
     project: &Project,
     name: &str,
@@ -1007,22 +1008,31 @@ fn run_bin(
     let relative = project.target_output_path(target);
     eprintln!("Running {}", relative.display());
     let exe = std::path::absolute(project.root.join(&relative))?;
-    let status = Command::new(path_arg(&exe))
-        .args(args)
-        .status()
-        .map_err(|e| format!("cannot run {}: {e}", relative.display()))?;
-    Ok(exit_code(status))
+    let mut program = Command::new(path_arg(&exe));
+    program.args(args);
+    let code =
+        start(&mut program).map_err(|e| format!("cannot run {}: {e}", relative.display()))?;
+    Ok(code)
 }
 
-fn exit_code(status: ExitStatus) -> i32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal;
-        }
-    }
-    status.code().unwrap_or(1)
+/// Replaces forge with `program`, as `cargo run` does: it keeps the process
+/// id, so a signal sent to forge reaches it, and whoever started forge sees
+/// how it ends, a death by signal included. Returns only if it cannot start.
+/// Nothing of forge runs afterwards, so all there is to save must be saved.
+#[cfg(unix)]
+fn start(program: &mut Command) -> io::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    // What is still buffered would be lost.
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    Err(program.exec())
+}
+
+/// Runs `program`, waits for it and returns its exit code. Windows cannot
+/// replace a process.
+#[cfg(windows)]
+fn start(program: &mut Command) -> io::Result<i32> {
+    program.status().map(|status| status.code().unwrap_or(1))
 }
 
 /// `forge compdb`: the dependencies are prepared as for `graph`, except that a
@@ -2449,65 +2459,95 @@ cxx = \"my-c++\"
         );
     }
 
+    /// The project of `root`, loaded for this machine.
+    fn host_project(root: &Path, log: &Arc<RunLog>) -> Project {
+        fs::write(
+            root.join("tc.toml"),
+            "[toolchain]\nc = \"clang\"\ncxx = \"clang++\"\n",
+        )
+        .unwrap();
+        let tc = root.join("tc.toml");
+        let args = cli(&["--toolchain", tc.to_str().unwrap(), "run"]);
+        load_project(&root.join("project.toml"), &args, &Clang, log.clone()).unwrap()
+    }
+
     /// A press between the build's last look at the flag and the program's
     /// start: the program is not run.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn a_run_interrupted_before_its_program_starts_does_not_run_it() {
         let (_t, root) = project_dir();
         let log = Arc::new(RunLog::pending());
-        let mut project = loaded_with(&root, &log);
-        let program = root.join("build/x86_64-linux/debug/bin/app");
-        fs::create_dir_all(program.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
-        let ran = root.join("ran");
-        let args = ["-c".to_string(), format!(": > '{}'", ran.display())];
-        let command = CommandLog::start(&project, Stream::Stderr, false);
-
+        let mut project = host_project(&root, &log);
         project.interrupt = Interrupt::new();
         project.interrupt.set();
-        let e = run_built(&project, "app", &args, Ok(()), &command).unwrap_err();
-        assert!(!ran.exists(), "the program was run");
+        let command = CommandLog::start(&project, Stream::Stderr, false);
+
+        // there is no program, so trying to start it would be another error
+        let e = run_built(&project, "app", &[], Ok(()), &command).unwrap_err();
+
         assert_eq!(
             error_report(e.as_ref()),
             ["Run interrupted: the program was not run"]
         );
         assert_eq!(failure_code(&project.interrupt), 130);
-        let lines = lines_of(&only_run(&root, "debug").join("build.log"));
+        let lines = lines_of(&log.build_log_path().unwrap());
         assert!(
             lines.last().unwrap().ends_with("s, interrupted)"),
             "{lines:?}"
         );
-
-        // Without the press the same call runs it.
-        project.interrupt = Interrupt::new();
-        assert_eq!(
-            run_built(&project, "app", &args, Ok(()), &command).unwrap(),
-            0
-        );
-        assert!(ran.exists());
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_program_that_cannot_be_started_is_an_error() {
+        let (_t, root) = project_dir();
+        // nothing was built
+        let project = host_project(&root, &no_log());
+        let e = run_bin(&project, "app", &[]).unwrap_err().to_string();
+        assert!(e.starts_with("cannot run "), "{e}");
+    }
+
+    /// The program of the test below: this test binary, copied to where the
+    /// bin is built. Does nothing unless run from there.
+    #[cfg(windows)]
+    #[test]
+    fn helper_program_of_forge_run() {
+        use std::time::{Duration, Instant};
+        let exe = std::env::current_exe().unwrap();
+        if exe.file_stem().is_none_or(|name| name != "app") {
+            return;
+        }
+        let dir = exe.parent().unwrap();
+        fs::write(dir.join("started"), "").unwrap();
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !dir.join("go").exists() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::process::exit(7);
+    }
+
+    /// Windows only: on Unix `forge run` becomes the program, which would end
+    /// this test process (`tests/run.rs` has the Unix tests).
+    #[cfg(windows)]
     #[test]
     fn forge_run_leaves_ctrl_c_to_the_program_and_keeps_its_exit_code() {
         use std::time::{Duration, Instant};
         let (_t, root) = project_dir();
-        let (started, go) = (root.join("started"), root.join("go"));
-        // runs until told to end, for 20 seconds at most
-        let script = format!(
-            ": > '{}'; n=0; until [ -e '{}' ] || [ $n -ge 2000 ]; do sleep 0.01; n=$((n+1)); done; exit 7",
-            started.display(),
-            go.display()
-        );
+        let log = Arc::new(RunLog::pending());
+        let mut project = host_project(&root, &log);
         let interrupt = Interrupt::new();
-        let mut command = pinned(&root, &["run", "--", "-c", &script]);
-        command.interrupt = interrupt.clone();
+        project.interrupt = interrupt.clone();
+        let target = project.targets.iter().find(|t| t.name == "app").unwrap();
+        let program = project.root.join(project.target_output_path(target));
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let dir = program.parent().unwrap().to_path_buf();
+        let args = ["--exact", "cli::tests::helper_program_of_forge_run"].map(String::from);
+        let command = CommandLog::start(&project, Stream::Stderr, false);
         let presser = {
             let interrupt = interrupt.clone();
             std::thread::spawn(move || {
                 let give_up = Instant::now() + Duration::from_secs(20);
-                while !started.exists() && Instant::now() < give_up {
+                while !dir.join("started").exists() && Instant::now() < give_up {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 // what the handler does for a Ctrl-C
@@ -2515,12 +2555,13 @@ cxx = \"my-c++\"
                 let set_by_it = interrupt.is_set();
                 // a flag set once the program runs stops nothing
                 interrupt.set();
-                fs::write(go, "").unwrap();
+                fs::write(dir.join("go"), "").unwrap();
                 (press, set_by_it)
             })
         };
 
-        let code = run_with(command, &ShellPrograms).unwrap();
+        let code = run_built(&project, "app", &args, Ok(()), &command).unwrap();
+
         let (press, set_by_it) = presser.join().unwrap();
         assert_eq!(press, interrupt::Press::Ignored);
         assert!(!set_by_it);

@@ -154,9 +154,10 @@ impl Interrupt {
         self.state().press()
     }
 
-    /// Ignores presses until the guard is dropped, for while `forge run`'s
-    /// program runs: the program gets Ctrl-C from the terminal and decides.
-    /// A flag that is set already stays set.
+    /// Ignores presses until the guard is dropped, for while `forge run`
+    /// waits for its program (Windows; on Unix forge becomes the program): the
+    /// program gets Ctrl-C from the console and decides. A flag that is set
+    /// already stays set.
     pub fn pass_through(&self) -> PassThrough {
         self.state().pass_through.fetch_add(1, Ordering::SeqCst);
         PassThrough(self.clone())

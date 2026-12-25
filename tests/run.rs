@@ -134,7 +134,7 @@ fn a_failed_build_does_not_run_the_program() {
 }
 
 /// Counts its `SIGINT`s and, after the second, ends with a code of its own.
-/// Gives up after 30 seconds.
+/// Its marks hold its process id. Gives up after 30 seconds.
 #[cfg(unix)]
 const HANDLES_CTRL_C: &str = concat!(
     "#include <csignal>\n",
@@ -142,7 +142,11 @@ const HANDLES_CTRL_C: &str = concat!(
     "#include <unistd.h>\n",
     "static volatile std::sig_atomic_t presses = 0;\n",
     "static void press(int) { presses = presses + 1; }\n",
-    "static void mark(const char* name) { std::fclose(std::fopen(name, \"w\")); }\n",
+    "static void mark(const char* name) {\n",
+    "  std::FILE* file = std::fopen(name, \"w\");\n",
+    "  std::fprintf(file, \"%ld\", static_cast<long>(getpid()));\n",
+    "  std::fclose(file);\n",
+    "}\n",
     "int main() {\n",
     "  std::signal(SIGINT, press);\n",
     "  mark(\"started\");\n",
@@ -167,11 +171,21 @@ const DIES_OF_CTRL_C: &str = concat!(
     "}\n",
 );
 
-/// Runs `forge run` in a process group of its own, as a terminal would, and
-/// sends the group a `SIGINT` each time the program has made the next of
-/// `marks`. Returns what forge ended with.
+/// Who a `SIGINT` is sent to.
 #[cfg(unix)]
-fn run_and_press(f: &Fixture, marks: &[&str]) -> Output {
+#[derive(Clone, Copy)]
+enum To {
+    /// The process group, as a terminal does for Ctrl-C.
+    Group,
+    /// The process `forge run` was started as, and no other.
+    Forge,
+}
+
+/// Runs `forge run` in a process group of its own and sends a `SIGINT` each
+/// time the program has made the next of `marks`. Returns the process id of
+/// forge and what it ended with.
+#[cfg(unix)]
+fn run_and_press(f: &Fixture, to: To, marks: &[&str]) -> (u32, Output) {
     use std::{
         os::unix::process::CommandExt,
         process::{Command, Stdio},
@@ -200,16 +214,17 @@ fn run_and_press(f: &Fixture, marks: &[&str]) -> Output {
         });
     }
     let mut forge = command.spawn().unwrap();
-    let group = forge.id() as i32;
+    let pid = forge.id();
+    let group = -(pid as i32);
     // SAFETY: `kill` takes plain integers; a negative pid is the group.
-    let signal_group = |signal| unsafe { libc::kill(-group, signal) };
+    let kill = |target, signal| unsafe { libc::kill(target, signal) };
 
     // the first mark waits for the build too
     let give_up = Instant::now() + Duration::from_secs(120);
     let wait_until = |done: &mut dyn FnMut() -> bool| {
         while !done() {
             if Instant::now() >= give_up {
-                signal_group(libc::SIGKILL);
+                kill(group, libc::SIGKILL);
                 return false;
             }
             thread::sleep(Duration::from_millis(10));
@@ -225,34 +240,52 @@ fn run_and_press(f: &Fixture, marks: &[&str]) -> Output {
         if !there || ended {
             break;
         }
-        assert_eq!(signal_group(libc::SIGINT), 0);
+        let target = match to {
+            To::Group => group,
+            To::Forge => pid as i32,
+        };
+        assert_eq!(kill(target, libc::SIGINT), 0);
     }
     wait_until(&mut || forge.try_wait().unwrap().is_some());
-    forge.wait_with_output().unwrap()
+    (pid, forge.wait_with_output().unwrap())
 }
 
+/// The program handles both presses and chooses how to end. It runs as the
+/// process `forge run` was started as, so what it ends with is what a shell
+/// sees, and a signal sent to that process alone reaches it.
 #[cfg(unix)]
 #[test]
-fn ctrl_c_is_the_programs_while_it_runs() {
+fn the_program_takes_forges_place_and_gets_its_signals() {
     let Some(f) = fixture() else {
         eprintln!("skipped: no C++ compiler");
         return;
     };
-    // The program handles both presses and chooses how to end; a second press
-    // does not end forge.
     f.write("app.cpp", HANDLES_CTRL_C);
-    let out = run_and_press(&f, &["started", "first"]);
-    let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(42), "{out:?} {stdout}{stderr}");
-    assert!(f.root.join("second").exists());
-    assert!(!stderr.contains("interrupted"), "{stderr}");
+    for to in [To::Group, To::Forge] {
+        for mark in ["started", "first", "second"] {
+            let _ = std::fs::remove_file(f.root.join(mark));
+        }
+        let (pid, out) = run_and_press(&f, to, &["started", "first"]);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(42), "{out:?} {stdout}{stderr}");
+        let program = std::fs::read_to_string(f.root.join("second")).unwrap();
+        assert_eq!(program, pid.to_string());
+        assert!(!stderr.contains("interrupted"), "{stderr}");
+    }
+}
 
-    // The press ends the program: forge lives to report it as 128 + 2.
-    std::fs::remove_file(f.root.join("started")).unwrap();
+#[cfg(unix)]
+#[test]
+fn a_program_that_ctrl_c_kills_is_seen_to_die_of_the_signal() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(f) = fixture() else {
+        eprintln!("skipped: no C++ compiler");
+        return;
+    };
     f.write("app.cpp", DIES_OF_CTRL_C);
-    let out = run_and_press(&f, &["started"]);
+    let (_, out) = run_and_press(&f, To::Group, &["started"]);
     let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(130), "{out:?} {stdout}{stderr}");
+    assert_eq!(out.status.signal(), Some(2), "{out:?} {stdout}{stderr}");
     assert!(!stderr.contains("interrupted"), "{stderr}");
 }
 
