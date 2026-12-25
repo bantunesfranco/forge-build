@@ -1,0 +1,243 @@
+//! Ctrl-C end to end: the real `forge`, a compiler that takes its time and a
+//! real interrupt sent to the process group. Unix: `SIGINT`, as a terminal
+//! sends it. Windows: Ctrl-Break, which forge takes like Ctrl-C and which,
+//! unlike Ctrl-C, can be sent to one process group.
+mod common;
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use common::{Fixture, exe, in_own_group};
+
+/// How long anything may take before the test gives up: far longer than it
+/// needs, for a machine that is busy with the other tests.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// A project whose bin is compiled by `tests/fixtures/slow_cc.rs` from these
+/// sources; `None` without a rustc to build that with (as under Wine).
+fn project(sources: &[(&str, &str)]) -> Option<(Fixture, tempfile::TempDir)> {
+    let tools = tempfile::tempdir().unwrap();
+    let compiler = tools.path().join(exe("slow_cc"));
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or("rustc".into()))
+        .args(["--edition", "2024", "-o"])
+        .arg(&compiler)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/slow_cc.rs"))
+        .status();
+    let Ok(built) = built else {
+        eprintln!("skipped: cannot run rustc");
+        return None;
+    };
+    assert!(built.success(), "rustc cannot build the slow compiler");
+
+    let names: Vec<String> = sources.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+    let manifest = format!(
+        "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\n[bin.app]\nsources = [{}]\n",
+        names.join(", ")
+    );
+    // forward slashes: the path goes into a TOML string
+    let compiler = compiler.to_str().unwrap().replace('\\', "/");
+    let f = Fixture::with_toolchain(&manifest, &compiler, &compiler);
+    for (name, text) in sources {
+        f.write(name, text);
+    }
+    Some((f, tools))
+}
+
+/// A `forge build -j 2` in a process group of its own, so that an interrupt
+/// reaches it and its compilers and not the test run.
+struct Forge {
+    child: Option<Child>,
+    root: PathBuf,
+}
+
+impl Forge {
+    fn build(f: &Fixture) -> Forge {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
+        command
+            .current_dir(&f.root)
+            .arg("--toolchain")
+            .arg(f.root.join("toolchain.toml"))
+            .args(["build", "-j", "2"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        in_own_group(&mut command);
+        Forge {
+            child: Some(command.spawn().unwrap()),
+            root: f.root.clone(),
+        }
+    }
+
+    /// Waits until `done`; fails if forge ends first or it takes too long.
+    fn wait_until(&mut self, what: &str, mut done: impl FnMut() -> bool) {
+        let give_up = Instant::now() + PATIENCE;
+        while !done() {
+            if let Some(status) = self.status() {
+                let out = self.output();
+                panic!("forge ended ({status}) before {what}: {out:?}");
+            }
+            assert!(Instant::now() < give_up, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until `count` compiles are slow ones that are running, and
+    /// returns their sources.
+    fn wait_for_slow(&mut self, count: usize) -> BTreeSet<String> {
+        let root = self.root.clone();
+        let mut running = BTreeSet::new();
+        self.wait_until("the slow compiles", || {
+            running = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|entry| {
+                    let name = entry.unwrap().file_name().into_string().ok()?;
+                    Some(name.strip_prefix("started-")?.to_string())
+                })
+                .collect();
+            running.len() == count
+        });
+        running
+    }
+
+    fn status(&mut self) -> Option<ExitStatus> {
+        self.child.as_mut().unwrap().try_wait().unwrap()
+    }
+
+    fn interrupt(&self) {
+        interrupt_group(self.child.as_ref().unwrap());
+    }
+
+    /// Waits for forge to end.
+    fn wait_for_exit(&mut self) -> ExitStatus {
+        let give_up = Instant::now() + PATIENCE;
+        loop {
+            if let Some(status) = self.status() {
+                return status;
+            }
+            assert!(Instant::now() < give_up, "forge did not end");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What forge printed, once it has ended.
+    fn output(&mut self) -> Output {
+        self.child.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Forge {
+    /// Leaves nothing running after a failed test: the compilers end on
+    /// `release`.
+    fn drop(&mut self) {
+        let _ = fs::write(self.root.join("release"), "");
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// `SIGINT` to the process group, as a terminal does for Ctrl-C.
+#[cfg(unix)]
+fn interrupt_group(child: &Child) {
+    // SAFETY: `kill` takes plain integers; a negative pid is the group.
+    assert_eq!(unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) }, 0);
+}
+
+/// Ctrl-Break to the process group: a new group has Ctrl-C switched off.
+#[cfg(windows)]
+fn interrupt_group(child: &Child) {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    // SAFETY: plain integers; the group's id is that of its first process.
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
+    assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// The `build.log` of the only run so far; empty before there is one.
+fn build_log(root: &Path) -> String {
+    let Ok(mut runs) = fs::read_dir(root.join("build/debug/logs")) else {
+        return String::new();
+    };
+    runs.next()
+        .and_then(|run| fs::read_to_string(run.ok()?.path().join("build.log")).ok())
+        .unwrap_or_default()
+}
+
+/// What a build that ran to its end compiled.
+fn compiled(out: &Output) -> BTreeSet<String> {
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix("Compiling "))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn an_interrupted_build_keeps_what_finished_and_the_next_one_does_the_rest() {
+    // two at a time: once both slow compiles run, the other two have finished
+    let sources = ["a.c", "b.c", "c.c", "d.c"].map(|name| (name, "// queued\n"));
+    let Some((f, _tools)) = project(&sources) else {
+        return;
+    };
+    let mut forge = Forge::build(&f);
+    let unfinished = forge.wait_for_slow(2);
+    forge.interrupt();
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(130), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
+        "Build interrupted: kept 2 finished task(s)\n",
+        "{out:?}"
+    );
+    let log = build_log(&f.root);
+    let last = log.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("== done (") && last.ends_with("s, interrupted)"),
+        "{log}"
+    );
+
+    f.write("fast", "");
+    let rest = compiled(&f.forge(&["build"]));
+    assert_eq!(rest, unfinished);
+    let out = f.forge(&["build"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Build is up to date"), "{out:?}");
+}
+
+#[test]
+fn a_second_interrupt_ends_forge_while_a_compile_ignores_the_first() {
+    let Some((f, _tools)) = project(&[("a.c", "// slow\n"), ("b.c", "// stuck\n")]) else {
+        return;
+    };
+    let mut forge = Forge::build(&f);
+    forge.wait_for_slow(2);
+    forge.interrupt();
+    // forge has taken the first one once it has logged the compile it ended
+    forge.wait_until("the first interrupt", || {
+        build_log(&f.root).contains(", interrupted)")
+    });
+    assert!(forge.status().is_none(), "one interrupt ended forge");
+    forge.interrupt();
+    let status = forge.wait_for_exit();
+    assert_eq!(status.code(), Some(130), "{status}");
+    // forge did not wait for the stuck compile, and saved nothing
+    assert!(!f.root.join("released-b.c").exists());
+    assert!(!f.root.join("build/debug/forge.db").exists());
+
+    // Let the compile go before reading forge's output: on Windows it holds
+    // forge's pipes open. Then the directory can be removed.
+    f.write("release", "");
+    let give_up = Instant::now() + PATIENCE;
+    while !f.root.join("released-b.c").exists() {
+        assert!(Instant::now() < give_up, "the stuck compile is gone");
+        thread::sleep(Duration::from_millis(10));
+    }
+    forge.output();
+}

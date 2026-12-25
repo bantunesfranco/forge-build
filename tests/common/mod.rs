@@ -152,3 +152,42 @@ pub fn jobs(n: usize) -> BuildOptions {
         ..BuildOptions::default()
     }
 }
+
+/// Makes `command` start a process group of its own, which an interrupt can
+/// then be sent to without reaching the test run.
+#[cfg(unix)]
+pub fn in_own_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    // SAFETY: the closure runs between fork and exec, where only
+    // async-signal-safe calls are allowed; `signal` is one. A test run that
+    // ignores `SIGINT` would have forge ignore it too.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Makes `command` start a process group of its own, which an interrupt can
+/// then be sent to without reaching the test run.
+#[cfg(windows)]
+pub fn in_own_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::{
+        Console::{AllocConsole, GetConsoleCP},
+        Threading::CREATE_NEW_PROCESS_GROUP,
+    };
+    // A console event only reaches processes that share the sender's console,
+    // so this process needs one for forge to inherit.
+    // SAFETY: neither call takes a pointer.
+    unsafe {
+        if GetConsoleCP() == 0 {
+            AllocConsole();
+        }
+    }
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}

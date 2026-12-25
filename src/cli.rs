@@ -483,6 +483,15 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
 }
 
 fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Error>> {
+    run_reporting_to(args, exec, &mut io::stdout())
+}
+
+/// [`run_with`], with the report of `forge test` going to `report`.
+fn run_reporting_to(
+    args: Cli,
+    exec: &(dyn Executor + Sync),
+    report: &mut dyn Write,
+) -> Result<i32, Box<dyn Error>> {
     // `init` makes the manifest, so it must not look for one (or find a
     // parent directory's).
     if let Some(Commands::Init { dir, name, lang }) = &args.command {
@@ -582,7 +591,7 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
                 verbose,
                 args: program_args,
             };
-            return test_project(&mut project, request, printed, exec);
+            return test_project(&mut project, request, printed, exec, report);
         }
         Some(Commands::Install {
             targets,
@@ -741,6 +750,7 @@ fn test_project(
     request: TestRequest,
     printed: usize,
     exec: &(dyn Executor + Sync),
+    report: &mut dyn Write,
 ) -> Result<i32, Box<dyn Error>> {
     let root = std::path::absolute(&project.root).unwrap_or_else(|_| project.root.clone());
     let names: Vec<String> = {
@@ -760,10 +770,11 @@ fn test_project(
     };
 
     let log = CommandLog::start(project, Stream::Stderr, request.verbose);
-    let summary = match build_and_run_tests(project, &names, request, printed, exec, &log.log) {
-        Ok(summary) => summary,
-        Err(e) => return log.finish(Err(e)),
-    };
+    let summary =
+        match build_and_run_tests(project, &names, request, printed, exec, &log.log, report) {
+            Ok(summary) => summary,
+            Err(e) => return log.finish(Err(e)),
+        };
     if summary.success() {
         return log.finish(Ok(0));
     }
@@ -784,7 +795,7 @@ fn test_project(
     Ok(code)
 }
 
-/// Builds the programs and runs them, printing the report to stdout.
+/// Builds the programs and runs them, writing the report to `report`.
 fn build_and_run_tests(
     project: &mut Project,
     names: &[String],
@@ -792,6 +803,7 @@ fn build_and_run_tests(
     printed: usize,
     exec: &(dyn Executor + Sync),
     log: &RunLog,
+    report: &mut dyn Write,
 ) -> Result<Summary, Box<dyn Error>> {
     // The progress goes to stderr: stdout is the test report.
     let opts = BuildOptions {
@@ -810,9 +822,8 @@ fn build_and_run_tests(
         verbose: request.verbose,
         extra_args: request.args,
     };
-    let mut stdout = std::io::stdout().lock();
-    let summary = run_tests_logged(runs, &run_opts, &mut stdout, log, &project.interrupt);
-    let _ = std::io::Write::flush(&mut stdout);
+    let summary = run_tests_logged(runs, &run_opts, report, log, &project.interrupt);
+    let _ = report.flush();
     Ok(summary)
 }
 
@@ -2333,7 +2344,8 @@ cxx = \"my-c++\"
                 })
             };
 
-            let code = run_with(command, &ShellPrograms).unwrap();
+            // not the real stdout, which the test harness does not capture
+            let code = run_reporting_to(command, &ShellPrograms, &mut Vec::new()).unwrap();
             let pressed = presser.join().unwrap();
             assert!(pressed.elapsed() < Duration::from_secs(10), "{first}");
             assert_eq!(code, 130, "{first}");

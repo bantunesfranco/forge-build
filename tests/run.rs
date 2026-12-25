@@ -187,7 +187,6 @@ enum To {
 #[cfg(unix)]
 fn run_and_press(f: &Fixture, to: To, marks: &[&str]) -> (u32, Output) {
     use std::{
-        os::unix::process::CommandExt,
         process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
@@ -199,20 +198,9 @@ fn run_and_press(f: &Fixture, to: To, marks: &[&str]) -> (u32, Output) {
         .arg("--toolchain")
         .arg(f.root.join("toolchain.toml"))
         .arg("run")
-        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: the closure runs between fork and exec, where only
-    // async-signal-safe calls are allowed; `signal` is one. A test run that
-    // ignores `SIGINT` would have forge ignore it too.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    common::in_own_group(&mut command);
     let mut forge = command.spawn().unwrap();
     let pid = forge.id();
     let group = -(pid as i32);
