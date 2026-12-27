@@ -5,6 +5,8 @@ pub mod completion;
 pub mod definition;
 pub mod document;
 pub mod hover;
+pub mod protocol;
 pub mod schema;
+pub mod server;
 pub mod text;
 pub mod texts;

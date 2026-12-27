@@ -8,10 +8,16 @@
 - `forge --list` prints every command with a short description, also those that `forge --help` leaves out. It needs no `project.toml`.
 - `forge test --message-format json` reports the run as one JSON object per line, for editors: an event when a test program starts, one when it finishes, with its result, reason, time and output, and a summary at the end.
 - A VS Code extension in `editors/vscode`, not published yet: `project.toml` highlighting and errors, a sidebar, build, run and tests, and why a file rebuilds.
+- `forge-lsp`, a language server for `project.toml`, installed with forge: completion, explanations on hover, go to definition, and the manifest's mistakes while you type, in forge's words. See Editor support in the README.
 
 ### Changed
 
+- forge reports every mistake in a manifest at once, not only the first one: `forge build` and the other commands list them all, and `forge metadata` puts each in `diagnostics`. While the file is not valid TOML, only syntax errors are reported, and some of those only show once a broken line before them is right.
 - `forge --help` is easier to read: every command has a description of one line, `build`, `clean` and `graph` too, which had none, and `-m` has one. The longer texts are in `forge COMMAND --help`. The commands are listed in a new order, the everyday ones first.
+
+### Fixed
+
+- A value with hundreds of arrays or inline tables within each other is an error. `forge` crashed on it.
 
 ## 0.4.0
 

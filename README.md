@@ -28,13 +28,19 @@ plan without running anything.
 
 ## Install
 
-Download the archive for your platform from the [releases page](https://github.com/bantunesfranco/forge-build/releases), unpack it and put `forge` on your `PATH`. Or build it from source with a Rust toolchain (1.89 or newer):
+Download the archive for your platform from the [releases page](https://github.com/bantunesfranco/forge-build/releases), unpack it and put its programs in a folder on your `PATH`. Or build it from source with a Rust toolchain (1.89 or newer):
 
 ```text
 cargo install --git https://github.com/bantunesfranco/forge-build
 ```
 
-Both install two identical programs, `forge` and `forge-build`. Use `forge-build` if another `forge` (for example Foundry's) is already on your `PATH`. The 0.x releases are test releases: the manifest format may still change. See [CHANGELOG.md](CHANGELOG.md).
+Both install these programs (archives of releases up to 0.4.0 have no `forge-lsp`):
+
+- `forge`, the build system.
+- `forge-build`, the same program under a second name. Use it if another `forge` (for example Foundry's) is already on your `PATH`.
+- `forge-lsp`, the language server for `project.toml`, which editors start (see [Editor support](#editor-support)).
+
+The 0.x releases are test releases: the manifest format may still change. See [CHANGELOG.md](CHANGELOG.md).
 
 ### Verifying a download
 
@@ -180,6 +186,23 @@ build, with the commands `forge build` runs (minus the dependency-file options).
 checkout. It uses a CMake dependency that an earlier `forge build` built; one that is
 not built yet contributes only the include directories declared in the manifest (and
 `forge compdb` says so) until you run `forge build` once.
+
+### Language server for project.toml
+
+`forge-lsp` helps with writing a manifest, in any editor that speaks the Language
+Server Protocol. It completes tables, keys, values and names, explains them on
+hover, goes from a name to the table that declares it, and shows the manifest's
+mistakes while you type, in forge's words. It only works on the text that the
+editor sends: it reads and writes no file, runs no program and uses no network. So
+what only a build can know, such as whether the sources are there, is left to forge.
+
+An editor starts it as `forge-lsp`, without arguments (`--stdio` is accepted too),
+and talks to it over its standard input and output. Set it up for files named
+`project.toml` only: it takes any file it is given for a forge manifest.
+
+On Windows a running program cannot be replaced, so close such an editor before
+you update forge. Otherwise `cargo install` fails with "Access is denied" and
+updates none of the programs.
 
 ### VS Code extension
 
@@ -826,6 +849,7 @@ cache); pass `--refresh-deps` to redo them.
 | `watched_env` | The environment variables that are part of a task's fingerprint |
 | `headers`, `depfile` | Depfile parsing and path normalization |
 | `compdb` | The JSON compilation database for editors |
+| `lsp` | `forge-lsp`: the language server for `project.toml` |
 | `init` | `forge init`: a starter project or a manifest for existing sources |
 | `build`, `executor` | The scheduler and the process boundary (a trait, so tests can fake it) |
 | `test_select`, `test_runner` | `forge test`: choosing programs, and running them with timeouts and a report |
