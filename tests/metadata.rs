@@ -87,6 +87,7 @@ fn examples_testing_gives_its_targets_tests_labels_and_lines() {
                         "lib": "textkit",
                         "labels": ["unit"],
                         "line": 32,
+                        "sources": [file("tests/unit/support/check.cpp")],
                         "programs": [
                             { "name": "textkit/unit/blank", "file": file("tests/unit/blank.cpp") },
                             { "name": "textkit/unit/trim", "file": file("tests/unit/trim.cpp") },
@@ -98,6 +99,7 @@ fn examples_testing_gives_its_targets_tests_labels_and_lines() {
                         "lib": null,
                         "labels": ["integration", "slow"],
                         "line": 40,
+                        "sources": [file("tests/api/api_test.cpp")],
                         "programs": [
                             { "name": "api", "file": file("tests/api/api_test.cpp") },
                         ],

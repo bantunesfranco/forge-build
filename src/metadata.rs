@@ -83,6 +83,9 @@ struct TestTable {
     lib: Option<String>,
     labels: Vec<String>,
     line: Option<usize>,
+    /// The files that every program of the table is built from, which a path
+    /// word of `forge test` picks them all by.
+    sources: Vec<String>,
     programs: Vec<Program>,
 }
 
@@ -256,6 +259,12 @@ fn tests(manifest: &Manifest, project: &Project) -> Vec<TestTable> {
             lib: test.lib.clone(),
             labels: test.labels.clone(),
             line: manifest.locations.table(&test.origin),
+            sources: test
+                .unit
+                .sources
+                .iter()
+                .map(|source| compdb::absolute(&project.root, source))
+                .collect(),
             programs: test
                 .programs
                 .iter()
