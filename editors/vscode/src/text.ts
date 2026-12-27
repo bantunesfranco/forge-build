@@ -18,5 +18,7 @@ export function crlf(text: string): string {
 
 /** For a label, which is one line. */
 export function oneLine(text: string): string {
-  return text.replace(/\s*[\r\n]+\s*/g, ' ');
+  // Each run of white space is looked at once. A pattern that asks for a line
+  // break among them takes far too long over many spaces without one.
+  return text.replace(/\s+/g, (space) => (/[\r\n]/.test(space) ? ' ' : space));
 }
