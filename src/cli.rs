@@ -31,7 +31,7 @@ use crate::{
     platform::host_os_arch,
     project::{BuildTargetKind, Project},
     run_log::RunLog,
-    test_runner::{RunOptions, Summary, TEST_LOG, run_tests_logged, runs_for},
+    test_runner::{ReportFormat, RunOptions, Summary, TEST_LOG, run_tests_logged, runs_for},
     test_select::{self, Selected},
 };
 
@@ -135,6 +135,10 @@ enum Commands {
         /// Stop as on Ctrl-C once stdin is closed.
         #[arg(long, hide = true)]
         interrupt_on_stdin_close: bool,
+        /// How to report the run on stdout; `json` is one event per line, for
+        /// editors, and cannot be used with `--list`.
+        #[arg(long, value_enum, value_name = "FORMAT", default_value_t)]
+        message_format: ReportFormat,
         /// Arguments for every program, after `--`.
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
@@ -615,6 +619,7 @@ fn run_reporting_to(
             list,
             jobs,
             verbose,
+            message_format,
             args: program_args,
             ..
         }) => {
@@ -625,6 +630,7 @@ fn run_reporting_to(
                 list,
                 jobs: jobs.map_or_else(|| BuildOptions::default().jobs, |j| j.get()),
                 verbose,
+                format: message_format,
                 args: program_args,
             };
             return test_project(&mut project, request, printed, exec, report);
@@ -794,6 +800,7 @@ struct TestRequest {
     list: bool,
     jobs: usize,
     verbose: bool,
+    format: ReportFormat,
     args: Vec<String>,
 }
 
@@ -808,6 +815,12 @@ fn test_project(
     exec: &(dyn Executor + Sync),
     report: &mut dyn Write,
 ) -> Result<i32, Box<dyn Error>> {
+    // Said before anything is selected or built.
+    if request.list && request.format == ReportFormat::Json {
+        return Err("`--message-format json` cannot be used with `--list`; \
+             `forge metadata` lists the tests as JSON"
+            .into());
+    }
     let root = std::path::absolute(&project.root).unwrap_or_else(|_| project.root.clone());
     let names: Vec<String> = {
         let selected = test_select::select(
@@ -877,6 +890,7 @@ fn build_and_run_tests(
         jobs: request.jobs,
         verbose: request.verbose,
         extra_args: request.args,
+        format: request.format,
     };
     let summary = run_tests_logged(runs, &run_opts, report, log, &project.interrupt);
     let _ = report.flush();
@@ -1503,8 +1517,27 @@ cxx = \"my-c++\"
     #[test]
     fn test_takes_words_filters_and_the_programs_arguments() {
         let a = cli(&[
-            "test", "engine", "./tests", "-l", "unit", "--label", "fast", "--skip", "slow",
-            "--skip", "x", "--list", "-j", "3", "-v", "--", "a", "--flag", "-l",
+            "test",
+            "engine",
+            "./tests",
+            "-l",
+            "unit",
+            "--label",
+            "fast",
+            "--skip",
+            "slow",
+            "--skip",
+            "x",
+            "--list",
+            "-j",
+            "3",
+            "-v",
+            "--message-format",
+            "json",
+            "--",
+            "a",
+            "--flag",
+            "-l",
         ]);
         let Some(Commands::Test {
             words,
@@ -1513,12 +1546,14 @@ cxx = \"my-c++\"
             list,
             jobs,
             verbose,
+            message_format,
             args,
             ..
         }) = a.command
         else {
             panic!("expected test");
         };
+        assert_eq!(message_format, ReportFormat::Json);
         assert_eq!(words, ["engine", "./tests"]);
         assert_eq!(label, ["unit", "fast"]);
         assert_eq!(skip, ["slow", "x"]);
@@ -1531,12 +1566,14 @@ cxx = \"my-c++\"
             label,
             skip,
             list,
+            message_format,
             args,
             ..
         }) = cli(&["test"]).command
         else {
             panic!("expected test");
         };
+        assert_eq!(message_format, ReportFormat::Text);
         assert!(words.is_empty() && label.is_empty() && skip.is_empty() && args.is_empty());
         assert!(!list);
 

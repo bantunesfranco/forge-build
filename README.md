@@ -88,7 +88,7 @@ variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries
 | Command | What it does |
 | --- | --- |
 | `forge build [NAME] [-j N] [-v] [--refresh-deps]` | Build all libraries and bins, or the named target and its dependency closure. Test programs are built only when named. `-v` prints each command and why it runs. |
-| `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [--refresh-deps] [-- ARGS...]` | Build the selected test programs and run them in parallel. See Tests below. |
+| `forge test [WORD...] [-l LABEL]... [--skip WORD]... [--list] [-j N] [-v] [--refresh-deps] [--message-format text\|json] [-- ARGS...]` | Build the selected test programs and run them in parallel. See Tests below. |
 | `forge run [NAME] [-j N] [-v] [--refresh-deps] [-- ARGS...]` | Build the bin (and its dependency closure, like `forge build NAME`), then run it. Without a name, the manifest's only bin; with several bins you must name one. Arguments after `--` go to the program unchanged. It runs in the directory you started `forge` from, with your environment and standard streams. On Unix `forge` becomes the program, so the exit status is the program's own, death by a signal included (a shell shows 128 plus the signal number); on Windows `forge` waits for it and exits with its exit code. A `Running <path>` line and the build progress (`Compiling ...`, `Build is up to date`) go to stderr, so stdout holds only the program's output. If the build fails the program is not run. With `--target` for another platform it builds but refuses to run. |
 | `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-j N] [-v] [--refresh-deps]` | Build the libraries and bins (or the named ones) in the `release` profile and copy them, their public headers and a `pkg-config` file per library to a prefix. See Installing below. |
 | `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. A new project also gets `tests/smoke.cpp` (or `.c`), a test with plain asserts, and a `[test.smoke]` table for it; for existing sources it does so only when there is no `tests/` directory and the generated globs would not match the file. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
@@ -336,6 +336,22 @@ running. A program that runs past its `timeout` fails (`FAIL scenes (timed out a
 2m)`), and it is killed with every process it started. Programs run in the manifest
 directory. `--target` must be the host's platform, except with `--list`. At most 256
 programs run at once, whatever `-j` says.
+
+For editors, `--message-format json` puts one JSON object per line on stdout instead
+of the report (the default is `text`), each as soon as it happens:
+
+```json
+{"event":"started","name":"textkit/unit/trim"}
+{"event":"finished","name":"textkit/unit/trim","result":"failed","reason":"exit 1","duration_ms":12,"output":"..."}
+{"event":"summary","passed":2,"failed":1,"not_run":0}
+```
+
+`result` is `passed` or `failed`, `reason` is `null` for a program that passed, and
+`output` is its stdout, then its stderr, with or without `-v`. A program that Ctrl-C
+stops, or keeps from starting, has no `finished` event; `not_run` counts those. Build
+progress and errors stay on stderr, and if the selection or the build fails there are
+no events. The exit codes are the same. It cannot be used with `--list`: `forge
+metadata` lists the tests.
 
 ### Installing
 

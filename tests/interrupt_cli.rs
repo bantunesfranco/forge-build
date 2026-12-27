@@ -10,9 +10,10 @@ use std::{
     collections::BTreeSet,
     ffi::OsStr,
     fs,
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -774,6 +775,37 @@ fn closing_stdin_kills_a_running_test() {
         "{out:?}"
     );
     assert!(!f.root.join("released-test").exists());
+}
+
+/// What an editor runs: each event can be read while the run goes on.
+#[test]
+fn a_json_test_run_says_what_started_while_it_runs() {
+    let Some((f, _tools)) = project(&[("a.c", ""), ("t.c", "")]) else {
+        return;
+    };
+    f.write(
+        "project.toml",
+        "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\n[test.hang]\nsources = [\"t.c\"]\n",
+    );
+    let mut forge = Forge::watching_stdin(&f, &["test", "--message-format", "json"]);
+    let stdout = forge.child.as_mut().unwrap().stdout.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let _ = sender.send(line.unwrap());
+        }
+    });
+    // the test runs until it is released or killed
+    let line = lines.recv_timeout(PATIENCE).expect("no event");
+    assert_eq!(line, r#"{"event":"started","name":"hang"}"#);
+    forge.close_stdin();
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(130), "{out:?}");
+    assert_eq!(
+        lines.iter().collect::<Vec<_>>(),
+        [r#"{"event":"summary","passed":0,"failed":0,"not_run":1}"#]
+    );
 }
 
 #[test]

@@ -1,9 +1,9 @@
 //! Running built test programs (`forge test` design, "Running"): up to `jobs`
-//! at a time, each in the manifest directory, output captured and printed in
-//! one piece when the program finishes. A timeout kills the program and
-//! everything it started: on Unix its process group, on Windows a job object
-//! the program is put in before it runs. Ctrl-C kills every running program the
-//! same way, and no further one starts.
+//! at a time, each in the manifest directory, output captured and reported in
+//! one piece when the program finishes, as text or as JSON events. A timeout
+//! kills the program and everything it started: on Unix its process group, on
+//! Windows a job object the program is put in before it runs. Ctrl-C kills every
+//! running program the same way, and no further one starts.
 
 use std::{
     io::{Read, Write},
@@ -17,6 +17,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+use serde::Serialize;
 
 use crate::{
     interrupt::{self, Interrupt, ended_by_ctrl_c},
@@ -50,6 +52,16 @@ pub struct TestRun {
     pub timeout: Option<Duration>,
 }
 
+/// What `forge test` writes to stdout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReportFormat {
+    /// A line per program as it finishes, then the totals.
+    #[default]
+    Text,
+    /// One JSON object per line, as things happen, for editors.
+    Json,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     /// At most this many programs at a time: at least 1, and no more than
@@ -59,6 +71,8 @@ pub struct RunOptions {
     pub verbose: bool,
     /// The `ARGS` after `--`, appended to every program's own `args`.
     pub extra_args: Vec<String>,
+    /// What goes to `out`; the run log is text in both.
+    pub format: ReportFormat,
 }
 
 impl Default for RunOptions {
@@ -68,6 +82,7 @@ impl Default for RunOptions {
             jobs: thread::available_parallelism().map_or(1, |n| n.get()),
             verbose: false,
             extra_args: Vec::new(),
+            format: ReportFormat::Text,
         }
     }
 }
@@ -126,22 +141,22 @@ pub fn runs_for(project: &Project, programs: &[String]) -> Result<Vec<TestRun>, 
         .collect()
 }
 
-/// Runs the programs and prints the report to `out`: a line per program as it
-/// finishes, then the totals.
+/// Runs the programs and writes the report to `out`, as `opts.format` says. In
+/// text: a line per program as it finishes, then the totals.
 pub fn run_tests(runs: Vec<TestRun>, opts: &RunOptions, out: &mut dyn Write) -> Summary {
     let interrupt = Interrupt::new(); // never set
     run_tests_logged(runs, opts, out, &RunLog::disabled(), &interrupt)
 }
 
-/// Like [`run_tests`], and writes the same report to the run log's
-/// `test.log`, with the output of the programs that passed too, and a `test`
-/// row per program to its `timings.tsv`.
+/// Like [`run_tests`], and writes the text report, whatever the format, to the
+/// run log's `test.log`, with the output of the programs that passed too, and a
+/// `test` row per program to its `timings.tsv`.
 ///
 /// Once `interrupt` is set no program starts, and the running ones are killed
 /// with all they started. A program that passes all the same is reported as
 /// passed. One that was killed, or that fails from then on, is neither passed
-/// nor failed: nothing of it is printed, but `test.log` keeps its output. A
-/// program that had failed by then stays failed.
+/// nor failed: nothing of it is printed (in JSON, it gets no `finished`), but
+/// `test.log` keeps its output. A program that had failed by then stays failed.
 pub fn run_tests_logged(
     runs: Vec<TestRun>,
     opts: &RunOptions,
@@ -160,7 +175,11 @@ pub fn run_tests_logged(
                 let (run, tx, index) = (&runs[next], tx.clone(), next);
                 started_ms[index] = log.elapsed_ms();
                 scope.spawn(move || {
-                    let _ = tx.send((index, execute(run, &opts.extra_args, interrupt)));
+                    let started = || {
+                        let _ = tx.send((index, News::Started));
+                    };
+                    let finished = execute(run, &opts.extra_args, interrupt, started);
+                    let _ = tx.send((index, News::Finished(finished)));
                 });
                 next += 1;
                 running += 1;
@@ -168,12 +187,21 @@ pub fn run_tests_logged(
             if running == 0 {
                 break;
             }
-            let (index, finished) = rx.recv().expect("a test worker panicked");
-            running -= 1;
+            let (index, news) = rx.recv().expect("a test worker panicked");
             let name = &runs[index].name;
+            let finished = match news {
+                News::Started => {
+                    if opts.format == ReportFormat::Json {
+                        emit(out, &Event::Started { name });
+                    }
+                    continue;
+                }
+                News::Finished(finished) => finished,
+            };
+            running -= 1;
             log.timing(TimingRow {
                 start_ms: started_ms[index],
-                duration_ms: u64::try_from(finished.elapsed.as_millis()).unwrap_or(u64::MAX),
+                duration_ms: millis(finished.elapsed),
                 kind: TimingKind::Test,
                 name: name.clone(),
                 result: match finished.ending {
@@ -183,15 +211,27 @@ pub fn run_tests_logged(
                 },
             });
             log.append_file(TEST_LOG, &program_report(name, &finished, true));
-            report(name, finished, opts.verbose, &mut summary, out);
+            report(name, finished, opts, &mut summary, out);
         }
     });
     summary.interrupted = interrupt
         .is_set()
         .then(|| runs.len() - summary.passed.len() - summary.failed.len());
     let totals = totals_report(&summary);
-    let _ = out.write_all(totals.as_bytes());
-    let _ = out.flush();
+    match opts.format {
+        ReportFormat::Text => {
+            let _ = out.write_all(totals.as_bytes());
+            let _ = out.flush();
+        }
+        ReportFormat::Json => emit(
+            out,
+            &Event::Summary {
+                passed: summary.passed.len(),
+                failed: summary.failed.len(),
+                not_run: summary.interrupted.unwrap_or(0),
+            },
+        ),
+    }
     log.append_file(TEST_LOG, &totals);
     summary
 }
@@ -218,6 +258,49 @@ struct Finished {
     stderr: Vec<u8>,
 }
 
+/// What the thread of a program tells the scheduler.
+enum News {
+    /// The program is about to run.
+    Started,
+    Finished(Finished),
+}
+
+/// A line of the JSON report.
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+enum Event<'a> {
+    Started {
+        name: &'a str,
+    },
+    Finished {
+        name: &'a str,
+        /// `passed` or `failed`.
+        result: &'static str,
+        reason: Option<&'a str>,
+        duration_ms: u64,
+        /// Stdout, then stderr.
+        output: String,
+    },
+    Summary {
+        passed: usize,
+        failed: usize,
+        not_run: usize,
+    },
+}
+
+/// Writes the event as one line, and sends it on at once.
+fn emit(out: &mut dyn Write, event: &Event) {
+    let mut line = serde_json::to_string(event).expect("an event is strings and numbers");
+    line.push('\n');
+    // As for the text: a closed pipe must not stop the run or panic.
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
+}
+
+fn millis(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The line of a program, followed by its output if `with_output`.
 fn program_report(name: &str, finished: &Finished, with_output: bool) -> String {
     let mut buf = Vec::new();
@@ -233,27 +316,45 @@ fn program_report(name: &str, finished: &Finished, with_output: bool) -> String 
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Writes what the program came to, and counts it.
 fn report(
     name: &str,
     finished: Finished,
-    verbose: bool,
+    opts: &RunOptions,
     summary: &mut Summary,
     out: &mut dyn Write,
 ) {
-    let shown = match finished.ending {
-        Ending::Passed => verbose,
-        Ending::Failed(_) => true,
+    let (result, reason) = match &finished.ending {
+        Ending::Passed => ("passed", None),
+        Ending::Failed(why) => ("failed", Some(why.as_str())),
         // It has no result, and what it printed on the way down is noise.
         Ending::Interrupted => return,
     };
-    // Write errors (a closed pipe) must not stop the run or panic.
-    let _ = out.write_all(program_report(name, &finished, shown).as_bytes());
+    match opts.format {
+        ReportFormat::Text => {
+            let shown = opts.verbose || reason.is_some();
+            // Write errors (a closed pipe) must not stop the run or panic.
+            let _ = out.write_all(program_report(name, &finished, shown).as_bytes());
+            let _ = out.flush();
+        }
+        ReportFormat::Json => emit(
+            out,
+            &Event::Finished {
+                name,
+                result,
+                reason,
+                duration_ms: millis(finished.elapsed),
+                output: [&finished.stdout, &finished.stderr]
+                    .map(|bytes| String::from_utf8_lossy(bytes))
+                    .concat(),
+            },
+        ),
+    }
     match finished.ending {
         Ending::Passed => summary.passed.push(name.to_string()),
         Ending::Failed(why) => summary.failed.push((name.to_string(), why)),
         Ending::Interrupted => {}
     }
-    let _ = out.flush();
 }
 
 fn write_captured(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
@@ -366,9 +467,15 @@ fn ending_of(waited: Waited, timeout: Option<Duration>, interrupt: &Interrupt) -
 }
 
 /// Starts the program, waits for it (and for its timeout), and collects its
-/// output.
-fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finished {
-    let started = Instant::now();
+/// output. `started` is called once it is certain that the program is to be
+/// started, before it is.
+fn execute(
+    run: &TestRun,
+    extra_args: &[String],
+    interrupt: &Interrupt,
+    started: impl FnOnce(),
+) -> Finished {
+    let began = Instant::now();
     let mut cmd = Command::new(&run.program);
     cmd.args(&run.args)
         .args(extra_args)
@@ -388,6 +495,7 @@ fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finis
             stderr: Vec::new(),
         };
     }
+    started();
     // Started in its own process group (Unix) or job object (Windows), so a
     // timeout or Ctrl-C can kill everything it started.
     let (mut child, tree) = match process_tree::spawn(&mut cmd) {
@@ -395,7 +503,7 @@ fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finis
         Err(e) => {
             return Finished {
                 ending: failure(format!("could not start: {e}"), interrupt.is_set()),
-                elapsed: started.elapsed(),
+                elapsed: began.elapsed(),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             };
@@ -410,7 +518,7 @@ fn execute(run: &TestRun, extra_args: &[String], interrupt: &Interrupt) -> Finis
 
     let waited = wait(&mut child, &tree, run.timeout, interrupt);
     drop(group);
-    let elapsed = started.elapsed();
+    let elapsed = began.elapsed();
     let ending = ending_of(waited, run.timeout, interrupt);
 
     let deadline = Instant::now() + PIPE_GRACE;
@@ -848,7 +956,8 @@ mod tests {
         };
         let interrupt = Interrupt::new();
         interrupt.set();
-        let finished = execute(&run, &[], &interrupt);
+        let never = || panic!("it was said to have started");
+        let finished = execute(&run, &[], &interrupt, never);
         assert!(matches!(finished.ending, Ending::Interrupted));
         // A program that was started and killed has taken some time.
         assert_eq!(finished.elapsed, Duration::ZERO);
@@ -889,7 +998,7 @@ mod tests {
                     (pid, registered)
                 })
             };
-            execute(&run, &[], &interrupt);
+            execute(&run, &[], &interrupt, || {});
             let (pid, registered) = watcher.join().unwrap();
             assert!(registered, "{then}: not registered while running");
             assert!(!registered_groups().contains(&pid), "{then}: left behind");

@@ -10,14 +10,16 @@ use std::{
 use common::{Fixture, VersionStub};
 use forge_build::{
     interrupt::Interrupt,
-    test_runner::{RunOptions, Summary, TestRun, run_tests, runs_for},
+    test_runner::{ReportFormat, RunOptions, Summary, TestRun, run_tests, runs_for},
 };
+use serde_json::{Value, json};
 
 fn opts(jobs: usize) -> RunOptions {
     RunOptions {
         jobs,
         verbose: false,
         extra_args: Vec::new(),
+        format: ReportFormat::Text,
     }
 }
 
@@ -430,6 +432,214 @@ fn the_summary_names_every_failed_program() {
     assert!(tail.contains("two") && tail.contains("three"), "{tail}");
 }
 
+#[test]
+fn the_text_report_is_these_bytes() {
+    let d = dir();
+    std::fs::write(d.path().join("out"), "to-out").unwrap();
+    std::fs::write(d.path().join("err"), "to-err").unwrap();
+    let script = if cfg!(windows) {
+        "type err>&2& type out& exit 1"
+    } else {
+        "cat err >&2; cat out; exit 1"
+    };
+    let (_, out) = run(vec![shell("bad", script, d.path())], &opts(1));
+    assert_eq!(
+        out,
+        "FAIL bad (exit 1)\nto-out\nto-err\n\n0 passed, 1 failed\nFailed:\n  bad\n"
+    );
+}
+
+// ----------------------------------------------------- --message-format json
+
+fn as_json(jobs: usize) -> RunOptions {
+    RunOptions {
+        format: ReportFormat::Json,
+        ..opts(jobs)
+    }
+}
+
+/// The events of a JSON report: one object on each line.
+fn events(out: &str) -> Vec<Value> {
+    assert!(out.ends_with('\n'), "{out}");
+    out.lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+/// Takes `duration_ms`, which differs from run to run, out of a `finished`
+/// event; it must be a whole number.
+fn take_duration(event: &mut Value) {
+    let duration = event.as_object_mut().unwrap().remove("duration_ms");
+    assert!(duration.is_some_and(|d| d.is_u64()), "{event}");
+}
+
+mod json_report {
+    use super::*;
+    use std::io::{self, Write};
+
+    #[test]
+    fn every_program_has_a_started_and_a_finished_event() {
+        let d = dir();
+        let runs = vec![
+            shell("good", "echo hello", d.path()),
+            shell("bad", "exit 3", d.path()),
+        ];
+        let (s, out) = run(runs, &as_json(1));
+        assert_eq!(s.passed, ["good"]);
+        let mut all = events(&out);
+        take_duration(&mut all[1]);
+        take_duration(&mut all[3]);
+        let hello = if cfg!(windows) {
+            "hello\r\n"
+        } else {
+            "hello\n"
+        };
+        assert_eq!(
+            all,
+            [
+                json!({"event": "started", "name": "good"}),
+                // the output of a passed program is there without `--verbose`
+                json!({"event": "finished", "name": "good", "result": "passed",
+                       "reason": null, "output": hello}),
+                json!({"event": "started", "name": "bad"}),
+                json!({"event": "finished", "name": "bad", "result": "failed",
+                       "reason": "exit 3", "output": ""}),
+                json!({"event": "summary", "passed": 1, "failed": 1, "not_run": 0}),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_a_program_prints_stays_inside_its_event() {
+        let d = dir();
+        // newlines, a line that looks like an event and bytes that are not UTF-8
+        std::fs::write(
+            d.path().join("out"),
+            b"{\"event\":\"summary\"}\r\n\xff\xfe\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("err"), "to-err").unwrap();
+        // stderr is written first, and still comes after stdout
+        let script = if cfg!(windows) {
+            "type err>&2& type out"
+        } else {
+            "cat err >&2; cat out"
+        };
+        let (_, out) = run(vec![shell("noisy", script, d.path())], &as_json(1));
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert_eq!(
+            events(&out)[1]["output"],
+            "{\"event\":\"summary\"}\r\n\u{fffd}\u{fffd}\nto-err"
+        );
+    }
+
+    #[test]
+    fn a_timeout_and_a_program_that_cannot_start_are_failed_events() {
+        let d = dir();
+        let script = if cfg!(windows) {
+            "ping -n 31 127.0.0.1 >nul"
+        } else {
+            "sleep 30.139"
+        };
+        let mut slow = shell("slow", script, d.path());
+        slow.timeout = Some(Duration::from_secs(1));
+        let ghost = TestRun {
+            name: "ghost".into(),
+            program: d.path().join("no-such-program"),
+            cwd: d.path().to_path_buf(),
+            args: Vec::new(),
+            timeout: None,
+        };
+        let (_, out) = run(vec![slow, ghost], &as_json(1));
+        let all = events(&out);
+        assert_eq!(all[1]["result"], "failed");
+        assert_eq!(all[1]["reason"], "timed out after 1s");
+        assert!(all[1]["duration_ms"].as_u64() >= Some(1000), "{out}");
+        assert_eq!(all[2], json!({"event": "started", "name": "ghost"}));
+        assert_eq!(all[3]["result"], "failed");
+        let why = all[3]["reason"].as_str().unwrap();
+        assert!(why.starts_with("could not start: "), "{why}");
+    }
+
+    /// Keeps apart what each flush hands on, and makes the file `go` in `dir`
+    /// once a `started` event has been flushed.
+    struct Reader {
+        dir: PathBuf,
+        unflushed: Vec<u8>,
+        flushed: Vec<String>,
+    }
+
+    impl Write for Reader {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.unflushed.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if !self.unflushed.is_empty() {
+                let chunk = String::from_utf8(std::mem::take(&mut self.unflushed)).unwrap();
+                if chunk.contains(r#""event":"started""#) {
+                    std::fs::write(self.dir.join("go"), "")?;
+                }
+                self.flushed.push(chunk);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn each_event_is_one_flushed_line_sent_while_the_run_goes_on() {
+        let d = dir();
+        // The program ends only once its `started` event has reached the reader.
+        let script = if cfg!(windows) {
+            let wait = ":again\r\nif exist go exit 0\r\nping -n 2 127.0.0.1 >nul\r\ngoto again\r\n";
+            std::fs::write(d.path().join("wait.bat"), wait).unwrap();
+            ".\\wait.bat"
+        } else {
+            "while [ ! -e go ]; do sleep 0.05; done"
+        };
+        let mut waits = shell("waits", script, d.path());
+        // ends the run, should the event be held back
+        waits.timeout = Some(Duration::from_secs(60));
+        let mut out = Reader {
+            dir: d.path().to_path_buf(),
+            unflushed: Vec::new(),
+            flushed: Vec::new(),
+        };
+        let s = run_tests(vec![waits], &as_json(1), &mut out);
+        assert_eq!(s.passed, ["waits"], "{:?}", out.flushed);
+        assert!(out.unflushed.is_empty());
+        assert_eq!(out.flushed.len(), 3, "{:?}", out.flushed);
+        for chunk in &out.flushed {
+            assert_eq!(chunk.find('\n'), Some(chunk.len() - 1), "{chunk:?}");
+        }
+    }
+
+    /// A stdout that nobody reads any more.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn a_closed_stdout_does_not_stop_the_run() {
+        let d = dir();
+        let runs = vec![
+            shell("a", "exit 0", d.path()),
+            shell("b", "exit 0", d.path()),
+        ];
+        let s = run_tests(runs, &as_json(1), &mut Closed);
+        assert_eq!(s.passed, ["a", "b"]);
+    }
+}
+
 // -------------------------------------------------------------- from a project
 
 const MANIFEST: &str = r#"[workspace]
@@ -557,6 +767,22 @@ mod run_log {
                 .collect::<Vec<_>>()
         };
         assert_eq!(strip(&plain), strip(&with_log));
+    }
+
+    #[test]
+    fn a_json_run_logs_the_same_text() {
+        let (d, logs) = (dir(), dir());
+        let runs = vec![shell("good", "echo hello", d.path())];
+        let (_, terminal, log) = logged(logs.path(), runs, &as_json(1));
+        assert!(!terminal.contains("PASS"), "{terminal}");
+
+        let text = read(&log, "test.log");
+        assert!(text.contains("PASS good ("), "{text}");
+        assert!(
+            text.ends_with("s)\nhello\n\n1 passed, 0 failed\n"),
+            "{text}"
+        );
+        assert!(read(&log, "timings.tsv").contains("\tgood\tok"));
     }
 
     #[test]
@@ -807,6 +1033,40 @@ mod interrupted {
         assert!(!s.success());
         assert!(!d.path().join("a.started").exists());
         assert!(!d.path().join("b.started").exists());
+    }
+
+    #[test]
+    fn a_stopped_program_has_no_finished_event_and_is_counted_as_not_run() {
+        let d = dir();
+        let runs = vec![
+            shell("first", "exit 0", d.path()),
+            shell("slow", &hang("slow"), d.path()),
+            shell("never", &mark("never"), d.path()),
+        ];
+        let ran = press_after(d.path(), runs, &as_json(1), &RunLog::disabled(), &["slow"]);
+        let mut all = events(&ran.out);
+        take_duration(&mut all[1]);
+        assert_eq!(
+            all,
+            [
+                json!({"event": "started", "name": "first"}),
+                json!({"event": "finished", "name": "first", "result": "passed",
+                       "reason": null, "output": ""}),
+                json!({"event": "started", "name": "slow"}),
+                json!({"event": "summary", "passed": 1, "failed": 0, "not_run": 2}),
+            ]
+        );
+
+        // and pressed before anything started, there is only the summary
+        let interrupt = Interrupt::new();
+        interrupt.set();
+        let runs = vec![shell("a", "exit 0", d.path())];
+        let mut out = Vec::new();
+        run_tests_logged(runs, &as_json(1), &mut out, &RunLog::disabled(), &interrupt);
+        assert_eq!(
+            events(&String::from_utf8(out).unwrap()),
+            [json!({"event": "summary", "passed": 0, "failed": 0, "not_run": 1})]
+        );
     }
 
     #[test]
