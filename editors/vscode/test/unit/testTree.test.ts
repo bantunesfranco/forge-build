@@ -19,6 +19,7 @@ function table(
     lib,
     labels: [],
     line: null,
+    sources: [],
     programs:
       files === null
         ? [{ name, file: `/w/a/tests/${name}.cpp` }]

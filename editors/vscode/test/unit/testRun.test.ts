@@ -32,18 +32,29 @@ import {
 const ROOT = path.resolve('/work/app');
 const MANIFEST = path.join(ROOT, 'project.toml');
 
-/** A table of the programs made of these files; without `programs`, of one. */
-function table(name: string, files: string[] | null, labels: string[] = []): TestTable {
-  const file = (stem: string) => path.join(ROOT, 'tests', `${stem}.c`);
+const source = (stem: string) => path.join(ROOT, 'tests', `${stem}.c`);
+
+/**
+ * A table of the programs made of these files, each also of `shared`; without
+ * `programs`, of one.
+ */
+function table(
+  name: string,
+  files: string[] | null,
+  labels: string[] = [],
+  shared: string[] = [],
+): TestTable {
+  const only = name.replace('/', '_');
   return {
     table: name,
     lib: name.includes('/') ? name.split('/')[0] : null,
     labels,
     line: null,
+    sources: (files === null ? [only, ...shared] : shared).map(source),
     programs:
       files === null
-        ? [{ name, file: file(name.replace('/', '_')) }]
-        : files.map((stem) => ({ name: `${name}/${stem}`, file: file(stem) })),
+        ? [{ name, file: source(only) }]
+        : files.map((stem) => ({ name: `${name}/${stem}`, file: source(stem) })),
   };
 }
 
@@ -116,7 +127,12 @@ describe('selecting tests', () => {
       table('files', ['a:b', 'c']),
     ];
     const file = (name: string) => `.${path.sep}${path.join('tests', name)}`;
-    assert.deepEqual(words([program('engine/unit/trim')], [], tables), [file('trim.c')]);
+    // A file of the same name is also `gui`'s program.
+    assert.deepEqual(words([program('engine/unit/trim')], [], tables), [
+      file('trim.c'),
+      '--skip',
+      'gui',
+    ]);
     assert.deepEqual(words([program('api')], [], tables), [file('api.c')]);
     assert.deepEqual(words([program('files/a:b')], [], tables), [file('a:b.c')]);
     // The label is right where all that it picks is asked for.
@@ -139,21 +155,71 @@ describe('selecting tests', () => {
     }
   });
 
-  it('asks for more rather than for a command line that is too long', () => {
-    const many = table(
+  it('skips what comes along with a word', () => {
+    // Two tables of one source, and a label that is the name of the first.
+    const [one, two] = [table('one', null), table('two', null, ['one'])];
+    one.programs[0].file = two.programs[0].file = source('shared');
+    one.sources = two.sources = [source('shared')];
+    assert.deepEqual(words([program('one')], [], [one, two]), ['one', '--skip', 'two']);
+  });
+
+  it('knows that a path also picks what shares the file', () => {
+    // `u` is built from `x.c` too, and `t/x` is also a label.
+    const tables = [
+      table('t', ['x', 'y']),
+      table('u', null, [], ['x']),
+      table('odd', null, ['t/x']),
+    ];
+    assert.deepEqual(words([program('t/x')], [], tables), [
+      `.${path.sep}${path.join('tests', 'x.c')}`,
+      '--skip',
+      'u',
+    ]);
+  });
+
+  it('runs what no word or skip can tell apart from what is asked for', () => {
+    const tables = [table('one', null, ['two']), table('two', null, ['one'])];
+    for (const one of tables) {
+      one.programs[0].file = source('shared');
+      one.sources = [source('shared')];
+    }
+    assert.deepEqual(words([program('one')], [], tables), ['one']);
+  });
+
+  const many = (count: number) =>
+    table(
       'many',
-      Array.from({ length: 3000 }, (_, i) => `program_${i}`),
+      Array.from({ length: count }, (_, i) => `program_${i}`),
     );
-    const tables = [many, table('api', null), table('other', null)];
+  const long = Array.from({ length: 3000 }, (_, i) =>
+    table(`table_number_${i}`, [`a_${i}`, `b_${i}`]),
+  );
+
+  it('says by what to skip what is too long to name', () => {
     // All but one of them, one by one, is too long for Windows.
+    const tables = [many(3000), table('api', null), table('other', null)];
     assert.deepEqual(words(undefined, [program('many/program_0'), program('other')], tables), [
       'many',
       'api',
+      '--skip',
+      'many/program_0',
     ]);
-    const long = Array.from({ length: 3000 }, (_, i) =>
-      table(`table_number_${i}`, ['a', 'b']),
-    );
-    assert.deepEqual(words(undefined, [program('table_number_0/a')], long), []);
+    assert.deepEqual(words(undefined, [program('table_number_0/a_0')], long), [
+      '--skip',
+      'table_number_0/a_0',
+    ]);
+  });
+
+  it('asks for more rather than for a command line that is too long', () => {
+    // Every other program: neither those nor the others can be listed.
+    const every = (tables: TestTable[]) =>
+      tables
+        .flatMap((one) => one.programs)
+        .filter((_, i) => i % 2 === 1)
+        .map(({ name }) => program(name));
+    const tables = [many(6000), table('api', null)];
+    assert.deepEqual(words(undefined, every(tables), tables), ['many', 'api']);
+    assert.deepEqual(words(undefined, every(long), long), []);
   });
 });
 
@@ -339,10 +405,11 @@ describe('a test run', () => {
     assert.match(seen.messages[TRIM], /unknown result "skipped"/);
   });
 
-  it('shows the results of tests that were not asked for', async () => {
-    const made = forge(0, [started('api'), passed('api'), passed(TRIM)]);
+  it('only says of a test that was not asked for that it ran too', async () => {
+    const made = forge(1, [started('api'), failed('api', 'exit 1'), passed(TRIM)]);
     const seen = await run(request([program(TRIM)]), made);
-    assert.deepEqual(seen.results(), ['started api', 'passed api 7', `passed ${TRIM} 7`]);
+    assert.deepEqual(seen.results(), [`passed ${TRIM} 7`]);
+    assert.deepEqual(seen.output, [[undefined, 'api ran too, not asked for: failed\r\n']]);
   });
 
   it('errors the asked tests of a failed build, and gives its errors', async () => {
@@ -457,6 +524,43 @@ describe('a test run', () => {
       return file;
     }
 
+    /** Has forge list what `testWords` says, for every set of these programs. */
+    async function picksExactly(
+      manifest: string,
+      cwd: string,
+      root: string,
+      tables: readonly TestTable[],
+      names: readonly string[],
+    ): Promise<void> {
+      /** What forge would run for these words. */
+      async function list(args: string[]): Promise<string[]> {
+        let stdout = '';
+        let stderr = '';
+        const { code } = await runForge(['-m', manifest, 'test', '--list', ...args], {
+          cwd,
+          onStdout: (text) => (stdout += text),
+          onStderr: (text) => (stderr += text),
+        });
+        assert.equal(code, 0, `${args.join(' ')}: ${stderr}`);
+        return stdout
+          .trim()
+          .split('\n')
+          .map((line) => line.split('  table=')[0]);
+      }
+
+      const sets = Array.from({ length: 2 ** names.length - 1 }, (_, i) =>
+        names.filter((_, bit) => ((i + 1) >> bit) & 1),
+      );
+      for (let from = 0; from < sets.length; from += 32) {
+        await Promise.all(
+          sets.slice(from, from + 32).map(async (wanted) => {
+            const picked = await list(testWords(tables, root, wanted));
+            assert.deepEqual(picked.sort(), [...wanted].sort(), wanted.join(' '));
+          }),
+        );
+      }
+    }
+
     it('names what forge picks, for every set of tests', async () => {
       const root = path.join(dir, 'app');
       const manifest = write(
@@ -487,33 +591,32 @@ describe('a test run', () => {
       const names = selectedPrograms(tests, undefined, []);
       assert.equal(names.length, 9 + colon.length);
 
-      /** What forge would run for these words. */
-      async function list(args: string[]): Promise<string[]> {
-        let stdout = '';
-        let stderr = '';
-        const { code } = await runForge(['-m', manifest, 'test', '--list', ...args], {
-          cwd: root,
-          onStdout: (text) => (stdout += text),
-          onStderr: (text) => (stderr += text),
-        });
-        assert.equal(code, 0, `${args.join(' ')}: ${stderr}`);
-        return stdout
-          .trim()
-          .split('\n')
-          .map((line) => line.split('  table=')[0]);
-      }
+      await picksExactly(manifest, root, result.metadata.root, tests, names);
+    });
 
-      const sets = Array.from({ length: 2 ** names.length - 1 }, (_, i) =>
-        names.filter((_, bit) => ((i + 1) >> bit) & 1),
+    it('names what forge picks where programs share files', async () => {
+      const root = path.join(dir, 'app');
+      const manifest = write(
+        path.join(root, 'project.toml'),
+        `[workspace]\nname = "app"\nversion = "0.1.0"\nc = "17"\n
+[test.two]\nprograms = ["two/*.c"]\nsources = ["common.c"]
+[test.whole]\nsources = ["two/x.c"]
+[test.one]\nsources = ["shared.c"]
+[test.other]\nsources = ["shared.c"]\nlabels = ["one"]
+[test.odd]\nsources = ["odd.c"]\nlabels = ["two/x"]\n`,
       );
-      for (let from = 0; from < sets.length; from += 32) {
-        await Promise.all(
-          sets.slice(from, from + 32).map(async (wanted) => {
-            const picked = await list(testWords(tests, result.metadata.root, wanted));
-            assert.deepEqual(picked.sort(), [...wanted].sort(), wanted.join(' '));
-          }),
-        );
+      // Forge reserves `:`, which Windows has no file names with.
+      const colon = process.platform === 'win32' ? [] : ['two/z:1.c'];
+      for (const file of ['common.c', 'shared.c', 'odd.c', 'two/x.c', 'two/y.c', ...colon]) {
+        write(path.join(root, file), 'int f(void) { return 0; }\n');
       }
+      const result = await readMetadata(manifest);
+      assert.ok('metadata' in result && result.metadata.project, JSON.stringify(result));
+      const { tests } = result.metadata.project;
+      const names = selectedPrograms(tests, undefined, []);
+      assert.equal(names.length, 6 + colon.length);
+
+      await picksExactly(manifest, root, result.metadata.root, tests, names);
     });
 
     /** Prints what could be taken for events, and is not all UTF-8. */

@@ -58,17 +58,65 @@ export function selectedPrograms(
   );
 }
 
+/** A word of `forge test`, and the programs it picks. */
+interface Word {
+  word: string;
+  runs: readonly string[];
+}
+
 /**
- * The programs that `forge test WORD` runs, as src/test_select.rs has it: a
- * word is a table, label or library, else a program's full name.
+ * The words there are for the project, as src/test_select.rs reads them: the
+ * name of a table, label or library, else a program's full name; and paths,
+ * each of which picks every program built from that file. `-l` adds nothing
+ * worth its while to these: what it alone could tell apart takes names that
+ * shadow each other over shared files.
  */
-function picks(tables: readonly TestTable[], word: string): string[] {
-  const named = tables.filter(
-    ({ table, lib, labels }) => table === word || lib === word || labels.includes(word),
-  );
-  const programs = (from: readonly TestTable[]) =>
-    from.flatMap((table) => table.programs.map(({ name }) => name));
-  return named.length > 0 ? programs(named) : programs(tables).filter((one) => one === word);
+function vocabulary(tables: readonly TestTable[], root: string) {
+  const named = new Map<string, Set<string>>();
+  const built = new Map<string, Set<string>>();
+  const note = (map: Map<string, Set<string>>, key: string, name: string) =>
+    map.get(key)?.add(name) ?? map.set(key, new Set([name]));
+  for (const { table, lib, labels, sources = [], programs } of tables) {
+    for (const { name, file } of programs) {
+      for (const word of [table, lib, ...labels]) {
+        if (word !== null) {
+          note(named, word, name);
+        }
+      }
+      for (const one of [file, ...sources]) {
+        note(built, path.normalize(one), name);
+      }
+    }
+  }
+  const programs = tables.flatMap((table) => table.programs);
+  const names = new Set(programs.map(({ name }) => name));
+
+  const words = new Map<string, Word>();
+  const say = (word: string, runs: Iterable<string>) => {
+    const said = words.get(word) ?? { word, runs: [...runs] };
+    words.set(word, said);
+    return said;
+  };
+  /** Forge reserves `:` in what is not a path. */
+  const byName = (word: string | null): Word[] =>
+    word === null || word.includes(':')
+      ? []
+      : [say(word, named.get(word) ?? (names.has(word) ? [word] : []))];
+  const byFile = (file: string) =>
+    say(pathArg(root, file), built.get(path.normalize(file)) ?? []);
+  return {
+    /** Libraries and tables, which say the most. */
+    whole: [
+      ...tables.flatMap(({ lib }) => byName(lib)),
+      ...tables.flatMap(({ table }) => byName(table)),
+    ],
+    single: [
+      ...programs.flatMap(({ name }) => byName(name)),
+      ...programs.map(({ file }) => byFile(file)),
+      ...tables.flatMap(({ sources = [] }) => sources.map(byFile)),
+      ...tables.flatMap(({ labels }) => labels.flatMap(byName)),
+    ],
+  };
 }
 
 /** Windows allows a command line of 32767 characters, forge's path included. */
@@ -78,8 +126,9 @@ const tooLong = (words: readonly string[]) =>
   words.reduce((length, word) => length + word.length + 3, 0) > WORDS_LIMIT;
 
 /**
- * The words that have forge run the programs `wanted`, and no others if that
- * can be said; none for every program. `root` is the project's.
+ * The words and `--skip`s that have forge run the programs `wanted`, and no
+ * others; none for every program. `root` is the project's. Where no words say
+ * just that, or only on too long a command line, more runs.
  */
 export function testWords(
   tables: readonly TestTable[],
@@ -87,43 +136,81 @@ export function testWords(
   wanted: readonly string[],
 ): string[] {
   const asked = new Set(wanted);
-  const programs = tables.flatMap((table) => table.programs);
-  if (programs.every(({ name }) => asked.has(name))) {
+  const programs = tables.flatMap((table) => table.programs).map(({ name }) => name);
+  if (programs.every((name) => asked.has(name))) {
     return [];
   }
-  const words: string[] = [];
+  const { whole, single } = vocabulary(tables, root);
+  // What `--skip` can take out again: what words without an asked program pick.
+  const skips = [...new Set([...whole, ...single])]
+    .filter(({ runs }) => !runs.some((name) => asked.has(name)))
+    .sort((a, b) => b.runs.length - a.runs.length);
+  const removable = new Set(skips.flatMap(({ runs }) => runs));
+
+  const cover = new Set<Word>();
   const covered = new Set<string>();
-  const add = (word: string, runs: readonly string[]) => {
-    words.push(word);
-    runs.forEach((one) => covered.add(one));
+  const take = (word: Word) => {
+    cover.add(word);
+    word.runs.forEach((name) => covered.add(name));
   };
-  // Whole libraries, then whole tables, say it shortest.
-  for (const word of [...tables.map(({ lib }) => lib), ...tables.map(({ table }) => table)]) {
-    if (word !== null) {
-      const runs = picks(tables, word);
-      if (runs.every((one) => asked.has(one)) && runs.some((one) => !covered.has(one))) {
-        add(word, runs);
+  // First what picks asked programs only.
+  for (const word of [...whole, ...single]) {
+    const { runs } = word;
+    if (runs.every((name) => asked.has(name)) && runs.some((name) => !covered.has(name))) {
+      take(word);
+    }
+  }
+  // For what is left, the word that brings the least along: before all, the
+  // least that cannot be skipped.
+  const best = new Map<string, { word: Word; cost: number }>();
+  for (const word of [...single, ...whole]) {
+    const cost = word.runs.reduce(
+      (sum, name) =>
+        sum + (asked.has(name) ? 0 : removable.has(name) ? 1 : programs.length),
+      0,
+    );
+    for (const name of word.runs) {
+      if (cost < (best.get(name)?.cost ?? Infinity)) {
+        best.set(name, { word, cost });
       }
     }
   }
-  for (const { name, file } of programs) {
-    if (asked.has(name) && !covered.has(name)) {
-      const runs = picks(tables, name);
-      // Forge refuses `:` in a name, and reads a label before a program. A
-      // path of the program's own file is neither.
-      const byName =
-        !name.includes(':') && runs.includes(name) && runs.every((one) => asked.has(one));
-      add(byName ? name : pathArg(root, file), byName ? runs : [name]);
+  for (const name of programs) {
+    const found = best.get(name);
+    if (asked.has(name) && !covered.has(name) && found) {
+      take(found.word);
     }
   }
-  if (!tooLong(words)) {
-    return words;
+
+  /** `words`, and what takes out of their programs all that can be. */
+  const without = (words: readonly string[], runs: Iterable<string>) => {
+    const left = new Set([...runs].filter((name) => removable.has(name)));
+    const said = [...words];
+    for (const skip of skips) {
+      if (skip.runs.some((name) => left.has(name))) {
+        said.push('--skip', skip.word);
+        skip.runs.forEach((name) => left.delete(name));
+      }
+    }
+    return said;
+  };
+  const exact = without(
+    [...cover].map(({ word }) => word),
+    covered,
+  );
+  if (!tooLong(exact)) {
+    return exact;
   }
-  // More than asked for is better than less: their tables, else everything.
-  const whole = tables
+  // Shorter: the tables of what is asked for, or everything, less what can be
+  // skipped. More than asked for is better than less.
+  const theirs = tables
     .filter((table) => table.programs.some(({ name }) => asked.has(name)))
     .map(({ table }) => table);
-  return tooLong(whole) ? [] : whole;
+  const inTheirs = whole
+    .filter(({ word }) => theirs.includes(word))
+    .flatMap(({ runs }) => runs);
+  const shorter = [without(theirs, inTheirs), without([], programs), theirs];
+  return shorter.find((words) => !tooLong(words)) ?? [];
 }
 
 /** How much of the end of forge's stderr says why a test has no result. */
@@ -154,6 +241,8 @@ export async function testProject(
 ): Promise<void> {
   /** Asked for, and without a result. */
   const open = new Set<string>();
+  /** What this run is for; forge may run more. */
+  let asked = new Set<string>();
   const ask = (names: readonly string[]) => {
     for (const name of names) {
       if (!open.has(name)) {
@@ -173,10 +262,17 @@ export async function testProject(
       return;
     }
     if (event.event === 'started') {
-      report.started(event.name);
+      if (asked.has(event.name)) {
+        report.started(event.name);
+      }
       return;
     }
     const { name, result, reason, durationMs, output } = event;
+    // Where no words say exactly what is asked for.
+    if (!asked.has(name)) {
+      report.output(`${name} ran too, not asked for: ${result}\r\n`);
+      return;
+    }
     if (output) {
       report.output(crlf(output.endsWith('\n') ? output : `${output}\n`), name);
     }
@@ -216,6 +312,7 @@ export async function testProject(
       return;
     }
     ask(wanted);
+    asked = new Set(wanted);
 
     const root = ready.state.root ?? path.dirname(manifest);
     const args = forgeArgs(

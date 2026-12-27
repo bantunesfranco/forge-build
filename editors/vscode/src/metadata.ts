@@ -50,6 +50,8 @@ export interface TestTable {
   lib: string | null;
   labels: string[];
   line: number | null;
+  /** What all of its programs are built from; a forge from before it says none. */
+  sources?: string[];
   programs: { name: string; file: string }[];
 }
 
