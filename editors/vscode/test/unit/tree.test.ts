@@ -18,6 +18,7 @@ const option = (more: Partial<ProjectOption> = {}): ProjectOption => ({
   type: 'enum',
   values: ['static', 'shared'],
   value: 'static',
+  default: 'static',
   source: 'default',
   doc: 'How the library is built.',
   line: 12,
@@ -29,12 +30,28 @@ const FULL: Project = project('testing', {
   options: [option()],
 });
 
-/** The rows as text, one line each, indented by depth. */
+const flag = (more: Partial<ProjectOption> = {}): ProjectOption =>
+  option({
+    name: 'use_simd',
+    type: 'bool',
+    values: [],
+    value: 'true',
+    default: 'true',
+    doc: null,
+    line: 16,
+    ...more,
+  });
+
+/** The rows as text, one line each, indented by depth; a checkbox after the label. */
 function sketch(nodes: readonly Node[], indent = ''): string[] {
-  return nodes.flatMap((node) => [
-    `${indent}${node.label}${node.description ? ` (${node.description})` : ''}`,
-    ...sketch(node.children ?? [], `${indent}  `),
-  ]);
+  return nodes.flatMap((node) => {
+    const box = node.checked === undefined ? '' : node.checked ? ' [x]' : ' [ ]';
+    const description = node.description === undefined ? '' : ` (${node.description})`;
+    return [
+      `${indent}${node.label}${box}${description}`,
+      ...sketch(node.children ?? [], `${indent}  `),
+    ];
+  });
 }
 
 const flat = (nodes: readonly Node[]): Node[] =>
@@ -48,28 +65,104 @@ const row = (nodes: readonly Node[], label: string): Node => {
 
 describe('tree', () => {
   it('has the layout of the spec', async () => {
-    const { store } = await storeOf({ [A]: loaded(FULL) });
+    const targets = [
+      target('vec', 'static'),
+      target('geometry', 'shared'),
+      target('hdr', 'interface'),
+      target('shared-library', 'bin'),
+    ];
+    const options = [option({ value: 'shared' }), flag()];
+    const { store } = await storeOf({ [A]: loaded(project('p', { targets, options })) });
     assert.deepEqual(sketch(buildTree(store)), [
-      'Profile: debug',
-      'Target: all',
-      'Libraries',
-      '  textkit',
-      'Programs',
-      '  testing',
-      'Options',
-      '  lib_kind = static',
+      'Profile (debug)',
+      'Target (all)',
+      'Libraries (3)',
+      '  vec (static)',
+      '  geometry (shared)',
+      '  hdr (header-only)',
+      'Programs (1)',
+      '  shared-library',
+      'Options (2)',
+      '  lib_kind (shared · changed)',
+      '  use_simd [x] (default)',
     ]);
     assert.deepEqual(
       flat(buildTree(store)).map((node) => node.contextValue),
-      ['profile', 'target', 'group', 'library', 'group', 'program', 'group', 'option'],
+      [
+        'profile',
+        'target',
+        'group',
+        'library',
+        'library',
+        'headerLibrary',
+        'group',
+        'program',
+        'group',
+        'option',
+        'boolOption',
+      ],
     );
+    // A bool is still an option in its id, so that VS Code keeps the row.
+    assert.equal(row(buildTree(store), 'use_simd').id, `${A}|option|use_simd`);
+    assert.equal(row(buildTree(store), 'lib_kind').id, `${A}|option|lib_kind`);
+  });
+
+  it('has an icon for every kind of row, but a checkbox and the groups', async () => {
+    const targets = [target('s', 'static'), target('h', 'interface'), target('app', 'bin')];
+    const full = project('p', { targets, options: [option(), flag()] });
+    const { store } = await storeOf({ [A]: loaded(full), [B]: loaded(FULL) });
+    assert.deepEqual(
+      Object.fromEntries(flat(buildTree(store)).map((node) => [node.contextValue, node.icon])),
+      {
+        project: 'project',
+        profile: 'dashboard',
+        target: 'target',
+        group: undefined,
+        library: 'library',
+        headerLibrary: 'file-code',
+        program: 'terminal',
+        option: 'settings',
+        boolOption: undefined,
+      },
+    );
+  });
+
+  it('says of each option whether its value is the default or was changed', async () => {
+    const options = [
+      option({ name: 'a' }),
+      // Saved, and the same as the default.
+      option({ name: 'b', source: 'cache' }),
+      option({ name: 'c', value: 'shared', source: 'cache' }),
+      option({ name: 'd', value: 'shared', default: null, source: 'cache' }),
+      option({ name: 'e', value: '', default: '' }),
+      option({ name: 'f', value: 'one\ntwo', default: '' }),
+      flag({ name: 'g', value: 'false' }),
+      flag({ name: 'h', value: 'false', default: 'false', source: 'cli' }),
+      flag({ name: 'i', default: null, source: 'cache' }),
+    ];
+    const { store } = await storeOf({ [A]: loaded(project('p', { options })) });
+    assert.deepEqual(sketch(buildTree(store)).slice(3), [
+      '  a (static · default)',
+      '  b (static · default)',
+      '  c (shared · changed)',
+      '  d (shared · no default)',
+      '  e ("" · default)',
+      '  f (one two · changed)',
+      '  g [ ] (changed)',
+      '  h [ ] (default)',
+      '  i [x] (no default)',
+    ]);
   });
 
   it('marks header-only and shared libraries', async () => {
     const targets = [target('hdr', 'interface'), target('dyn', 'shared')];
     const { store } = await storeOf({ [A]: loaded(project('p', { targets })) });
     const rows = buildTree(store);
-    assert.deepEqual(sketch(rows).slice(2), ['Libraries', '  hdr (header-only)', '  dyn (shared)']);
+    assert.deepEqual(sketch(rows).slice(2), [
+      'Libraries (2)',
+      '  hdr (header-only)',
+      '  dyn (shared)',
+    ]);
     assert.equal(row(rows, 'hdr').contextValue, 'headerLibrary');
     assert.equal(row(rows, 'dyn').contextValue, 'library');
   });
@@ -78,17 +171,21 @@ describe('tree', () => {
     const { store } = await storeOf({
       [A]: loaded(project('p', { targets: [target('app', 'bin')] })),
     });
-    assert.deepEqual(sketch(buildTree(store)).slice(2), ['Programs', '  app']);
+    assert.deepEqual(sketch(buildTree(store)).slice(2), ['Programs (1)', '  app']);
     const bare = await storeOf({ [A]: loaded(project('p')) });
-    assert.deepEqual(sketch(buildTree(bare.store)), ['Profile: debug', 'Target: all']);
+    assert.deepEqual(sketch(buildTree(bare.store)), ['Profile (debug)', 'Target (all)']);
   });
 
   it('has a Project row only with several projects', async () => {
     const { store } = await storeOf({ [A]: loaded(project('one')), [B]: loaded(project('two')) });
-    assert.deepEqual(sketch(buildTree(store)), ['Project: one', 'Profile: debug', 'Target: all']);
-    assert.equal(row(buildTree(store), 'Project: one').contextValue, 'project');
+    assert.deepEqual(sketch(buildTree(store)), [
+      'Project (one)',
+      'Profile (debug)',
+      'Target (all)',
+    ]);
+    assert.equal(row(buildTree(store), 'Project').contextValue, 'project');
     await store.select(B);
-    assert.equal(buildTree(store)[0].label, 'Project: two');
+    assert.equal(buildTree(store)[0].description, 'two');
   });
 
   it('shows each project its own selection', async () => {
@@ -96,11 +193,11 @@ describe('tree', () => {
     await store.setProfile(A, 'release');
     await store.setTarget(A, 'textkit');
     await store.select(B);
-    assert.deepEqual(sketch(buildTree(store)).slice(1, 3), ['Profile: debug', 'Target: all']);
+    assert.deepEqual(sketch(buildTree(store)).slice(1, 3), ['Profile (debug)', 'Target (all)']);
     await store.select(A);
     assert.deepEqual(sketch(buildTree(store)).slice(1, 3), [
-      'Profile: release',
-      'Target: textkit',
+      'Profile (release)',
+      'Target (textkit)',
     ]);
   });
 
@@ -130,7 +227,7 @@ describe('tree', () => {
     const { store } = await storeOf({
       [A]: loaded(project('p'), [{ ...error('careful'), severity: 'warning' }]),
     });
-    assert.deepEqual(sketch(buildTree(store)), ['Profile: debug', 'Target: all']);
+    assert.deepEqual(sketch(buildTree(store)), ['Profile (debug)', 'Target (all)']);
   });
 
   it('says what is wrong with forge, and where to go', async () => {
@@ -150,7 +247,7 @@ describe('tree', () => {
       const rows = buildTree(store);
       assert.deepEqual(
         sketch(rows).slice(0, links.length + 2),
-        [`it is ${kind}`, ...links, 'Profile: debug'],
+        [`it is ${kind}`, ...links, 'Profile (debug)'],
         kind,
       );
       assert.deepEqual(rows[0].command, { command: 'forge.showOutput' }, kind);
@@ -207,7 +304,7 @@ describe('tree', () => {
   it('opens the manifest at a row, and the pickers from the first rows', async () => {
     const targets = [target('textkit', 'static', 19), target('app', 'bin', null)];
     const { store } = await storeOf({
-      [A]: loaded(project('p', { targets, options: [option()] })),
+      [A]: loaded(project('p', { targets, options: [option(), flag()] })),
       [B]: loaded(FULL),
     });
     const rows = buildTree(store);
@@ -217,14 +314,15 @@ describe('tree', () => {
     });
     assert.deepEqual(row(rows, 'textkit').command, open(19));
     assert.deepEqual(row(rows, 'app').command, open(null));
-    assert.deepEqual(row(rows, 'lib_kind = static').command, open(12));
-    assert.deepEqual(row(rows, 'Project: p').command, { command: 'forge.selectProject' });
-    assert.deepEqual(row(rows, 'Profile: debug').command, { command: 'forge.selectProfile' });
-    assert.deepEqual(row(rows, 'Target: all').command, { command: 'forge.selectTarget' });
-    for (const label of ['textkit', 'app', 'lib_kind = static']) {
-      const node = row(rows, label);
+    assert.deepEqual(row(rows, 'lib_kind').command, open(12));
+    assert.deepEqual(row(rows, 'use_simd').command, open(16));
+    assert.deepEqual(row(rows, 'Project').command, { command: 'forge.selectProject' });
+    assert.deepEqual(row(rows, 'Profile').command, { command: 'forge.selectProfile' });
+    assert.deepEqual(row(rows, 'Target').command, { command: 'forge.selectTarget' });
+    for (const name of ['textkit', 'app', 'lib_kind', 'use_simd']) {
+      const node = row(rows, name);
       assert.equal(node.manifest, A);
-      assert.equal(node.name, label.split(' ')[0]);
+      assert.equal(node.name, name);
     }
   });
 
@@ -237,9 +335,10 @@ describe('tree', () => {
     });
     const rows = buildTree(store);
     // Tree labels and string tooltips show their text as it is.
-    const zap = row(rows, 'lib_kind = $(zap)');
+    const zap = row(rows, 'lib_kind');
+    assert.equal(zap.description, '$(zap) · changed');
     assert.ok(zap.tooltip?.startsWith(`${doc}\n`), zap.tooltip);
-    row(rows, 'e = ""');
+    assert.equal(row(rows, 'e').description, '"" · changed');
   });
 
   it('tells VS Code which commands can work', async () => {

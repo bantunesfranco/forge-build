@@ -14,19 +14,23 @@ There is no test view yet.
 ## Sidebar
 
 ```text
-Profile: debug
-Target: all
-▾ Libraries
-    textkit                  🔨
-▾ Programs
-    testing                ▶ 🔨
-▾ Options
-    lib_kind = static        ✎
+Profile  debug
+Target  all
+▾ Libraries  2
+    vec  static                  🔨
+    geometry  shared             🔨
+▾ Programs  1
+    shapes                     ▶ 🔨
+▾ Options  2
+    lib_kind  static · default    ✎
+  ☑ use_simd  changed
 ```
 
-- **Profile** and **Target** open a picker when clicked, as do the two entries for them in the status bar. The target is `all` or one library or program, and is what **Build** builds. Both are remembered for each project of the workspace. The profile is the extension's own: forge in a terminal does not see it. A chosen profile that the manifest no longer declares goes back to `debug`.
-- A click on a library, program or option opens the manifest where it is declared. An empty group is hidden. Header-only and shared libraries are marked. Dependencies are not listed.
-- The pencil on an option changes its value: a picker for `bool` and `enum`, an input box for `string` and `int`. Forge saves it in `build/options.toml`, as `--opt` does, so the terminal uses it too. If forge refuses the value, its message is shown and nothing changes. The option's tooltip has its `doc`, its type and where the value comes from.
+Each row but a group and a `bool` option also has an icon of its own. The greyed text after a name says what is chosen, what kind of library it is, how many rows a group has, or what an option is set to.
+
+- **Profile** and **Target** open a picker when clicked, as do the profile and target in the status bar, next to its **Build** button. The target is `all` or one library or program, and is what **Build** builds. Both are remembered for each project of the workspace. The profile is the extension's own: forge in a terminal does not see it. A chosen profile that the manifest no longer declares goes back to `debug`.
+- A click on the name of a library, program or option opens the manifest where it is declared. An empty group is hidden. Libraries are marked `static`, `shared` or `header-only`. Dependencies are not listed.
+- An option says whether it has the manifest's `default` or was `changed`, or that the manifest has `no default` for this platform. A `bool` option is a checkbox: click it, or reach it with Tab and press Space. The pencil changes the others: a picker for `enum`, an input box for `string` and `int`. Forge saves the value in `build/options.toml`, as `--opt` does, so the terminal uses it too. If forge refuses it, its message is shown and nothing changes. The option's tooltip has its `doc`, its type and where the value comes from.
 - With several `project.toml` files in the workspace, a **Project** row on top picks the one shown.
 - While the manifest is broken, a warning row shows forge's error (click it to go there), over what was read last.
 - The **⟳** button reads the projects again. Saving a manifest, and adding or removing a C or C++ file, does so by itself.

@@ -123,12 +123,12 @@ describe('selection', () => {
 
   it('writes the status bar texts, names as plain text', () => {
     assert.deepEqual(statusTexts({ profile: 'release', target: 'core' }), {
-      profile: 'Forge: release',
-      target: '$(target) core',
+      profile: 'release',
+      target: 'core',
     });
-    assert.equal(statusTexts({ profile: 'debug', target: null }).target, '$(target) all');
+    assert.equal(statusTexts({ profile: 'debug', target: null }).target, 'all');
     const odd = statusTexts({ profile: '$(zap)', target: '$(bug)' });
     assert.ok(!odd.profile.includes('$('));
-    assert.ok(!odd.target.slice('$(target)'.length).includes('$('));
+    assert.ok(!odd.target.includes('$('));
   });
 });

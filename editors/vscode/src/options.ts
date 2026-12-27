@@ -7,11 +7,14 @@ export function valueText(value: string): string {
   return value === '' ? '""' : value;
 }
 
-/** What to pick from; `undefined` for a value that is typed. */
+/**
+ * What to pick from; `undefined` for a value that is typed. A bool has a
+ * checkbox instead.
+ */
 export function optionChoices(option: ProjectOption): Choice<string>[] | undefined {
-  const values =
-    option.type === 'bool' ? ['true', 'false'] : option.type === 'enum' ? option.values : undefined;
-  return values?.map((value) => choice(valueText(value), value, value === option.value));
+  return option.type === 'enum'
+    ? option.values.map((value) => choice(valueText(value), value, value === option.value))
+    : undefined;
 }
 
 /** What is wrong with a typed value, as far as that can be told without forge. */
@@ -19,14 +22,30 @@ export function checkInput(type: ProjectOption['type'], text: string): string | 
   return type === 'int' && !/^[+-]?\d+$/.test(text) ? 'Enter a whole number' : undefined;
 }
 
-const SOURCE: Record<ProjectOption['source'], string> = {
-  default: "The manifest's default",
-  cache: 'Saved in build/options.toml',
-  // Forge has saved it there too.
-  cli: 'Saved in build/options.toml',
-};
+/** Whether an option has the manifest's default, if that has one here. */
+export function optionState({ value, default: given }: ProjectOption): string {
+  if (given === null) {
+    return 'no default';
+  }
+  return value === given ? 'default' : 'changed';
+}
 
-export function optionTooltip({ type, values, source, doc }: ProjectOption): string {
+/** Where the value is from. */
+function origin({ value, default: given, source }: ProjectOption): string {
+  if (given === null) {
+    // Then it was given with `--opt`, which saves it.
+    return 'Saved in build/options.toml; the manifest has no default here';
+  }
+  // `cache` and `cli`: forge has saved it.
+  const saved = 'saved in build/options.toml';
+  if (value !== given) {
+    return `Changed from the default ${valueText(given)}, ${saved}`;
+  }
+  return source === 'default' ? "The manifest's default" : `The manifest's default, ${saved}`;
+}
+
+export function optionTooltip(option: ProjectOption): string {
+  const { type, values, doc } = option;
   const kind = type === 'enum' ? `enum: ${values.join(', ')}` : type;
-  return [doc?.trimEnd(), kind, SOURCE[source]].filter(Boolean).join('\n');
+  return [doc?.trimEnd(), kind, origin(option)].filter(Boolean).join('\n');
 }

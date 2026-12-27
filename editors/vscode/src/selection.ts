@@ -106,5 +106,5 @@ export function projectChoices(
 }
 
 export function statusTexts({ profile, target }: Selection): { profile: string; target: string } {
-  return { profile: `Forge: ${plain(profile)}`, target: `$(target) ${plain(target ?? 'all')}` };
+  return { profile: plain(profile), target: plain(target ?? 'all') };
 }

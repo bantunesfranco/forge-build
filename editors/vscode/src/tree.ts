@@ -1,6 +1,6 @@
 // The rows of the sidebar, as data.
 import type { Problem, Target } from './metadata';
-import { optionTooltip, valueText } from './options';
+import { optionState, optionTooltip, valueText } from './options';
 import type { ProjectState, ProjectStore } from './projects';
 import { projectName, selection } from './selection';
 import { oneLine } from './text';
@@ -16,7 +16,26 @@ export type RowKind =
   | 'library'
   | 'headerLibrary'
   | 'program'
-  | 'option';
+  | 'option'
+  | 'boolOption';
+
+/** The codicon of each kind of row; a group has its arrow, a bool its checkbox. */
+const ICONS: Partial<Record<RowKind, string>> = {
+  warning: 'warning',
+  project: 'project',
+  profile: 'dashboard',
+  target: 'target',
+  library: 'library',
+  headerLibrary: 'file-code',
+  program: 'terminal',
+  option: 'settings',
+};
+
+const LIBRARY: Record<Exclude<Target['kind'], 'bin'>, string> = {
+  static: 'static',
+  shared: 'shared',
+  interface: 'header-only',
+};
 
 export interface Node {
   /** Stays the same across refreshes, so VS Code keeps the row as it was. */
@@ -31,6 +50,8 @@ export interface Node {
   tooltip?: string;
   /** A codicon. */
   icon?: string;
+  /** Of a row with a checkbox. */
+  checked?: boolean;
   /** Run when the row is clicked. */
   command?: { command: string; arguments?: unknown[] };
   children?: Node[];
@@ -52,7 +73,7 @@ function warnings({ manifest, problem, diagnostics }: ProjectState): Node[] {
     manifest,
     label: message.split(/\r?\n/)[0],
     tooltip: message,
-    ...(contextValue === 'warning' && { icon: 'warning' }),
+    icon: ICONS[contextValue],
     command,
   });
 
@@ -90,80 +111,88 @@ export function buildTree(store: ProjectStore): Node[] {
   }
   const { manifest, lastGood: project } = state;
   const rows = warnings(state);
+  /** A row about the whole project: a picker or a group. */
+  const top = (
+    contextValue: 'project' | 'profile' | 'target' | 'group',
+    label: string,
+    description: string,
+    more: Partial<Node>,
+  ): Node => ({
+    id: `${manifest}|${contextValue === 'group' ? label : contextValue}`,
+    contextValue,
+    manifest,
+    label,
+    description,
+    icon: ICONS[contextValue],
+    ...more,
+  });
   if (store.manifests.length > 1) {
-    rows.push({
-      // One row, whichever project it names.
-      id: 'project',
-      contextValue: 'project',
-      manifest,
-      label: `Project: ${oneLine(projectName(state))}`,
-      tooltip: manifest,
-      command: { command: 'forge.selectProject' },
-    });
+    rows.push(
+      top('project', 'Project', oneLine(projectName(state)), {
+        // One row, whichever project it names.
+        id: 'project',
+        tooltip: manifest,
+        command: { command: 'forge.selectProject' },
+      }),
+    );
   }
   if (!project) {
     return rows;
   }
 
   const { profile, target } = selection(state);
-  const picker = (contextValue: 'profile' | 'target', label: string, command: string): Node => ({
-    id: `${manifest}|${contextValue}`,
-    contextValue,
-    manifest,
-    label,
-    command: { command },
-  });
   rows.push(
-    picker('profile', `Profile: ${profile}`, 'forge.selectProfile'),
-    picker('target', `Target: ${target ?? 'all'}`, 'forge.selectTarget'),
+    top('profile', 'Profile', profile, { command: { command: 'forge.selectProfile' } }),
+    top('target', 'Target', target ?? 'all', { command: { command: 'forge.selectTarget' } }),
   );
 
   const named = (
     contextValue: RowKind,
     name: string,
     line: number | null,
-    more: Partial<Node>,
+    more: Partial<Node> = {},
   ): Node => ({
-    id: `${manifest}|${contextValue}|${name}`,
+    // A bool is an option with another menu.
+    id: `${manifest}|${contextValue === 'boolOption' ? 'option' : contextValue}|${name}`,
     contextValue,
     manifest,
     name,
     label: name,
+    icon: ICONS[contextValue],
     command: { command: 'forge.openManifest', arguments: [manifest, line] },
     ...more,
   });
-  const library = ({ name, kind, line }: Target) =>
-    named(kind === 'interface' ? 'headerLibrary' : 'library', name, line, {
-      ...(kind === 'interface' && { description: 'header-only' }),
-      ...(kind === 'shared' && { description: 'shared' }),
+  const libraries = project.targets.flatMap(({ name, kind, line }) =>
+    kind === 'bin'
+      ? []
+      : [
+          named(kind === 'interface' ? 'headerLibrary' : 'library', name, line, {
+            description: LIBRARY[kind],
+          }),
+        ],
+  );
+  const programs = project.targets
+    .filter(({ kind }) => kind === 'bin')
+    .map(({ name, line }) => named('program', name, line));
+  const options = project.options.map((option) => {
+    const { name, type, value, line } = option;
+    const bool = type === 'bool';
+    return named(bool ? 'boolOption' : 'option', name, line, {
+      description: bool
+        ? optionState(option)
+        : `${oneLine(valueText(value))} · ${optionState(option)}`,
+      tooltip: optionTooltip(option),
+      ...(bool && { checked: value === 'true' }),
     });
+  });
   const groups: [string, Node[]][] = [
-    ['Libraries', project.targets.filter(({ kind }) => kind !== 'bin').map(library)],
-    [
-      'Programs',
-      project.targets
-        .filter(({ kind }) => kind === 'bin')
-        .map(({ name, line }) => named('program', name, line, {})),
-    ],
-    [
-      'Options',
-      project.options.map((option) =>
-        named('option', option.name, option.line, {
-          label: `${option.name} = ${oneLine(valueText(option.value))}`,
-          tooltip: optionTooltip(option),
-        }),
-      ),
-    ],
+    ['Libraries', libraries],
+    ['Programs', programs],
+    ['Options', options],
   ];
   for (const [label, children] of groups) {
     if (children.length > 0) {
-      rows.push({
-        id: `${manifest}|${label}`,
-        contextValue: 'group',
-        manifest,
-        label,
-        children,
-      });
+      rows.push(top('group', label, String(children.length), { children }));
     }
   }
   return rows;

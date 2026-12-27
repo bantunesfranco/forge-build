@@ -40,10 +40,16 @@ export interface Sidebar {
   ui: Ui;
 }
 
+export interface Views {
+  provider: vscode.TreeDataProvider<Node>;
+  /** What clicking checkboxes does; VS Code has drawn the clicks already. */
+  switchOptions: (event: vscode.TreeCheckboxChangeEvent<Node>) => Promise<void>;
+}
+
 export function showSidebar(
   context: vscode.ExtensionContext,
   { store, refresh, output, ui }: Sidebar,
-): vscode.TreeDataProvider<Node> {
+): Views {
   const changed = new vscode.EventEmitter<void>();
   const provider: vscode.TreeDataProvider<Node> = {
     onDidChangeTreeData: changed.event,
@@ -98,6 +104,10 @@ export function showSidebar(
     if (value === undefined) {
       return;
     }
+    await setOption(manifest, name, value);
+  }
+
+  async function setOption(manifest: string, name: string, value: string): Promise<void> {
     const refusal = await vscode.window.withProgress({ location: { viewId: VIEW } }, () =>
       store.setOption(manifest, { name, value }),
     );
@@ -107,11 +117,35 @@ export function showSidebar(
     }
   }
 
+  async function switchOptions({
+    items,
+  }: vscode.TreeCheckboxChangeEvent<Node>): Promise<void> {
+    await Promise.all(
+      items.map(async ([{ manifest, name }, state]) => {
+        if (name === undefined) {
+          return;
+        }
+        // The store saves them in the order they are clicked.
+        const on = state === vscode.TreeItemCheckboxState.Checked;
+        await setOption(manifest, name, String(on));
+        // Also when nothing changed: the box has to show what forge has.
+        changed.fire();
+      }),
+    );
+  }
+
+  // A bool's box says what forge has, not what its parent or children show.
+  const view = vscode.window.createTreeView(VIEW, {
+    treeDataProvider: provider,
+    manageCheckboxStateManually: true,
+  });
+
   const command = (id: string, run: (...args: never[]) => unknown) =>
     vscode.commands.registerCommand(id, run);
   context.subscriptions.push(
     changed,
-    vscode.window.createTreeView(VIEW, { treeDataProvider: provider }),
+    view,
+    view.onDidChangeCheckboxState(switchOptions),
     store.onDidChange(update),
     command('forge.refresh', () => refresh()),
     command('forge.selectProfile', () =>
@@ -144,8 +178,10 @@ export function showSidebar(
     command('forge.showOutput', () => output.show(true)),
   );
   update();
-  return provider;
+  return { provider, switchOptions };
 }
+
+const onOff = (on: boolean) => (on ? 'on' : 'off');
 
 function treeItem(node: Node): vscode.TreeItem {
   const item = new vscode.TreeItem(
@@ -160,5 +196,22 @@ function treeItem(node: Node): vscode.TreeItem {
   item.tooltip = node.tooltip;
   item.iconPath = node.icon === undefined ? undefined : new vscode.ThemeIcon(node.icon);
   item.command = node.command && { ...node.command, title: node.label };
+  const { checked } = node;
+  if (checked !== undefined) {
+    item.checkboxState = {
+      state: checked
+        ? vscode.TreeItemCheckboxState.Checked
+        : vscode.TreeItemCheckboxState.Unchecked,
+      tooltip: `${node.label} is ${onOff(checked)}. Click to switch it ${onOff(!checked)}.`,
+      accessibilityInformation: { label: node.label },
+    };
+  }
+  // A screen reader gets a row's label and description, but of a row with a
+  // tooltip only that, and of its checkbox nothing.
+  if (node.description !== undefined && node.tooltip !== undefined) {
+    const state = checked === undefined ? [] : [onOff(checked)];
+    const row = [node.label, ...state, node.description].join(', ');
+    item.accessibilityInformation = { label: `${row}\n${node.tooltip}` };
+  }
   return item;
 }

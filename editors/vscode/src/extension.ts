@@ -3,7 +3,7 @@
 import type * as vscode from 'vscode';
 import { stopAllForge } from './forge';
 import type { ProjectStore } from './projects';
-import { showSidebar, windowUi, type Ui } from './sidebar';
+import { showSidebar, windowUi, type Ui, type Views } from './sidebar';
 import { showStatusBar, type StatusBar } from './statusBar';
 import { showTasks, type Builds } from './tasks';
 import type { Node } from './tree';
@@ -13,6 +13,8 @@ import { watchProjects } from './workspace';
 export interface Api {
   store: ProjectStore;
   sidebar: vscode.TreeDataProvider<Node>;
+  /** What clicking a checkbox of the sidebar does. */
+  switchOptions: Views['switchOptions'];
   statusBar: StatusBar;
   /** Building and running, and what tests need of it. */
   builds: Builds;
@@ -26,10 +28,15 @@ export function activate(context: vscode.ExtensionContext): Api {
   const { store, refresh, output } = watchProjects(context);
   projects = store;
   const ui = windowUi();
-  const sidebar = showSidebar(context, { store, refresh, output, ui });
+  const { provider: sidebar, switchOptions } = showSidebar(context, {
+    store,
+    refresh,
+    output,
+    ui,
+  });
   const statusBar = showStatusBar(context, store);
   const builds = showTasks(context, { store, output, ui });
-  return { store, sidebar, statusBar, builds, ui };
+  return { store, sidebar, switchOptions, statusBar, builds, ui };
 }
 
 export function deactivate(): Promise<void> {

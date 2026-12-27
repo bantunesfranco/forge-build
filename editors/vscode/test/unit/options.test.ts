@@ -8,6 +8,7 @@ const option = (more: Partial<ProjectOption>): ProjectOption => ({
   type: 'string',
   values: [],
   value: '',
+  default: '',
   source: 'default',
   doc: null,
   line: null,
@@ -15,13 +16,6 @@ const option = (more: Partial<ProjectOption>): ProjectOption => ({
 });
 
 describe('options', () => {
-  it('picks a bool from true and false, marking the value', () => {
-    assert.deepEqual(optionChoices(option({ type: 'bool', value: 'false' })), [
-      { label: 'true', value: 'true', current: false },
-      { label: 'false', value: 'false', description: 'current', current: true },
-    ]);
-  });
-
   it('picks an enum from its values, which stay as written', () => {
     const choices = optionChoices(
       option({ type: 'enum', values: ['$(a)', '', 'b'], value: '' }),
@@ -38,7 +32,8 @@ describe('options', () => {
     assert.equal(choices?.[1].label, '""');
   });
 
-  it('has a string or an int typed', () => {
+  it('has a string or an int typed, and a bool switched by its checkbox', () => {
+    assert.equal(optionChoices(option({ type: 'bool', value: 'true' })), undefined);
     assert.equal(optionChoices(option({ type: 'string' })), undefined);
     assert.equal(optionChoices(option({ type: 'int' })), undefined);
   });
@@ -56,17 +51,32 @@ describe('options', () => {
   });
 
   it('tells of an option in its tooltip: doc, type and where the value is from', () => {
+    const which = option({
+      type: 'enum',
+      values: ['a', 'b'],
+      value: 'a',
+      default: 'a',
+      doc: 'Which.',
+    });
+    assert.equal(optionTooltip(which), "Which.\nenum: a, b\nThe manifest's default");
+    // Saved, and the same as the default.
+    for (const source of ['cache', 'cli'] as const) {
+      assert.equal(
+        optionTooltip({ ...which, source }),
+        "Which.\nenum: a, b\nThe manifest's default, saved in build/options.toml",
+      );
+    }
     assert.equal(
-      optionTooltip(option({ type: 'enum', values: ['a', 'b'], value: 'a', doc: 'Which.' })),
-      "Which.\nenum: a, b\nThe manifest's default",
+      optionTooltip(option({ type: 'int', value: '2', default: '1', source: 'cache' })),
+      'int\nChanged from the default 1, saved in build/options.toml',
     );
     assert.equal(
-      optionTooltip(option({ type: 'int', source: 'cache' })),
-      'int\nSaved in build/options.toml',
+      optionTooltip(option({ value: 'x', default: '', source: 'cli' })),
+      'string\nChanged from the default "", saved in build/options.toml',
     );
     assert.equal(
-      optionTooltip(option({ type: 'bool', source: 'cli' })),
-      'bool\nSaved in build/options.toml',
+      optionTooltip(option({ type: 'bool', value: 'true', default: null, source: 'cache' })),
+      'bool\nSaved in build/options.toml; the manifest has no default here',
     );
   });
 });

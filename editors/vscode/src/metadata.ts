@@ -32,6 +32,8 @@ export interface ProjectOption {
   type: 'bool' | 'enum' | 'string' | 'int';
   values: string[];
   value: string;
+  /** The manifest's; `null` without one on this platform. */
+  default: string | null;
   source: 'cli' | 'cache' | 'default';
   doc: string | null;
   line: number | null;
