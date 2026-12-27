@@ -93,6 +93,17 @@ describe('sidebar', () => {
         when: 'view == forge.sidebar && viewItem == option',
         group: 'inline',
       },
+      {
+        command: 'forge.run',
+        when: 'view == forge.sidebar && viewItem == program',
+        group: 'inline@1',
+      },
+      {
+        // A header-only library has nothing to build.
+        command: 'forge.build',
+        when: 'view == forge.sidebar && viewItem =~ /^(library|program)$/',
+        group: 'inline@2',
+      },
     ]);
     const registered = await vscode.commands.getCommands(true);
     for (const { command, category } of contributes.commands) {

@@ -1,0 +1,330 @@
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import type { Api } from '../../src/extension';
+import { VisualStudioError } from '../../src/visualStudio';
+import { activate, workspaceFile } from './support';
+
+describe('build and run', function () {
+  // A real compiler, and Visual Studio's scripts where they are needed.
+  this.timeout(180_000);
+
+  const folder = workspaceFile('to run (here)').fsPath;
+  const file = (...parts: string[]) => path.join(folder, ...parts);
+  const manifest = file('project.toml');
+  const program = (name: string) =>
+    file('build', 'debug', 'bin', process.platform === 'win32' ? `${name}.exe` : name);
+  const problems = (name: string) =>
+    vscode.languages.getDiagnostics(vscode.Uri.file(file(name)));
+
+  let api: Api;
+  let ui: Api['ui'];
+  let good: string;
+  /** What the pickers offered, by their titles. */
+  let offered: { title?: string; items: vscode.QuickPickItem[] }[];
+  /** Why the real builds are skipped, if they are. */
+  let noCompiler: string | undefined;
+
+  before(async () => {
+    api = await activate();
+    ui = { ...api.ui };
+    await api.store.refresh();
+    await api.store.select(manifest);
+    good = fs.readFileSync(file('main.c'), 'utf8');
+  });
+  beforeEach(() => {
+    offered = [];
+    // The first entry of every picker: of the installs, the newest.
+    api.ui.pick = (items, options) => {
+      offered.push({ title: options.title, items });
+      return Promise.resolve(items[0]);
+    };
+    api.ui.error = () => Promise.resolve(undefined);
+    api.ui.confirm = () => Promise.reject(new Error('asked to stop a build'));
+  });
+  afterEach(() => {
+    Object.assign(api.ui, ui);
+    fs.writeFileSync(file('main.c'), good);
+  });
+  after(async () => {
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    // The other tests expect the first project.
+    await api.store.select(api.store.manifests[0]);
+  });
+
+  /** Skips a test that needs a compiler on a Windows without Visual Studio. */
+  async function compiles(test: Mocha.Context): Promise<void> {
+    const compiler = api.store.lastGood?.platform.compiler;
+    assert.ok(compiler);
+    try {
+      await api.builds.host.environment(compiler);
+    } catch (error) {
+      if (!(error instanceof VisualStudioError && /No Visual Studio/.test(error.message))) {
+        throw error;
+      }
+      noCompiler = error.message;
+    }
+    if (noCompiler) {
+      console.log(`      skipped: ${noCompiler}`);
+      test.skip();
+    }
+  }
+
+  const programOf = (task: vscode.Task) =>
+    (task.definition as { program?: string }).program;
+
+  /** Resolves with the next run task that ends, and its exit code. */
+  function nextRun(): Promise<{ task: vscode.Task; code: number | undefined }> {
+    return new Promise((resolve) => {
+      const listening = vscode.tasks.onDidEndTaskProcess(({ execution, exitCode }) => {
+        if (programOf(execution.task)) {
+          listening.dispose();
+          resolve({ task: execution.task, code: exitCode });
+        }
+      });
+    });
+  }
+
+  /** The programs that start running from now on. */
+  function runs() {
+    const started: string[] = [];
+    const listening = vscode.tasks.onDidStartTask(({ execution }) => {
+      const program = programOf(execution.task);
+      if (program) {
+        started.push(program);
+      }
+    });
+    return { started, dispose: () => void listening.dispose() };
+  }
+
+  it('has Build as a build task, in the status bar and on the palette', async () => {
+    const tasks = await vscode.tasks.fetchTasks({ type: 'forge' });
+    assert.deepEqual(
+      tasks.map(({ name, source, group }) => [name, source, group?.id]),
+      [['build', 'forge', vscode.TaskGroup.Build.id]],
+    );
+    assert.equal(api.statusBar.build.command, 'forge.build');
+    const extension = vscode.extensions.getExtension('bantunesfranco.forge-build');
+    const { contributes } = extension?.packageJSON as {
+      contributes: {
+        menus: { commandPalette: { command: string; when: string }[] };
+        configuration: { properties: Record<string, { scope: string; default: unknown }> };
+      };
+    };
+    const when = (id: string) =>
+      contributes.menus.commandPalette.find(({ command }) => command === id)?.when;
+    assert.equal(when('forge.build'), 'forge.canSelect');
+    assert.equal(when('forge.run'), 'forge.canSelect');
+    assert.equal(when('forge.selectVisualStudio'), 'forge.onWindows && isWorkspaceTrusted');
+    const setting = contributes.configuration.properties['forge.visualStudioPath'];
+    assert.deepEqual([setting.scope, setting.default], ['machine', '']);
+  });
+
+  it('saves, builds, and puts what the compiler says in the Problems panel', async function () {
+    await compiles(this);
+    const document = await vscode.workspace.openTextDocument(file('main.c'));
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(document.uri, new vscode.Position(4, 0), '  int missing = nothing;\n');
+    await vscode.workspace.applyEdit(edit);
+    assert.equal(document.isDirty, true);
+
+    assert.equal(await api.builds.build({ manifest }), false);
+    assert.equal(document.isDirty, false);
+    const [error, ...more] = problems('main.c').filter(
+      ({ severity }) => severity === vscode.DiagnosticSeverity.Error,
+    );
+    assert.deepEqual(more, []);
+    assert.equal(error.range.start.line, 4);
+    assert.match(error.message, /nothing/);
+    assert.equal(error.source, 'forge');
+    // The manifest's own are another matter.
+    assert.deepEqual(vscode.languages.getDiagnostics(vscode.Uri.file(manifest)), []);
+    // Where several installs were offered, the choice is saved for the user.
+    const picker = offered.find(({ title }) => title === 'Select Visual Studio');
+    if (picker) {
+      assert.ok(picker.items.length > 1);
+      const config = vscode.workspace.getConfiguration('forge');
+      assert.equal(config.inspect('visualStudioPath')?.globalValue, picker.items[0].detail);
+    }
+
+    fs.writeFileSync(file('main.c'), good);
+    assert.equal(await api.builds.build({ manifest }), true);
+    assert.deepEqual(problems('main.c'), []);
+    assert.ok(fs.existsSync(program('hello')));
+  });
+
+  it('does not build what cannot be saved', async function () {
+    await compiles(this);
+    const document = await vscode.workspace.openTextDocument(file('main.c'));
+    await vscode.window.showTextDocument(document);
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(document.uri, new vscode.Position(0, 0), '/* mine */\n');
+    await vscode.workspace.applyEdit(edit);
+    // Changed by someone else too, so VS Code will not write over it.
+    fs.writeFileSync(file('main.c'), `${good}/* theirs, and longer */\n`);
+    fs.rmSync(program('hello'), { force: true });
+    try {
+      assert.equal(await api.builds.build({ manifest }), false);
+      assert.equal(document.isDirty, true);
+      assert.equal(fs.existsSync(program('hello')), false);
+    } finally {
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    }
+  });
+
+  it('builds only the target of the row whose button is clicked', async function () {
+    await compiles(this);
+    fs.rmSync(file('build'), { recursive: true, force: true });
+    const rows = (await api.sidebar.getChildren()) ?? [];
+    const library = rows.flatMap((row) => row.children ?? []).find((row) => row.name === 'greet');
+    assert.ok(library);
+    assert.equal(await vscode.commands.executeCommand('forge.build', library), true);
+    assert.ok(fs.readdirSync(file('build', 'debug', 'lib')).length > 0);
+    assert.equal(fs.existsSync(program('hello')), false);
+  });
+
+  it('runs a program once it is built, and not after a failed build', async function () {
+    await compiles(this);
+    fs.rmSync(file('ran.txt'), { force: true });
+    const ran = nextRun();
+    await vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+    const { task, code } = await ran;
+    assert.equal(code, 0);
+    assert.ok(fs.existsSync(file('ran.txt')));
+    // A process, not a shell, with the environment that the build had.
+    assert.ok(task.execution instanceof vscode.ProcessExecution);
+    assert.deepEqual(task.execution.args, ['-m', manifest, 'run', 'hello']);
+    const env = await api.builds.host.environment(
+      api.store.lastGood?.platform.compiler ?? '',
+    );
+    assert.equal(task.execution.options?.env?.INCLUDE, env?.INCLUDE);
+    assert.equal(task.execution.options?.env?.ELECTRON_RUN_AS_NODE, undefined);
+
+    fs.writeFileSync(file('main.c'), 'int main(void) { return nothing; }\n');
+    const watched = runs();
+    try {
+      await vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+      assert.deepEqual(watched.started, []);
+    } finally {
+      watched.dispose();
+    }
+  });
+
+  it('runs the chosen program from the palette, and asks if that is not one', async function () {
+    await compiles(this);
+    const watched = runs();
+    try {
+      // Two programs and the target "all": it asks, and a closed picker runs nothing.
+      api.ui.pick = (items, options) => {
+        offered.push({ title: options.title, items });
+        return Promise.resolve(undefined);
+      };
+      await vscode.commands.executeCommand('forge.run');
+      assert.deepEqual(
+        offered.map(({ items }) => items.map(({ label }) => label)),
+        [['hello', 'other']],
+      );
+      assert.deepEqual(watched.started, []);
+
+      await api.store.setTarget(manifest, 'other');
+      const ran = nextRun();
+      await vscode.commands.executeCommand('forge.run');
+      const { task, code } = await ran;
+      assert.deepEqual([programOf(task), code], ['other', 0]);
+      assert.equal(offered.length, 1);
+    } finally {
+      watched.dispose();
+      await api.store.setTarget(manifest, null);
+    }
+  });
+
+  /** Holds the project's lock, as a build would, until stopped or released. */
+  function hold() {
+    let release!: () => void;
+    let stopped = false;
+    const done = api.builds.operations.run(
+      manifest,
+      { what: 'a build', confirm: () => Promise.resolve(false) },
+      (token) =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+          token.onCancellationRequested(() => {
+            stopped = true;
+            resolve();
+          });
+        }),
+    );
+    return { done, release: () => release(), stopped: () => stopped };
+  }
+
+  it('asks before a second build of a project, and stops the first', async function () {
+    await compiles(this);
+    const first = hold();
+    const questions: string[] = [];
+    let answer = false;
+    api.ui.confirm = (message) => {
+      questions.push(message);
+      return Promise.resolve(answer);
+    };
+    assert.equal(await api.builds.build({ manifest }), false);
+    assert.equal(first.stopped(), false);
+    assert.match(questions[0], /a build of torun/);
+
+    answer = true;
+    assert.equal(await api.builds.build({ manifest }), true);
+    assert.equal(first.stopped(), true);
+    assert.equal(questions.length, 2);
+  });
+
+  it('stops a build whose task is terminated', async () => {
+    const first = hold();
+    // Never answered, so the second one stays in its terminal.
+    const asked = new Promise<void>((resolve) => {
+      api.ui.confirm = () => {
+        resolve();
+        return new Promise<boolean>(() => {});
+      };
+    });
+    const started = new Promise<vscode.TaskExecution>((resolve) => {
+      const listening = vscode.tasks.onDidStartTask(({ execution }) => {
+        listening.dispose();
+        resolve(execution);
+      });
+    });
+    const second = api.builds.build({ manifest });
+    await asked;
+    (await started).terminate();
+    assert.equal(await second, false);
+    assert.equal(first.stopped(), false);
+    first.release();
+    await first.done;
+  });
+
+  it('says why Visual Studio cannot be loaded, and builds nothing', async function () {
+    await compiles(this);
+    const needed =
+      (await api.builds.host.environment(api.store.lastGood?.platform.compiler ?? '')) !==
+      undefined;
+    if (!needed) {
+      this.skip();
+    }
+    const config = () => vscode.workspace.getConfiguration('forge');
+    const before = config().inspect<string>('visualStudioPath')?.globalValue;
+    const set = (value: string | undefined) =>
+      config().update('visualStudioPath', value, vscode.ConfigurationTarget.Global);
+    const shown: string[][] = [];
+    api.ui.error = (...message) => Promise.resolve(void shown.push(message));
+    fs.rmSync(program('hello'), { force: true });
+    try {
+      await set(file('no Visual Studio here'));
+      assert.equal(await api.builds.build({ manifest }), false);
+    } finally {
+      await set(before);
+    }
+    const [[message, ...buttons]] = shown;
+    assert.match(message, /vcvarsall\.bat.*forge\.visualStudioPath/);
+    assert.deepEqual(buttons, ['Open Setting', 'Show Output']);
+    assert.equal(fs.existsSync(program('hello')), false);
+  });
+});

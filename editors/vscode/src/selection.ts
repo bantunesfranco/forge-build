@@ -69,6 +69,21 @@ export function targetChoices(state: ProjectState): Choice<string | null>[] {
   ];
 }
 
+/** The programs of the project, the chosen one marked. */
+export function programChoices(state: ProjectState): Choice<string>[] {
+  const { target } = selection(state);
+  return (state.lastGood?.targets ?? [])
+    .filter(({ kind }) => kind === 'bin')
+    .map(({ name }) => choice(name, name, name === target));
+}
+
+/** The chosen program, else the only one; `undefined` if one has to be picked. */
+export function programToRun(state: ProjectState): string | undefined {
+  const programs = programChoices(state);
+  return (programs.find(({ current }) => current) ?? (programs.length === 1 ? programs[0] : undefined))
+    ?.value;
+}
+
 /** What a project is called: by its manifest, once forge has read it. */
 export function projectName({ manifest, lastGood }: ProjectState): string {
   return lastGood?.name ?? path.basename(path.dirname(manifest));

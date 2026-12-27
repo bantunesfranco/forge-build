@@ -6,9 +6,10 @@ So far it:
 
 - highlights the manifest, `project.toml`: tables, keys, strings, numbers, visibility words (`public`, `private`), condition names such as `windows` or `gcc_like`, and `${...}` lookups, with comment toggling and bracket matching;
 - shows forge's errors and warnings in the manifest and in the Problems panel, when it is opened, saved or changed on disk. Forge stops at the first error, so one shows at a time. It underlines the whole line.
-- has a **Forge** view in the activity bar with the profile, target, libraries, programs and options of the project.
+- has a **Forge** view in the activity bar with the profile, target, libraries, programs and options of the project;
+- builds and runs the project, with what the compiler says in the Problems panel.
 
-There are no build or run commands and no test view yet.
+There is no test view yet.
 
 ## Sidebar
 
@@ -16,29 +17,52 @@ There are no build or run commands and no test view yet.
 Profile: debug
 Target: all
 ▾ Libraries
-    textkit
+    textkit                  🔨
 ▾ Programs
-    testing
+    testing                ▶ 🔨
 ▾ Options
     lib_kind = static        ✎
 ```
 
-- **Profile** and **Target** open a picker when clicked, as do the two entries for them in the status bar. The target is `all` or one library or program; nothing builds it yet. Both are remembered for each project of the workspace. The profile is the extension's own: forge in a terminal does not see it. A chosen profile that the manifest no longer declares goes back to `debug`.
+- **Profile** and **Target** open a picker when clicked, as do the two entries for them in the status bar. The target is `all` or one library or program, and is what **Build** builds. Both are remembered for each project of the workspace. The profile is the extension's own: forge in a terminal does not see it. A chosen profile that the manifest no longer declares goes back to `debug`.
 - A click on a library, program or option opens the manifest where it is declared. An empty group is hidden. Header-only and shared libraries are marked. Dependencies are not listed.
 - The pencil on an option changes its value: a picker for `bool` and `enum`, an input box for `string` and `int`. Forge saves it in `build/options.toml`, as `--opt` does, so the terminal uses it too. If forge refuses the value, its message is shown and nothing changes. The option's tooltip has its `doc`, its type and where the value comes from.
 - With several `project.toml` files in the workspace, a **Project** row on top picks the one shown.
 - While the manifest is broken, a warning row shows forge's error (click it to go there), over what was read last.
 - The **⟳** button reads the projects again. Saving a manifest, and adding or removing a C or C++ file, does so by itself.
 
-The commands are **Forge: Refresh**, **Select Profile**, **Select Target** and **Select Project**.
+The commands are **Forge: Build**, **Run**, **Refresh**, **Select Profile**, **Select Target**, **Select Project** and, on Windows, **Select Visual Studio**.
+
+## Build and run
+
+- **Build** builds the chosen target in the chosen profile. It is in the status bar and the command palette, and is a VS Code build task, so **Run Build Task** (Ctrl+Shift+B) finds it. The tools button on a library or program (🔨 above) builds that one. A header-only library has none, as there is nothing to build.
+- Forge's output shows in a terminal panel. Ctrl+C in it, **Terminate Task** or closing it stops the build; what is finished is kept.
+- Errors and warnings of gcc, clang and MSVC go to the Problems panel, with their notes, and the next build of the project replaces them. Linker errors name no line of a file, so they show in the terminal only.
+- **▶** builds a program and, if that succeeds, runs it with `forge run` in a terminal of its own, where it can be typed into and Ctrl+C reaches it. **Forge: Run** runs the chosen target if that is a program, else the only program, else it asks.
+- Changed files are saved first. If one cannot be saved, nothing is built.
+- A project has one build at a time: asking for another asks whether to stop the first. A running program does not count, but on Windows its `.exe` cannot be linked again until it has ended; the linker then says `cannot open ... for writing`.
+
+A task of your own in `.vscode/tasks.json` can name what to build:
+
+```json
+{ "type": "forge", "manifest": "app/project.toml", "target": "app", "label": "build app" }
+```
+
+Without `manifest` it builds the current project, without `target` the chosen one.
+
+## Visual Studio
+
+On Windows `cl` is on the PATH only in a Developer Command Prompt. If the project is built with MSVC or clang-cl and `cl` is not on the PATH, the extension runs the `vcvarsall.bat` of a Visual Studio with the C++ tools, Build Tools included, and gives that environment to the forge it starts for builds and runs. VS Code and its other terminals do not see it.
+
+With one install there is nothing to do. With several it asks once, and saves the choice in the user setting `forge.visualStudioPath`; **Forge: Select Visual Studio** asks again. That setting is an installation folder, such as `C:\Program Files\Microsoft Visual Studio\2022\Community`, and can also name one that is not found by itself. A workspace cannot set it, as a script in that folder is run. A folder with `&`, `^` or `%` in its name is refused: Microsoft's own scripts do not work there. The environment is loaded once, until the setting changes or the window reloads; what the script prints is in the **Forge** output channel.
 
 ## Forge
 
-The errors and the sidebar need a forge that has `forge metadata`, 0.5.0 or newer, installed on the same machine (in a remote window, on the remote one). Highlighting needs none. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge inside the project folder is never picked up.
+The errors, the sidebar and the builds need a forge that has `forge metadata`, 0.5.0 or newer, installed on the same machine (in a remote window, on the remote one). Highlighting needs none. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge inside the project folder is never picked up.
 
 If forge is missing, too old or fails, nothing is underlined. The sidebar says so, with links to the releases page and to `forge.path`, and the **Forge** output channel says what was run and why it failed.
 
-It asks forge about the project the sidebar shows (at first, the first `project.toml` of the workspace by path), and about each one you open or save. `build/` and `node_modules/` are not searched. In an untrusted workspace it never starts forge, so only highlighting works there.
+It asks forge about the project the sidebar shows (at first, the first `project.toml` of the workspace by path), and about each one you open or save. `build/` and `node_modules/` are not searched. In an untrusted workspace it never starts forge, so only highlighting works there: nothing is built or run.
 
 ## Install
 
@@ -75,7 +99,7 @@ pnpm run test:vscode   # tests inside VS Code, which is downloaded into .vscode-
 pnpm run package       # writes forge-build-<version>.vsix
 ```
 
-Both kinds of test run a real forge: the one `FORGE_BIN` names, else `../../target/debug/forge`, so run `cargo build --locked` in the repository root first.
+Both kinds of test run a real forge: the one `FORGE_BIN` names, else `../../target/debug/forge`, so run `cargo build --locked` in the repository root first. Some of them compile with the system's compiler. On Windows that needs `cl` on the PATH or a Visual Studio with the C++ tools; without either, those tests are skipped and say so.
 
 On Linux without a display, run `xvfb-run -a pnpm run test:vscode`.
 

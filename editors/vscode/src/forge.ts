@@ -4,6 +4,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { Readable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 
 /** What a `vscode.CancellationToken` is, as far as this needs one. */
 export interface StopToken {
@@ -25,6 +27,8 @@ export interface RunOptions {
   env?: NodeJS.ProcessEnv;
   onStdout?: (text: string) => void;
   onStderr?: (text: string) => void;
+  /** Stderr as forge wrote it, in the same pieces. */
+  onStderrBytes?: (chunk: Buffer) => void;
   /**
    * Stopping closes forge's stdin, which `--interrupt-on-stdin-close` takes as
    * Ctrl-C (the caller passes it), and kills forge if it then does not end.
@@ -136,6 +140,25 @@ export async function stopAllForge(): Promise<void> {
   await Promise.all(all.map((one) => one.ended));
 }
 
+/** Gives what a stream holds as bytes, and decoded with characters kept whole. */
+function listen(
+  stream: Readable,
+  onText?: (text: string) => void,
+  onBytes?: (chunk: Buffer) => void,
+): void {
+  const decoder = new StringDecoder('utf8');
+  const give = (text: string) => {
+    if (text) {
+      onText?.(text);
+    }
+  };
+  stream.on('data', (chunk: Buffer) => {
+    onBytes?.(chunk);
+    give(decoder.write(chunk));
+  });
+  stream.on('end', () => give(decoder.end()));
+}
+
 /**
  * Runs forge with `args`. Its stdin stays open until it ends or is stopped.
  * Any exit code is a result; it rejects with a `ForgeStartError` when forge
@@ -200,8 +223,8 @@ export function runForge(args: string[], opts: RunOptions): Promise<RunResult> {
 
     // It may end without reading its stdin.
     child.stdin.on('error', () => {});
-    child.stdout.setEncoding('utf8').on('data', (text: string) => opts.onStdout?.(text));
-    child.stderr.setEncoding('utf8').on('data', (text: string) => opts.onStderr?.(text));
+    listen(child.stdout, opts.onStdout);
+    listen(child.stderr, opts.onStderr, opts.onStderrBytes);
     child.on('error', (error) => {
       // Without a pid it never started; else a kill failed.
       if (child.pid === undefined) {

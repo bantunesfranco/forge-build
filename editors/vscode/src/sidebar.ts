@@ -18,13 +18,18 @@ export interface Ui {
     options: vscode.QuickPickOptions,
   ): PromiseLike<T | undefined>;
   input(options: vscode.InputBoxOptions): PromiseLike<string | undefined>;
-  error(message: string): PromiseLike<unknown>;
+  /** With buttons, resolves with the one chosen. */
+  error(message: string, ...actions: string[]): PromiseLike<unknown>;
+  /** A question that must be answered: `true` for `action`. */
+  confirm(message: string, action: string): PromiseLike<boolean>;
 }
 
 export const windowUi = (): Ui => ({
   pick: (items, options) => vscode.window.showQuickPick(items, options),
   input: (options) => vscode.window.showInputBox(options),
-  error: (message) => vscode.window.showErrorMessage(message),
+  error: (message, ...actions) => vscode.window.showErrorMessage(message, ...actions),
+  confirm: async (message, action) =>
+    (await vscode.window.showWarningMessage(message, { modal: true }, action)) === action,
 });
 
 export interface Sidebar {

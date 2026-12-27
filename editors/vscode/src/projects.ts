@@ -11,6 +11,8 @@ export interface ProjectState {
   readonly profile: string | undefined;
   /** The chosen library or program, which may be gone; without one, all. */
   readonly target: string | undefined;
+  /** The project's root, which compilers' paths are relative to. */
+  readonly root: string | undefined;
   /** What forge last made of the manifest; stays while it is broken. */
   readonly lastGood: Project | undefined;
   readonly diagnostics: readonly Diagnostic[];
@@ -118,6 +120,7 @@ export class ProjectStore {
       manifest,
       profile,
       target,
+      root: loaded?.root,
       lastGood: loaded?.lastGood,
       diagnostics: loaded?.diagnostics ?? [],
       problem: loaded?.problem,
@@ -203,7 +206,7 @@ export class ProjectStore {
   private entry(manifest: string): Loaded {
     let entry = this.loaded.get(manifest);
     if (!entry) {
-      entry = { lastGood: undefined, diagnostics: [], problem: undefined };
+      entry = { root: undefined, lastGood: undefined, diagnostics: [], problem: undefined };
       this.loaded.set(manifest, entry);
     }
     return entry;
@@ -263,6 +266,7 @@ export class ProjectStore {
   private apply(manifest: string, entry: Loaded, result: LoadResult): void {
     const answered = 'metadata' in result ? result.metadata : undefined;
     Object.assign(entry, {
+      root: answered?.project ? answered.root : entry.root,
       lastGood: answered?.project ?? entry.lastGood,
       // Without an answer nothing is known to be wrong with the manifest.
       diagnostics: answered?.diagnostics ?? [],

@@ -2,6 +2,8 @@ import * as assert from 'node:assert/strict';
 import type { Project } from '../../src/metadata';
 import {
   profileChoices,
+  programChoices,
+  programToRun,
   projectChoices,
   selection,
   statusTexts,
@@ -91,6 +93,32 @@ describe('selection', () => {
     // A picker would draw an icon for `$(zap)`.
     assert.ok(!first.label.includes('$('), first.label);
     assert.equal(first.label.replaceAll('\u200B', ''), 'a $(zap) [x](command:y)');
+  });
+
+  it('runs the chosen program, else the only one, else one to be asked for', async () => {
+    const two = {
+      ...PROJECT,
+      targets: [...PROJECT.targets, { name: 'tool', kind: 'bin' as const, line: 4 }],
+    };
+    const { store } = await storeOf({ [A]: loaded(PROJECT), [B]: loaded(two) });
+    // Only the current project is loaded by itself.
+    await store.load(B);
+    assert.equal(programToRun(store.state(A)), 'app');
+    // A chosen library does not change which program there is to run.
+    await store.setTarget(A, 'core');
+    assert.equal(programToRun(store.state(A)), 'app');
+    assert.equal(programToRun(store.state(B)), undefined);
+    await store.setTarget(B, 'core');
+    assert.equal(programToRun(store.state(B)), undefined);
+    await store.setTarget(B, 'tool');
+    assert.equal(programToRun(store.state(B)), 'tool');
+    assert.deepEqual(
+      programChoices(store.state(B)).map(({ label, value, current }) => [label, value, current]),
+      [
+        ['app', 'app', false],
+        ['tool', 'tool', true],
+      ],
+    );
   });
 
   it('writes the status bar texts, names as plain text', () => {

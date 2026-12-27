@@ -1,7 +1,7 @@
 {
   "name": "forge-build",
   "displayName": "Forge",
-  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml, forge's errors in it, and a sidebar for the project's profile, targets and options.",
+  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml, forge's errors in it, a sidebar for the project, and build and run with compiler errors in the Problems panel.",
   "version": "0.1.0",
   "publisher": "bantunesfranco",
   "private": true,
@@ -85,6 +85,23 @@
         "title": "Edit Option",
         "category": "Forge",
         "icon": "$(edit)"
+      },
+      {
+        "command": "forge.build",
+        "title": "Build",
+        "category": "Forge",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "forge.run",
+        "title": "Run",
+        "category": "Forge",
+        "icon": "$(play)"
+      },
+      {
+        "command": "forge.selectVisualStudio",
+        "title": "Select Visual Studio",
+        "category": "Forge"
       }
     ],
     "menus": {
@@ -108,6 +125,18 @@
         {
           "command": "forge.editOption",
           "when": "false"
+        },
+        {
+          "command": "forge.build",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.run",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.selectVisualStudio",
+          "when": "forge.onWindows && isWorkspaceTrusted"
         }
       ],
       "view/title": [
@@ -122,6 +151,16 @@
           "command": "forge.editOption",
           "when": "view == forge.sidebar && viewItem == option",
           "group": "inline"
+        },
+        {
+          "command": "forge.run",
+          "when": "view == forge.sidebar && viewItem == program",
+          "group": "inline@1"
+        },
+        {
+          "command": "forge.build",
+          "when": "view == forge.sidebar && viewItem =~ /^(library|program)$/",
+          "group": "inline@2"
         }
       ]
     },
@@ -133,6 +172,12 @@
           "default": "forge",
           "scope": "machine",
           "markdownDescription": "The forge to run: a name to look up on the PATH, or an absolute path. On Windows it must be an `.exe`."
+        },
+        "forge.visualStudioPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Windows only: the installation folder of the Visual Studio whose environment builds use when `cl` is not on the PATH. Empty: the one found, or asked for."
         }
       }
     },
@@ -153,6 +198,29 @@
         "language": "forge-manifest",
         "scopeName": "source.forge-manifest",
         "path": "./syntaxes/forge-manifest.tmLanguage.json"
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "forge",
+        "properties": {
+          "manifest": {
+            "type": "string",
+            "description": "The project.toml, relative to the workspace folder. Without it, the current project."
+          },
+          "target": {
+            "type": "string",
+            "description": "The library or program to build. Without it, the chosen target."
+          },
+          "program": {
+            "type": "string",
+            "description": "Set by Forge: Run."
+          },
+          "request": {
+            "type": "number",
+            "description": "Set by the extension."
+          }
+        }
       }
     ]
   },

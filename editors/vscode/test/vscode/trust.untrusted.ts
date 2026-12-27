@@ -5,7 +5,7 @@ import { activate, workspaceFile } from './support';
 describe('an untrusted workspace', () => {
   it('starts no forge', async () => {
     assert.equal(vscode.workspace.isTrusted, false);
-    const { store, sidebar } = await activate();
+    const { store, sidebar, builds } = await activate();
     const manifest = workspaceFile('project.toml');
     await vscode.workspace.openTextDocument(manifest);
     // A trusted one would have an error here, once this resolves.
@@ -16,5 +16,10 @@ describe('an untrusted workspace', () => {
     assert.deepEqual(vscode.languages.getDiagnostics(manifest), []);
     // No rows, so VS Code shows the welcome text about trust.
     assert.deepEqual(await sidebar.getChildren(), []);
+    // Nothing builds or runs. VS Code itself would ask for trust before it
+    // listed or started a task, so none may be asked of it.
+    assert.equal(await builds.build({ manifest: manifest.fsPath }), false);
+    await builds.run({ manifest: manifest.fsPath, name: 'anything' });
+    assert.deepEqual(vscode.tasks.taskExecutions, []);
   });
 });
