@@ -6,7 +6,7 @@
 //! parse the rewritten text with the `toml` crate. Table headers and inline
 //! tables keep their normal TOML meaning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use toml_parser::decoder::Encoding;
@@ -78,33 +78,72 @@ pub fn parse_flat(src: &str) -> Result<toml::Table, FlatError> {
 
 /// Like [`parse_flat`], and says on which line each table and key is.
 pub fn parse_located(src: &str) -> Result<(toml::Table, Locations), FlatError> {
+    parse_all(src).map_err(|mut errors| errors.swap_remove(0))
+}
+
+/// Like [`parse_located`], but gives every error of a text that is not valid,
+/// first the one `parse_located` gives. There is at least one.
+pub fn parse_all(src: &str) -> Result<(toml::Table, Locations), Vec<FlatError>> {
     let source = Source::new(src);
     let tokens = source.lex().into_vec();
     let mut events: Vec<Event> = Vec::new();
     let mut errors: Vec<ParseError> = Vec::new();
     toml_parser::parser::parse_document(&tokens, &mut |e: Event| events.push(e), &mut errors);
-    if let Some(err) = errors.first() {
-        let at = err
-            .unexpected()
-            .or_else(|| err.context())
-            .map_or(src.len(), |s| s.start());
-        return Err(FlatError {
-            line: line_of(src, at),
+    let line = |span: Option<Span>| line_of(src, span.map_or(src.len(), |s| s.start()));
+    let mut found: Vec<FlatError> = errors
+        .iter()
+        .map(|err| FlatError {
+            line: line(err.unexpected().or_else(|| err.context())),
             message: err.description().to_owned(),
-        });
-    }
+        })
+        .collect();
+    // The line of the first bracket that is never closed.
+    let unclosed = errors
+        .iter()
+        .filter(|e| matches!(e.description(), "unclosed array" | "unclosed inline table"))
+        .map(|e| line(e.context()))
+        .min();
 
-    let (replacements, locations) = scan(source, &events)?;
+    let (replacements, locations) = scan(source, &events, &mut found);
     let mut rewritten = src.to_owned();
     for (span, key) in replacements.iter().rev() {
         rewritten.replace_range(span.start()..span.end(), key);
     }
 
-    let table = toml::from_str::<toml::Table>(&rewritten).map_err(|e| FlatError {
-        line: e.span().map_or(1, |s| line_of(&rewritten, s.start)),
-        message: e.message().to_owned(),
-    })?;
-    Ok((table, locations))
+    match toml::from_str::<toml::Table>(&rewritten) {
+        Ok(table) if found.is_empty() => return Ok((table, locations)),
+        Ok(_) => {}
+        Err(first) => {
+            // `from_str` stops at its first error.
+            let (_, mut all) = toml::de::DeTable::parse_recoverable(&rewritten);
+            if all.is_empty() {
+                all.push(first);
+            }
+            found.extend(all.iter().map(|e| FlatError {
+                line: e.span().map_or(1, |s| line_of(&rewritten, s.start)),
+                message: e.message().to_owned(),
+            }));
+        }
+    }
+    Err(without_followers(found, unclosed))
+}
+
+/// The errors less those that only follow from an earlier one: the second one
+/// of a line, and every one after the first from the line of a bracket that is
+/// never closed, because what follows it is read as its content.
+fn without_followers(errors: Vec<FlatError>, unclosed: Option<usize>) -> Vec<FlatError> {
+    let mut lines = BTreeSet::new();
+    let mut inside_seen = false;
+    errors
+        .into_iter()
+        .filter(|e| {
+            if unclosed.is_some_and(|from| e.line >= from) {
+                !std::mem::replace(&mut inside_seen, true)
+            } else {
+                lines.insert(e.line)
+            }
+        })
+        .collect()
 }
 
 /// One-based line of the byte offset `at`. Rewriting never adds or removes
@@ -120,11 +159,12 @@ fn line_of(src: &str, at: usize) -> usize {
 
 /// Finds every dotted key of a table body (outside headers, inline tables and
 /// arrays) and the quoted single key that replaces it, and records where each
-/// table header and each key is.
+/// table header and each key is. A key that cannot be rewritten goes to `errors`.
 fn scan(
     source: Source<'_>,
     events: &[Event],
-) -> Result<(Vec<(Span, String)>, Locations), FlatError> {
+    errors: &mut Vec<FlatError>,
+) -> (Vec<(Span, String)>, Locations) {
     let mut out = Vec::new();
     let mut locations = Locations::default();
     let mut in_header = false;
@@ -142,10 +182,15 @@ fn scan(
             }
             EventKind::StdTableClose | EventKind::ArrayTableClose => {
                 in_header = false;
-                table = decode_run(source, &header)?.join(".");
-                if let Some(&(first, _)) = header.first() {
-                    let line = line_of(source.input(), first.start());
-                    locations.tables.entry(table.clone()).or_insert(line);
+                match decode_run(source, &header) {
+                    Ok(parts) => {
+                        table = parts.join(".");
+                        if let Some(&(first, _)) = header.first() {
+                            let line = line_of(source.input(), first.start());
+                            locations.tables.entry(table.clone()).or_insert(line);
+                        }
+                    }
+                    Err(e) => errors.push(e),
                 }
             }
             EventKind::SimpleKey if in_header => header.push((ev.span(), ev.encoding())),
@@ -153,20 +198,33 @@ fn scan(
             EventKind::InlineTableClose => inline_depth = inline_depth.saturating_sub(1),
             EventKind::ArrayOpen => array_depth += 1,
             EventKind::ArrayClose => array_depth = array_depth.saturating_sub(1),
+            // Neither a header nor a key goes on to the next line, also a broken one.
+            EventKind::Newline => {
+                in_header = false;
+                run.clear();
+            }
             EventKind::SimpleKey if inline_depth == 0 && array_depth == 0 => {
                 run.push((ev.span(), ev.encoding()));
             }
             EventKind::KeyValSep if !in_header && inline_depth == 0 && array_depth == 0 => {
                 if run.len() > 1 {
-                    let parts = decode_run(source, &run)?;
-                    if let Some(bad) = parts.iter().find(|p| p.contains('.')) {
-                        return Err(FlatError {
-                            line: line_of(source.input(), run[0].0.start()),
-                            message: format!("key segment `{bad}` must not contain `.`"),
-                        });
+                    match decode_run(source, &run) {
+                        Ok(parts) => {
+                            if let Some(bad) = parts.iter().find(|p| p.contains('.')) {
+                                errors.push(FlatError {
+                                    line: line_of(source.input(), run[0].0.start()),
+                                    message: format!("key segment `{bad}` must not contain `.`"),
+                                });
+                            } else {
+                                let whole = Span::new_unchecked(
+                                    run[0].0.start(),
+                                    run[run.len() - 1].0.end(),
+                                );
+                                out.push((whole, quote(&parts.join("."))));
+                            }
+                        }
+                        Err(e) => errors.push(e),
                     }
-                    let whole = Span::new_unchecked(run[0].0.start(), run[run.len() - 1].0.end());
-                    out.push((whole, quote(&parts.join("."))));
                 }
                 // A key that does not decode is reported by the TOML parser.
                 if let Ok(parts) = decode_run(source, &run) {
@@ -181,7 +239,7 @@ fn scan(
             _ => {}
         }
     }
-    Ok((out, locations))
+    (out, locations)
 }
 
 /// The decoded text of each key segment.

@@ -146,15 +146,21 @@ pub fn success(manifest: &Manifest, project: &Project) -> Metadata {
 
 /// The manifest at `path` could not be loaded because of `error`.
 pub fn failure(path: &Path, error: &ConfigError) -> Metadata {
-    let (message, at) = error.split();
-    let diagnostic = Diagnostic {
-        severity: "error",
-        // a TOML error ends in a newline
-        message: message.trim_end().to_owned(),
-        file: at.map(|at| root_and_manifest(&at.path).1),
-        line: at.map(|at| at.line),
-    };
-    document(path, None, vec![diagnostic])
+    let diagnostics = error
+        .each()
+        .into_iter()
+        .map(|error| {
+            let (message, at) = error.split();
+            Diagnostic {
+                severity: "error",
+                // a TOML error ends in a newline
+                message: message.trim_end().to_owned(),
+                file: at.map(|at| root_and_manifest(&at.path).1),
+                line: at.map(|at| at.line),
+            }
+        })
+        .collect();
+    document(path, None, diagnostics)
 }
 
 fn document(path: &Path, project: Option<ProjectInfo>, diagnostics: Vec<Diagnostic>) -> Metadata {

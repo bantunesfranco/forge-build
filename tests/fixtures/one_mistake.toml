@@ -1,0 +1,1390 @@
+[[case]]
+manifest = """
+[lib.a]
+sources=["a.c"]
+[lib.a.test]
+sources=["t.c"]
+"""
+error = "project.toml:3: lib.a.test: `sources` is not a test table: the tests of `lib.a` are written `[lib.a.test.<name>]`"
+
+[[case]]
+manifest = """
+[workspace]
+remove.defines = ["a", ["-b", "c"]]
+"""
+error = 'project.toml:2: workspace: `remove.defines`: only `remove.flags` and `remove.link_flags` take an array as an entry, found `["-b", "c"]`'
+
+[[case]]
+manifest = """
+[profile.debug]
+remove.include.public = ["a", ["-b", "c"]]
+"""
+error = 'project.toml:2: profile.debug: `remove.include.public`: only `remove.flags` and `remove.link_flags` take an array as an entry, found `["-b", "c"]`'
+
+[[case]]
+manifest = """
+[feature.f]
+remove.system.linux = ["a", ["-b", "c"]]
+"""
+error = 'project.toml:2: feature.f: `remove.system.linux`: only `remove.flags` and `remove.link_flags` take an array as an entry, found `["-b", "c"]`'
+
+[[case]]
+manifest = """
+[lib.l]
+remove.sources = ["a", ["-b", "c"]]
+"""
+error = 'project.toml:2: lib.l: `remove.sources`: only `remove.flags` and `remove.link_flags` take an array as an entry, found `["-b", "c"]`'
+
+[[case]]
+manifest = """
+[bin.b]
+remove.deps = ["a", ["-b", "c"]]
+"""
+error = 'project.toml:2: bin.b: `remove.deps`: only `remove.flags` and `remove.link_flags` take an array as an entry, found `["-b", "c"]`'
+
+[[case]]
+manifest = """
+[test.t]
+remove.args = ["a", ["-b", "c"]]
+"""
+error = 'project.toml:2: test.t: `remove.args`: only `remove.flags` and `remove.link_flags` take an array as an entry, found `["-b", "c"]`'
+
+[[case]]
+manifest = """
+[test.t]
+remove.labels = ["a", ["-b", "c"]]
+"""
+error = 'project.toml:2: test.t: `remove.labels`: only `remove.flags` and `remove.link_flags` take an array as an entry, found `["-b", "c"]`'
+
+[[case]]
+manifest = """
+[test.t]
+remove.programs = ["a", ["-b", "c"]]
+"""
+error = 'project.toml:2: test.t: `remove.programs`: only `remove.flags` and `remove.link_flags` take an array as an entry, found `["-b", "c"]`'
+
+[[case]]
+manifest = """
+[lib.l]
+remove.flags = [[]]
+"""
+error = "project.toml:2: lib.l: `remove.flags`: a sequence cannot be empty, found `[]`"
+
+[[case]]
+manifest = """
+[lib.l]
+remove.flags = [["-a", 3]]
+"""
+error = 'project.toml:2: lib.l: `remove.flags`: every entry of a sequence must be a string, found `["-a", 3]`'
+
+[[case]]
+manifest = """
+[lib.l]
+remove.flags = [["-a", ["b"]]]
+"""
+error = 'project.toml:2: lib.l: `remove.flags`: every entry of a sequence must be a string, found `["-a", ["b"]]`'
+
+[[case]]
+manifest = """
+[lib.l]
+remove.flags = [[true]]
+"""
+error = "project.toml:2: lib.l: `remove.flags`: every entry of a sequence must be a string, found `[true]`"
+
+[[case]]
+manifest = """
+[lib.l]
+remove.link_flags.windows = [[]]
+"""
+error = "project.toml:2: lib.l: `remove.link_flags.windows`: a sequence cannot be empty, found `[]`"
+
+[[case]]
+manifest = """
+[lib.l]
+remove.link_flags.windows = [["-a", 3]]
+"""
+error = 'project.toml:2: lib.l: `remove.link_flags.windows`: every entry of a sequence must be a string, found `["-a", 3]`'
+
+[[case]]
+manifest = """
+[lib.l]
+remove.link_flags.windows = [["-a", ["b"]]]
+"""
+error = 'project.toml:2: lib.l: `remove.link_flags.windows`: every entry of a sequence must be a string, found `["-a", ["b"]]`'
+
+[[case]]
+manifest = """
+[lib.l]
+remove.link_flags.windows = [[true]]
+"""
+error = "project.toml:2: lib.l: `remove.link_flags.windows`: every entry of a sequence must be a string, found `[true]`"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+[test.engine]
+sources=["t.c"]
+"""
+error = "project.toml:3: test.engine: test `engine` has the same name as lib `engine`: test names must differ from targets and dependencies (`forge build engine` would be ambiguous)"
+
+[[case]]
+manifest = """
+[bin.engine]
+sources=["a.c"]
+[test.engine]
+sources=["t.c"]
+"""
+error = "project.toml:3: test.engine: test `engine` has the same name as bin `engine`: test names must differ from targets and dependencies (`forge build engine` would be ambiguous)"
+
+[[case]]
+manifest = """
+[dependency.engine]
+path="d"
+kind="header-only"
+[test.engine]
+sources=["t.c"]
+"""
+error = "project.toml:4: test.engine: test `engine` has the same name as dependency `engine`: test names must differ from targets and dependencies (`forge build engine` would be ambiguous)"
+
+[[case]]
+manifest = """
+name = "x"
+"""
+error = "project.toml:1: manifest: `name` is a key outside any table; keys go inside a table such as `[workspace]` (tables: workspace, option, feature, profile, dependency, lib, bin, test)"
+
+[[case]]
+manifest = """
+[option.b]
+type="bool"
+default=true
+[feature.b.yes]
+"""
+error = "project.toml:4: feature.b.yes: `yes` is not a value of option `b` (expected one of: true, false)"
+
+[[case]]
+manifest = """
+[feature.f]
+sources=["a"]
+"""
+error = "project.toml:2: feature.f: unknown key `sources`"
+
+[[case]]
+manifest = """
+[dependency.d]
+path="a"
+"""
+error = "project.toml:1: dependency.d: missing `kind` (one of: header-only, sources, cmake, prebuilt, system)"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="vendored"
+path="a"
+"""
+error = "project.toml:2: dependency.d: invalid dependency kind `vendored`; expected one of: header-only, sources, cmake, prebuilt, system"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="header-only"
+path="a"
+rev="x"
+"""
+error = "project.toml:4: dependency.d: `rev` is only valid together with `git`"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="system"
+"""
+error = "project.toml:1: dependency.d: kind `system` needs `find` (the host package name)"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="sources"
+path="a"
+sources=["x"]
+"""
+error = "project.toml:4: dependency.d: unknown key `sources`"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="sources"
+path="a"
+warnings="high"
+"""
+error = "project.toml:4: dependency.d: unknown key `warnings`"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="header-only"
+"""
+error = "project.toml:1: dependency.d: needs exactly one of `git` or `path`"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="header-only"
+path="a"
+git="u"
+rev="x"
+"""
+error = "project.toml:1: dependency.d: needs exactly one of `git` or `path`"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="system"
+find="X"
+path="a"
+"""
+error = "project.toml:1: dependency.d: kind `system` finds a host package by name; it takes neither `git`, `path` nor `rev`"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="cmake"
+path="a"
+options="x"
+"""
+error = "project.toml:4: dependency.d: `options` must be an inline table of cache variables"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="cmake"
+path="a"
+options.public={A=1}
+"""
+error = "project.toml:4: dependency.d: `options` does not accept visibility (`options.public`); `options` takes an inline table and a dotted key is a flat name here, so write `options = { public = ... }` for a table entry"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="cmake"
+path="a"
+expose={lib="x"}
+"""
+error = "project.toml:4: dependency.d: unknown key `lib` in `expose` (only `target` is supported)"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="cmake"
+path="a"
+alias="x"
+"""
+error = 'project.toml:4: dependency.d: `alias` must be an inline table, e.g. { os = { macos = "osx" } }'
+
+[[case]]
+manifest = """
+[workspace]
+requires.tool = ">=0.1"
+"""
+error = "project.toml:2: workspace: `requires` does not accept a condition (`requires.tool`); `requires` takes an inline table and a dotted key is a flat name here, so write `requires = { tool = ... }` for a table entry"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind = "cmake"
+path = "d"
+expose.target = "x"
+"""
+error = "project.toml:4: dependency.d: `expose` does not accept a condition (`expose.target`); `expose` takes an inline table and a dotted key is a flat name here, so write `expose = { target = ... }` for a table entry"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind = "cmake"
+path = "d"
+options.GLFW_X = true
+"""
+error = "project.toml:4: dependency.d: unknown condition `GLFW_X` in `options.GLFW_X`; `options` takes an inline table and a dotted key is a flat name here, so write `options = { GLFW_X = ... }` for a table entry"
+
+[[case]]
+manifest = """
+[lib.a]
+alias.arch = { x86_64 = "x" }
+"""
+error = "project.toml:2: lib.a: unknown key `alias`"
+
+[[case]]
+manifest = """
+[option.o]
+type = "enum"
+values = ["a", "b", "a"]
+default = "a"
+"""
+error = "project.toml:3: option.o: `values` lists `a` more than once"
+
+[[case]]
+manifest = """
+[option.o]
+type="enum"
+default="a"
+"""
+error = "project.toml:1: option.o: an enum option needs a non-empty `values` list"
+
+[[case]]
+manifest = """
+[feature.f]
+warnings="high"
+"""
+error = "project.toml:2: feature.f: unknown key `warnings`"
+
+[[case]]
+manifest = """
+[feature.simd.avx2]
+defines = ["A"]
+"""
+error = "project.toml:1: feature.simd: `avx2` is a sub-table, but there is no option `simd`, so this is a bundle and takes its keys directly (declare `[option.simd]` to give it one table per option value)"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="header-only"
+git="u/${os}"
+rev="x"
+"""
+error = "project.toml:3: dependency.d: `git` takes no lookups: the lockfile pins one commit per dependency"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="header-only"
+git="u"
+rev="${arch}"
+"""
+error = "project.toml:4: dependency.d: `rev` takes no lookups: the lockfile pins one commit per dependency"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind="header-only"
+git="u"
+"""
+error = "project.toml:3: dependency.d: `git` requires `rev` (a tag, branch or commit)"
+
+[[case]]
+manifest = """
+[test.t]
+labels = ["ok", "a:b"]
+"""
+error = "project.toml:2: test.t: label `a:b` cannot contain `:` (reserved for selecting tests)"
+
+[[case]]
+manifest = """
+[test.t]
+labels.windows = ["a:b"]
+"""
+error = "project.toml:2: test.t: label `a:b` cannot contain `:` (reserved for selecting tests)"
+
+[[case]]
+manifest = """
+[lib.l]
+sources=["a.c"]
+[lib.l.test.u]
+labels = ["x:y"]
+"""
+error = "project.toml:4: lib.l.test.u: label `x:y` cannot contain `:` (reserved for selecting tests)"
+
+[[case]]
+manifest = """
+[dependencies.x]
+path="a"
+"""
+error = "project.toml:1: manifest: unknown table `dependencies` (expected one of: workspace, option, feature, profile, dependency, lib, bin, test)"
+
+[[case]]
+manifest = """
+[lib.a]
+kind.windows = "shared"
+"""
+error = "project.toml:2: lib.a: `kind` does not accept a condition (`kind.windows`)"
+
+[[case]]
+manifest = """
+[lib.a]
+kind.public = "shared"
+"""
+error = "project.toml:2: lib.a: `kind` does not accept visibility (`kind.public`)"
+
+[[case]]
+manifest = """
+[bin.a]
+kind = "shared"
+"""
+error = "project.toml:2: bin.a: unknown key `kind`"
+
+[[case]]
+manifest = """
+[workspace]
+kind = "shared"
+"""
+error = "project.toml:2: workspace: unknown key `kind`"
+
+[[case]]
+manifest = """
+[feature.f]
+kind = "shared"
+"""
+error = "project.toml:2: feature.f: unknown key `kind`"
+
+[[case]]
+manifest = """
+[profile.p]
+kind = "shared"
+"""
+error = "project.toml:2: profile.p: unknown key `kind`"
+
+[[case]]
+manifest = """
+[lib."1a"]
+sources=[]
+"""
+error = "project.toml:1: lib.1a: `1a` is not a valid name (letters, digits, `_` and `-`, not starting with a digit or `-`)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources=[]
+[bin.a]
+sources=[]
+"""
+error = "project.toml:3: bin.a: `a` is declared more than once (also as `lib`)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources=[]
+[dependency.a]
+kind="header-only"
+path="p"
+"""
+error = "project.toml:3: dependency.a: `a` is declared more than once (also as `lib.a`)"
+
+[[case]]
+manifest = """
+[lib]
+x=1
+"""
+error = "project.toml:2: lib.x: expected a table"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+[lib.engine.test.unit]
+sources=["t.c"]
+[test.scenes]
+sources=["s.c"]
+[bin.b]
+sources=["b.c"]
+deps.windows = ["scenes"]
+"""
+error = "project.toml:9: bin.b: `scenes` is a test, and nothing can depend on a test; list a library or dependency"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+[lib.engine.test.unit]
+sources=["t.c"]
+[test.scenes]
+sources=["s.c"]
+[bin.b]
+sources=["b.c"]
+deps.windows = ["engine/unit"]
+"""
+error = "project.toml:9: bin.b: `engine/unit` is a test, and nothing can depend on a test; list a library or dependency"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+[lib.engine.test.unit]
+sources=["t.c"]
+[test.scenes]
+sources=["s.c"]
+[lib.other]
+sources=["o.c"]
+deps.windows = ["scenes"]
+"""
+error = "project.toml:9: lib.other: `scenes` is a test, and nothing can depend on a test; list a library or dependency"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+[lib.engine.test.unit]
+sources=["t.c"]
+[test.scenes]
+sources=["s.c"]
+[test.more]
+sources=["m.c"]
+deps.windows = ["scenes"]
+"""
+error = "project.toml:9: test.more: `scenes` is a test, and nothing can depend on a test; list a library or dependency"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+[lib.engine.test.unit]
+sources=["t.c"]
+[test.scenes]
+sources=["s.c"]
+[test.more]
+sources=["m.c"]
+deps.windows = ["engine/unit"]
+"""
+error = "project.toml:9: test.more: `engine/unit` is a test, and nothing can depend on a test; list a library or dependency"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+[lib.engine.test.unit]
+sources=["t.c"]
+[test.scenes]
+sources=["s.c"]
+[lib.x.test.t2]
+deps.public = ["scenes"]
+[lib.x]
+sources=["x.c"]
+"""
+error = "project.toml:8: lib.x.test.t2: `scenes` is a test, and nothing can depend on a test; list a library or dependency"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+[lib.engine.test.unit]
+sources=["t.c"]
+[test.scenes]
+sources=["s.c"]
+[feature.f]
+deps = ["scenes"]
+"""
+error = "project.toml:8: feature.f: `scenes` is a test, and nothing can depend on a test; list a library or dependency"
+
+[[case]]
+manifest = """
+[option.o]
+type="bool"
+values=["a"]
+"""
+error = "project.toml:3: option.o: `values` is only valid for enum options"
+
+[[case]]
+manifest = """
+[option.o]
+type="float"
+"""
+error = "project.toml:2: option.o: unknown option type `float` (expected bool, enum, string or int)"
+
+[[case]]
+manifest = """
+[option.o]
+default=1
+"""
+error = "project.toml:1: option.o: missing `type` (bool, enum, string or int)"
+
+[[case]]
+manifest = """
+[option.o]
+type="int"
+default=[1]
+"""
+error = "project.toml:3: option.o: `default` must be a single value"
+
+[[case]]
+manifest = """
+[option.o]
+type="int"
+default.public=1
+"""
+error = "project.toml:3: option.o: `default` does not accept visibility (`default.public`)"
+
+[[case]]
+manifest = """
+[option.o]
+type="int"
+bogus=1
+"""
+error = "project.toml:3: option.o: unknown key `bogus`"
+
+[[case]]
+manifest = """
+[profile.release]
+deps=["a"]
+"""
+error = "project.toml:2: profile.release: unknown key `deps`"
+
+[[case]]
+manifest = """
+[profile.release]
+inherits="debug"
+"""
+error = "project.toml:2: profile.release: unknown key `inherits`"
+
+[[case]]
+manifest = """
+[workspace]
+name="a"
+version="1"
+requires={cmake=">=3"}
+"""
+error = "project.toml:4: workspace: unknown key `cmake` in `requires` (only `tool` is supported)"
+
+[[case]]
+manifest = """
+[lib.l]
+sources=["a.c"]
+[lib.l.test."a/b"]
+sources=["t.c"]
+"""
+error = "project.toml:3: lib.l.test.a/b: test name `a/b` cannot contain `/` (a scoped test is named `<lib>/<name>`, after the library it is written under)"
+
+[[case]]
+manifest = """
+[lib.l]
+sources=["a.c"]
+[lib.l.test."a:b"]
+sources=["t.c"]
+"""
+error = "project.toml:3: lib.l.test.a:b: test name `a:b` cannot contain `:` (`:` is reserved for selecting tests)"
+
+[[case]]
+manifest = """
+[lib.l]
+sources=["a"]
+subsystem="windows"
+"""
+error = "project.toml:3: lib.l: unknown key `subsystem`"
+
+[[case]]
+manifest = """
+[lib.l]
+root.windows="a"
+"""
+error = "project.toml:2: lib.l: `root` does not accept a condition (`root.windows`)"
+
+[[case]]
+manifest = """
+[lib.l]
+sources.public=["a"]
+"""
+error = "project.toml:2: lib.l: `sources` does not accept visibility (`sources.public`)"
+
+[[case]]
+manifest = """
+[lib.l]
+defines.windows.arm64=[]
+"""
+error = "project.toml:2: lib.l: only one condition is allowed per key (`defines.windows.arm64`); use a feature `when` for combined cases"
+
+[[case]]
+manifest = """
+[lib.l.defines]
+"""
+error = "project.toml:1: lib.l: `defines` must be a value, not a table"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+test.public = []
+"""
+error = "project.toml:3: lib.a: `test.public`: `test` is reserved in a lib table: it only holds test tables (`[lib.a.test.<name>]`); conditions go on the keys inside a test table, such as `timeout.windows`"
+
+[[case]]
+manifest = """
+[test.t]
+sources = ["t.c"]
+timeout = "0s"
+"""
+error = "project.toml:3: test.t: `timeout`: `0s`: a duration must be greater than zero"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+[lib.a.test.u]
+sources = ["t.c"]
+labels = ["a:b"]
+"""
+error = "project.toml:5: lib.a.test.u: label `a:b` cannot contain `:` (reserved for selecting tests)"
+
+[[case]]
+manifest = """
+[bin.b]
+sources = ["b.c"]
+
+[bin.b.test.x]
+sources = ["x.c"]
+"""
+error = "project.toml:4: bin.b.test.x: a bin takes no tests: write a top-level `[test.<name>]` table (only `lib` tables take scoped tests)"
+
+[[case]]
+manifest = """
+[bin.b]
+sources = ["b.c"]
+test.windows = []
+"""
+error = "project.toml:3: bin.b: `test.windows`: a bin takes no tests: write a top-level `[test.<name>]` table (only `lib` tables take scoped tests)"
+
+[[case]]
+manifest = """
+[test."a/b"]
+sources = ["x.c"]
+"""
+error = "project.toml:1: test.a/b: test name `a/b` cannot contain `/` (a scoped test is named `<lib>/<name>`, after the library it is written under)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+[lib.a.test]
+sources = ["x.c"]
+"""
+error = "project.toml:3: lib.a.test: `sources` is not a test table: the tests of `lib.a` are written `[lib.a.test.<name>]`"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+[test.t]
+deps = ["t"]
+"""
+error = "project.toml:4: test.t: `t` is a test, and nothing can depend on a test; list a library or dependency"
+
+[[case]]
+manifest = """
+[bin.b]
+sources=["b.c"]
+[bin.b.test.t]
+sources=["t.c"]
+"""
+error = "project.toml:3: bin.b.test.t: a bin takes no tests: write a top-level `[test.<name>]` table (only `lib` tables take scoped tests)"
+
+[[case]]
+manifest = """
+[bin.b]
+sources=["b.c"]
+test = 1
+"""
+error = "project.toml:3: bin.b: `test`: a bin takes no tests: write a top-level `[test.<name>]` table (only `lib` tables take scoped tests)"
+
+[[case]]
+manifest = """
+[bin.b]
+sources=["b.c"]
+test.windows = []
+"""
+error = "project.toml:3: bin.b: `test.windows`: a bin takes no tests: write a top-level `[test.<name>]` table (only `lib` tables take scoped tests)"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+test = 1
+"""
+error = "project.toml:3: lib.engine: `test`: `test` is reserved in a lib table: it only holds test tables (`[lib.engine.test.<name>]`); conditions go on the keys inside a test table, such as `timeout.windows`"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+test = "x"
+"""
+error = "project.toml:3: lib.engine: `test`: `test` is reserved in a lib table: it only holds test tables (`[lib.engine.test.<name>]`); conditions go on the keys inside a test table, such as `timeout.windows`"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+test.public = ["a"]
+"""
+error = "project.toml:3: lib.engine: `test.public`: `test` is reserved in a lib table: it only holds test tables (`[lib.engine.test.<name>]`); conditions go on the keys inside a test table, such as `timeout.windows`"
+
+[[case]]
+manifest = """
+[lib.engine]
+sources=["a.c"]
+test.windows = []
+"""
+error = "project.toml:3: lib.engine: `test.windows`: `test` is reserved in a lib table: it only holds test tables (`[lib.engine.test.<name>]`); conditions go on the keys inside a test table, such as `timeout.windows`"
+
+[[case]]
+manifest = """
+[lib.a]
+sources=["a.c"]
+test.windows = []
+[lib.a.test.u]
+sources=["t.c"]
+"""
+error = "project.toml:3: lib.a: `test.windows`: `test` is reserved in a lib table: it only holds test tables (`[lib.a.test.<name>]`); conditions go on the keys inside a test table, such as `timeout.windows`"
+
+[[case]]
+manifest = """
+[workspace]
+test = 1
+"""
+error = "project.toml:2: workspace: unknown key `test`"
+
+[[case]]
+manifest = """
+[feature.f]
+test = 1
+"""
+error = "project.toml:2: feature.f: unknown key `test`"
+
+[[case]]
+manifest = """
+[profile.p]
+test = 1
+"""
+error = "project.toml:2: profile.p: unknown key `test`"
+
+[[case]]
+manifest = """
+[test.t]
+programs = "x"
+"""
+error = "project.toml:2: test.t: `programs` must be an array of strings"
+
+[[case]]
+manifest = """
+[test.t]
+programs.linux = [1]
+"""
+error = "project.toml:2: test.t: `programs.linux` must be an array of strings"
+
+[[case]]
+manifest = """
+[test.t]
+labels = "x"
+"""
+error = "project.toml:2: test.t: `labels` must be an array of strings"
+
+[[case]]
+manifest = """
+[test.t]
+labels.linux = [1]
+"""
+error = "project.toml:2: test.t: `labels.linux` must be an array of strings"
+
+[[case]]
+manifest = """
+[test.t]
+args = "x"
+"""
+error = "project.toml:2: test.t: `args` must be an array of strings"
+
+[[case]]
+manifest = """
+[test.t]
+args.linux = [1]
+"""
+error = "project.toml:2: test.t: `args.linux` must be an array of strings"
+
+[[case]]
+manifest = """
+[test.t]
+root.windows = "a"
+"""
+error = "project.toml:2: test.t: `root` does not accept a condition (`root.windows`)"
+
+[[case]]
+manifest = """
+[test.t]
+timeout.public = "1s"
+"""
+error = "project.toml:2: test.t: `timeout` does not accept visibility (`timeout.public`)"
+
+[[case]]
+manifest = """
+[test.t]
+labels.public = ["a"]
+"""
+error = "project.toml:2: test.t: `labels` does not accept visibility (`labels.public`)"
+
+[[case]]
+manifest = """
+[test.t]
+defines.windows.arm64 = []
+"""
+error = "project.toml:2: test.t: only one condition is allowed per key (`defines.windows.arm64`); use a feature `when` for combined cases"
+
+[[case]]
+manifest = """
+[test.t]
+kind = "shared"
+"""
+error = "project.toml:2: test.t: unknown key `kind`"
+
+[[case]]
+manifest = """
+[test.t]
+output = "o"
+"""
+error = "project.toml:2: test.t: `output` is not allowed on a test table: its programs are named after the table and their files (`t`, or `t/<file name>` for `programs`)"
+
+[[case]]
+manifest = """
+[test.t]
+output.windows = "o"
+"""
+error = "project.toml:2: test.t: `output.windows` is not allowed on a test table: its programs are named after the table and their files (`t`, or `t/<file name>` for `programs`)"
+
+[[case]]
+manifest = """
+[test.t]
+remove.output = "o"
+"""
+error = "project.toml:2: test.t: `remove.output` is not allowed on a test table: its programs are named after the table and their files (`t`, or `t/<file name>` for `programs`)"
+
+[[case]]
+manifest = """
+[lib.l]
+sources = ["a"]
+[lib.l.test.u]
+output = "o"
+"""
+error = "project.toml:4: lib.l.test.u: `output` is not allowed on a test table: its programs are named after the table and their files (`l/u`, or `l/u/<file name>` for `programs`)"
+
+[[case]]
+manifest = """
+[test.t]
+bogus = 1
+"""
+error = "project.toml:2: test.t: unknown key `bogus`"
+
+[[case]]
+manifest = """
+[bin.b]
+programs = []
+"""
+error = "project.toml:2: bin.b: unknown key `programs`"
+
+[[case]]
+manifest = """
+[lib.l]
+programs = []
+"""
+error = "project.toml:2: lib.l: unknown key `programs`"
+
+[[case]]
+manifest = """
+[bin.b]
+labels = []
+"""
+error = "project.toml:2: bin.b: unknown key `labels`"
+
+[[case]]
+manifest = """
+[lib.l]
+labels = []
+"""
+error = "project.toml:2: lib.l: unknown key `labels`"
+
+[[case]]
+manifest = """
+[bin.b]
+args = []
+"""
+error = "project.toml:2: bin.b: unknown key `args`"
+
+[[case]]
+manifest = """
+[lib.l]
+args = []
+"""
+error = "project.toml:2: lib.l: unknown key `args`"
+
+[[case]]
+manifest = """
+[bin.b]
+timeout = "1s"
+"""
+error = "project.toml:2: bin.b: unknown key `timeout`"
+
+[[case]]
+manifest = """
+[lib.l]
+timeout = "1s"
+"""
+error = "project.toml:2: lib.l: unknown key `timeout`"
+
+[[case]]
+manifest = """
+[test.t]
+timeout = "0s"
+"""
+error = "project.toml:2: test.t: `timeout`: `0s`: a duration must be greater than zero"
+
+[[case]]
+manifest = """
+[test.t]
+timeout = "-5s"
+"""
+error = "project.toml:2: test.t: `timeout`: `-5s`: a duration cannot be negative"
+
+[[case]]
+manifest = """
+[test.t]
+timeout = "30"
+"""
+error = 'project.toml:2: test.t: `timeout`: `30` has no unit (one of ms, s, m or h), e.g. "30s", "2m"'
+
+[[case]]
+manifest = """
+[test.t]
+timeout = "2d"
+"""
+error = "project.toml:2: test.t: `timeout`: unknown unit `d` in `2d` (expected ms, s, m or h)"
+
+[[case]]
+manifest = """
+[test.t]
+timeout = ""
+"""
+error = 'project.toml:2: test.t: `timeout`: empty duration; write a number and a unit, e.g. "30s", "2m"'
+
+[[case]]
+manifest = """
+[test.t]
+timeout = 30
+"""
+error = 'project.toml:2: test.t: `timeout`: must be a string such as "30s" or "2m"'
+
+[[case]]
+manifest = """
+[test.t]
+timeout = ["1s"]
+"""
+error = 'project.toml:2: test.t: `timeout`: must be a string such as "30s" or "2m"'
+
+[[case]]
+manifest = """
+[test.t]
+timeout = "${option.t}"
+"""
+error = "project.toml:2: test.t: `timeout`: takes a literal duration, not a lookup"
+
+[[case]]
+manifest = """
+[test.t]
+timeout.windows = "soon"
+"""
+error = 'project.toml:2: test.t: `timeout.windows`: `soon` has no number before the unit; write a number and a unit, e.g. "30s", "2m"'
+
+[[case]]
+manifest = """
+[test."a/b"]
+sources=["a.c"]
+"""
+error = "project.toml:1: test.a/b: test name `a/b` cannot contain `/` (a scoped test is named `<lib>/<name>`, after the library it is written under)"
+
+[[case]]
+manifest = """
+[test."a:b"]
+sources=["a.c"]
+"""
+error = "project.toml:1: test.a:b: test name `a:b` cannot contain `:` (`:` is reserved for selecting tests)"
+
+[[case]]
+manifest = """
+[test."1a"]
+sources=["a.c"]
+"""
+error = "project.toml:1: test.1a: `1a` is not a valid name (letters, digits, `_` and `-`, not starting with a digit or `-`)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources=["a.c"]
+defnes=[]
+"""
+error = "project.toml:3: lib.a: unknown key `defnes`"
+
+[[case]]
+manifest = """
+[build]
+"""
+error = "project.toml:1: manifest: unknown table `build` (expected one of: workspace, option, feature, profile, dependency, lib, bin, test)"
+
+[[case]]
+manifest = """
+[option.simd]
+type="enum"
+values=["a"]
+default="a"
+[feature.simd]
+defines=["X"]
+"""
+error = "project.toml:6: feature.simd: `defines` must be a sub-table: `simd` is also an option, so this feature takes one `[feature.simd.<value>]` table per option value"
+
+[[case]]
+manifest = """
+[option.s]
+type="string"
+[feature.s.x]
+"""
+error = "project.toml:3: feature.s.x: option `s` is not a bool or enum option, so `x` cannot be a variant"
+
+[[case]]
+manifest = """
+[option.simd]
+type="enum"
+values=["none"]
+default="none"
+[feature.simd.avx9]
+"""
+error = "project.toml:5: feature.simd.avx9: `avx9` is not a value of option `simd` (expected one of: none)"
+
+[[case]]
+manifest = """
+[feature.f]
+when={os=["linux"]}
+"""
+error = "project.toml:2: feature.f: `when.os` must be a single name (no lists, no nested tables)"
+
+[[case]]
+manifest = """
+[feature.f]
+when={host="linux"}
+"""
+error = "project.toml:2: feature.f: unknown `when` axis `host` (expected os, compiler or arch)"
+
+[[case]]
+manifest = """
+[workspace]
+output="x"
+"""
+error = "project.toml:2: workspace: unknown key `output`"
+
+[[case]]
+manifest = """
+[workspace]
+subsystem="x"
+"""
+error = "project.toml:2: workspace: unknown key `subsystem`"
+
+[[case]]
+manifest = """
+[workspace]
+name="a"
+version="1"
+root="x"
+"""
+error = "project.toml:4: workspace: unknown key `root`"
+
+[[case]]
+manifest = """
+[dependency.d]
+path = "v/${bogus}"
+kind = "header-only"
+"""
+error = "project.toml:2: dependency.d: `path`: unknown lookup `${bogus}`"
+
+[[case]]
+manifest = """
+[dependency.d]
+kind = "system"
+find = "x${nope}"
+"""
+error = "project.toml:3: dependency.d: `find`: unknown lookup `${nope}`"
+
+[[case]]
+manifest = """
+[dependency.d]
+path = "d"
+kind = "header-only"
+deps.macos = ["zz"]
+"""
+error = "project.toml:4: dependency.d: unknown dependency `zz` (not a lib or dependency in this manifest)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+deps.macos = ["nosuchdep"]
+"""
+error = "project.toml:3: lib.a: unknown dependency `nosuchdep` (not a lib or dependency in this manifest)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+deps.macos = ["threads"]
+"""
+error = "project.toml:3: lib.a: `threads` is a system library; move it to `system` (`deps` names libs and dependencies)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+deps.public.macos = ["m"]
+[bin.m]
+sources = ["m.c"]
+"""
+error = "project.toml:3: lib.a: cannot depend on an executable `m`"
+
+[[case]]
+manifest = """
+[workspace]
+features.macos = ["nope"]
+[lib.a]
+sources = ["a.c"]
+"""
+error = "project.toml:2: workspace: unknown feature `nope` (declared features: none)"
+
+[[case]]
+manifest = """
+[feature.f]
+defines = ["A"]
+[lib.a]
+sources = ["a.c"]
+features.windows = ["g"]
+"""
+error = "project.toml:5: lib.a: unknown feature `g` (declared features: f)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+kind = "dynamic"
+"""
+error = "project.toml:3: lib.a: `kind`: invalid lib kind `dynamic`; expected one of: static, shared"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+kind = 3
+"""
+error = "project.toml:3: lib.a: `kind`: expected a string, found 3"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+defines.macos = "A"
+"""
+error = "project.toml:3: lib.a: `defines.macos` must be an array"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+warnings.macos = ["high"]
+"""
+error = "project.toml:3: lib.a: `warnings.macos` is not a list and cannot be an array"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+defines.macos = [3]
+"""
+error = "project.toml:3: lib.a: `defines.macos`: expected a string, found 3"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+opt.windows = "fast"
+"""
+error = "project.toml:3: lib.a: `opt.windows`: invalid opt `fast`; expected one of: none, size, speed, max"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+warnings_as_errors.macos = "maybe"
+"""
+error = 'project.toml:3: lib.a: `warnings_as_errors.macos`: expected true or false, found "maybe"'
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+defines.linux = ["1BAD"]
+"""
+error = "project.toml:3: lib.a: `defines.linux`: invalid macro name `1BAD` in define `1BAD`"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+flags.linux = ["-O2 -g"]
+"""
+error = "project.toml:3: lib.a.flags.linux: `-O2 -g` contains whitespace; every entry is exactly one argument, so split it into separate entries"
+
+[[case]]
+manifest = """
+[bin.a]
+sources = ["a.c"]
+output.macos = "../x"
+"""
+error = "project.toml:3: bin.a: `output` must be a file name, not a path (no separators, `.` or `..`) (found `../x`)"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+system.public = ["openGL"]
+"""
+error = "project.toml:3: lib.a: `system.public`: unknown system library `openGL` (logical names: opengl, threads, dl, sockets, math, window); use `system.<os>` for a literal library name"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+defines.macos = ["${bogus}"]
+"""
+error = "project.toml:3: lib.a: `defines.macos`: unknown lookup `${bogus}`"
+
+[[case]]
+manifest = """
+[lib.a]
+sources = ["a.c"]
+flags.windows = ["-D${option.nope}"]
+"""
+error = "project.toml:3: lib.a: `flags.windows`: unknown option `nope` in lookup `${option.nope}`"
+
+[[case]]
+manifest = """
+[feature.f]
+system = ["opengll"]
+[lib.a]
+sources = ["a.c"]
+"""
+error = "project.toml:2: feature.f: `system`: unknown system library `opengll` (logical names: opengl, threads, dl, sockets, math, window); use `system.<os>` for a literal library name"
+
+[[case]]
+manifest = """
+[profile.release]
+defines = ["${bogus}"]
+[lib.a]
+sources = ["a.c"]
+"""
+error = "project.toml:2: profile.release: `defines`: unknown lookup `${bogus}`"
+
+[[case]]
+manifest = """
+[option.o]
+type = "bool"
+default = true
+[feature.o.true]
+defines.macos = ["${nope}"]
+[lib.a]
+sources = ["a.c"]
+"""
+error = "project.toml:5: feature.o.true: `defines.macos`: unknown lookup `${nope}`"

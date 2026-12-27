@@ -6,11 +6,14 @@
 //! every condition, in every feature and in every profile, and applies the
 //! same checks (and the same messages) as the platform path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{
-    ConfigError,
-    schema::{DepSource, DependencyDecl, FeatureDecl, Manifest, Table, TargetKind, TestScope},
+    ConfigError, keep,
+    key::Key,
+    schema::{
+        DepSource, DependencyDecl, FeatureDecl, Manifest, Table, TargetKind, TestScope, Unread,
+    },
     types::{Define, LibKind, Opt, Subsystem, Warnings},
     vocab::{Arch, Compiler, Os, Platform},
 };
@@ -28,16 +31,31 @@ use super::{
 /// What the names in `deps` and `features` may be.
 struct Names<'a> {
     m: &'a Manifest,
+    unread: &'a Unread,
     /// Every declared option, with a placeholder value, for `${option.x}`.
     options: BTreeMap<String, String>,
 }
 
+/// The first mistake, if there is one.
 pub fn validate(m: &Manifest) -> Result<(), ConfigError> {
+    let mut errors = Vec::new();
+    check_all(m, &Unread::default(), &mut errors);
+    match errors.into_iter().next() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Adds every mistake to `errors`. What is `unread` counts as declared.
+pub(crate) fn check_all(m: &Manifest, unread: &Unread, errors: &mut Vec<ConfigError>) {
     let names = Names {
         m,
+        unread,
         options: m
             .options
             .keys()
+            .chain(&unread.options)
+            .chain(&unread.misplaced)
             .map(|name| (name.clone(), String::new()))
             .collect(),
     };
@@ -54,25 +72,25 @@ pub fn validate(m: &Manifest) -> Result<(), ConfigError> {
     tables.extend(m.dependencies.values().map(|d| &d.settings));
     tables.extend(m.targets.values().map(|t| &t.settings));
     tables.extend(m.tests.values().map(|t| &t.settings));
+    tables.extend(&unread.tables);
     for table in tables {
         for entry in &table.entries {
-            names.entry(table, entry)?;
+            names.entry(table, entry, errors);
         }
     }
     for dep in m.dependencies.values() {
-        names.dependency_source(dep)?;
+        names.dependency_source(dep, errors);
     }
     for test in m.tests.values() {
         if let TestScope::Lib(lib) = &test.scope {
-            check_own_lib(&test.settings, lib)?;
+            check_own_lib(&test.settings, lib, errors);
         }
     }
-    Ok(())
 }
 
 /// A scoped test has full access to its library; listing it in `deps`, under
 /// any condition, is an error.
-fn check_own_lib(table: &Table, lib: &str) -> Result<(), ConfigError> {
+fn check_own_lib(table: &Table, lib: &str, errors: &mut Vec<ConfigError>) {
     for e in &table.entries {
         if e.key.name == "deps"
             && !e.key.remove
@@ -80,14 +98,13 @@ fn check_own_lib(table: &Table, lib: &str) -> Result<(), ConfigError> {
                 .as_array()
                 .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(lib)))
         {
-            return Err(ConfigError::at_key(
+            errors.push(ConfigError::at_key(
                 &table.origin,
                 &e.raw_key,
                 own_lib_message(lib),
             ));
         }
     }
-    Ok(())
 }
 
 /// True when `s` is still a template; its final text is only known per platform.
@@ -96,8 +113,13 @@ fn is_template(s: &str) -> bool {
 }
 
 impl Names<'_> {
-    fn entry(&self, table: &Table, e: &crate::config::schema::Entry) -> Result<(), ConfigError> {
-        self.lookups(table, e)?;
+    fn entry(
+        &self,
+        table: &Table,
+        e: &crate::config::schema::Entry,
+        errors: &mut Vec<ConfigError>,
+    ) {
+        self.lookups(table, e, errors);
         let key = e.key.name.as_str();
         let sourced = |value: &toml::Value| Sourced {
             value: value.clone(),
@@ -108,21 +130,24 @@ impl Names<'_> {
 
         if !LIST_KEYS.contains(&key) {
             if e.value.is_array() {
-                return Err(ConfigError::at_key(
+                errors.push(ConfigError::at_key(
                     &table.origin,
                     &e.raw_key,
                     format!("`{}` is not a list and cannot be an array", e.raw_key),
                 ));
+            } else {
+                keep(errors, scalar(&sourced(&e.value), key));
             }
-            return scalar(&sourced(&e.value), key);
+            return;
         }
-        let items = e.value.as_array().ok_or_else(|| {
-            ConfigError::at_key(
+        let Some(items) = e.value.as_array() else {
+            errors.push(ConfigError::at_key(
                 &table.origin,
                 &e.raw_key,
                 format!("`{}` must be an array", e.raw_key),
-            )
-        })?;
+            ));
+            return;
+        };
         // A removal of raw flags may write a sequence, whose shape the schema
         // checked: each entry of it is checked like an entry written alone.
         let items = items.iter().flat_map(|item| match item {
@@ -130,40 +155,51 @@ impl Names<'_> {
             _ => std::slice::from_ref(item),
         });
         for item in items {
-            let s = sourced(item);
-            let text = want_str(&s)?;
-            if is_template(text) {
-                continue;
+            keep(errors, self.item(&sourced(item), &e.key));
+        }
+    }
+
+    /// One entry of the list `key`.
+    fn item(&self, s: &Sourced, key: &Key) -> Result<(), ConfigError> {
+        let text = want_str(s)?;
+        if is_template(text) {
+            return Ok(());
+        }
+        match key.name.as_str() {
+            "defines" => {
+                text.parse::<Define>()
+                    .map_err(|message: String| invalid(s, message))?;
             }
-            match key {
-                "defines" => {
-                    text.parse::<Define>()
-                        .map_err(|message: String| invalid(&s, message))?;
-                }
-                "flags" | "link_flags" => {
-                    crate::config::types::check_flag(&format!("{}.{}", s.origin, s.raw_key), text)
-                        .map_err(|e| e.in_key(&s.origin, &s.raw_key))?;
-                }
-                "deps" => self.dependency(&s, text)?,
-                "features" => {
-                    if !self.m.features.contains_key(text) {
-                        let declared: Vec<&str> =
-                            self.m.features.keys().map(String::as_str).collect();
-                        return Err(ConfigError::at_key(
-                            &s.origin,
-                            &s.raw_key,
-                            unknown_feature_message(text, &declared),
-                        ));
-                    }
-                }
-                // Without a condition the name is a logical one (spec 9).
-                "system"
-                    if e.key.condition.is_none() && !e.key.remove && !LOGICAL.contains(&text) =>
+            "flags" | "link_flags" => {
+                crate::config::types::check_flag(&format!("{}.{}", s.origin, s.raw_key), text)
+                    .map_err(|e| e.in_key(&s.origin, &s.raw_key))?;
+            }
+            "deps" => self.dependency(s, text, key.remove)?,
+            "features" => {
+                if !self.m.features.contains_key(text)
+                    && !self.unread.features.contains(text)
+                    && !self.unread.misplaced.contains(text)
                 {
-                    return Err(invalid(&s, unknown_system_message(text)));
+                    let declared: BTreeSet<&str> = self
+                        .m
+                        .features
+                        .keys()
+                        .chain(&self.unread.features)
+                        .map(String::as_str)
+                        .collect();
+                    let declared: Vec<&str> = declared.into_iter().collect();
+                    return Err(ConfigError::at_key(
+                        &s.origin,
+                        &s.raw_key,
+                        unknown_feature_message(text, &declared),
+                    ));
                 }
-                _ => {}
             }
+            // Without a condition the name is a logical one (spec 9).
+            "system" if key.condition.is_none() && !key.remove && !LOGICAL.contains(&text) => {
+                return Err(invalid(s, unknown_system_message(text)));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -184,19 +220,25 @@ impl Names<'_> {
 
     /// Every string in the value must expand, so unknown lookups and unknown
     /// `${option.x}` names are found whatever the condition.
-    fn lookups(&self, table: &Table, e: &crate::config::schema::Entry) -> Result<(), ConfigError> {
-        let ctx = self.dummy_ctx();
-        check_strings(&e.value, &ctx).map_err(|message| {
+    fn lookups(
+        &self,
+        table: &Table,
+        e: &crate::config::schema::Entry,
+        errors: &mut Vec<ConfigError>,
+    ) {
+        let mut messages = Vec::new();
+        check_strings(&e.value, &self.dummy_ctx(), &mut messages);
+        errors.extend(messages.into_iter().map(|message| {
             ConfigError::at_key(
                 &table.origin,
                 &e.raw_key,
                 format!("`{}`: {message}", e.raw_key),
             )
-        })
+        }));
     }
 
     /// The lookups in `path` and `find`.
-    fn dependency_source(&self, dep: &DependencyDecl) -> Result<(), ConfigError> {
+    fn dependency_source(&self, dep: &DependencyDecl, errors: &mut Vec<ConfigError>) {
         let origin = &dep.settings.origin;
         let path;
         let fields: Vec<(&str, &str)> = match &dep.source {
@@ -211,25 +253,31 @@ impl Names<'_> {
             .into_iter()
             .chain(dep.find.as_deref().map(|f| ("find", f)))
         {
-            expand(text, &ctx).map_err(|message| {
+            let expanded = expand(text, &ctx).map_err(|message| {
                 ConfigError::at_key(origin, field, format!("`{field}`: {message}"))
-            })?;
+            });
+            keep(errors, expanded);
         }
-        Ok(())
     }
 
-    fn dependency(&self, s: &Sourced, dep: &str) -> Result<(), ConfigError> {
+    /// Whether `deps` may list `dep`, or take it out with `remove.deps`.
+    fn dependency(&self, s: &Sourced, dep: &str, remove: bool) -> Result<(), ConfigError> {
+        let unread = self.unread;
+        let dependency = self.m.dependencies.contains_key(dep) || unread.dependencies.contains(dep);
+        let executable = || ConfigError::at_key(&s.origin, &s.raw_key, exe_dependency_message(dep));
         if let Some(target) = self.m.targets.get(dep) {
+            // A name declared twice is reported where it is declared.
             return match target.kind {
-                TargetKind::Bin => Err(ConfigError::at_key(
-                    &s.origin,
-                    &s.raw_key,
-                    exe_dependency_message(dep),
-                )),
-                TargetKind::Lib => Ok(()),
+                TargetKind::Bin if !dependency => Err(executable()),
+                _ => Ok(()),
             };
         }
-        if self.m.dependencies.contains_key(dep) {
+        if unread.bins.contains(dep) {
+            return Err(executable());
+        }
+        // The schema says why a test cannot be listed.
+        let test = !remove && (self.m.tests.contains_key(dep) || unread.tests.contains(dep));
+        if dependency || test || unread.libs.contains(dep) || unread.misplaced.contains(dep) {
             return Ok(());
         }
         let message = if LOGICAL.contains(&dep) {
@@ -241,12 +289,14 @@ impl Names<'_> {
     }
 }
 
-fn check_strings(v: &toml::Value, ctx: &LookupCtx) -> Result<(), String> {
+fn check_strings(v: &toml::Value, ctx: &LookupCtx, messages: &mut Vec<String>) {
     match v {
-        toml::Value::String(s) => expand(s, ctx).map(drop),
-        toml::Value::Array(items) => items.iter().try_for_each(|i| check_strings(i, ctx)),
-        toml::Value::Table(t) => t.values().try_for_each(|i| check_strings(i, ctx)),
-        _ => Ok(()),
+        toml::Value::String(s) => messages.extend(expand(s, ctx).err()),
+        toml::Value::Array(items) => {
+            items.iter().for_each(|i| check_strings(i, ctx, messages));
+        }
+        toml::Value::Table(t) => t.values().for_each(|i| check_strings(i, ctx, messages)),
+        _ => {}
     }
 }
 

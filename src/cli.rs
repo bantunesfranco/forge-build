@@ -418,16 +418,21 @@ pub fn failure_code(interrupt: &Interrupt) -> u8 {
     }
 }
 
-/// The lines `forge` prints to stderr for the error of a command: the error,
-/// then, if the command had a run log that is still being written, where to
-/// find the full output. A command that Ctrl-C stopped with nothing failed
-/// gets one line that says so.
+/// The lines `forge` prints to stderr for the error of a command: the error
+/// (each mistake of a manifest is one), then, if the command had a run log
+/// that is still being written, where to find the full output. A command that
+/// Ctrl-C stopped with nothing failed gets one line that says so.
 pub fn error_report(error: &(dyn Error + 'static)) -> Vec<String> {
     if failed_before_interrupt(error) == Some(0) {
         return vec![error.to_string()];
     }
-    let mut lines = vec![format!("error: {error}")];
-    if let Some(logged) = error.downcast_ref::<LoggedError>() {
+    let logged = error.downcast_ref::<LoggedError>();
+    let cause = logged.map_or(error, |logged| logged.error.as_ref());
+    let mut lines: Vec<String> = match cause.downcast_ref::<ConfigError>() {
+        Some(e) => e.each().iter().map(|e| format!("error: {e}")).collect(),
+        None => vec![format!("error: {error}")],
+    };
+    if let Some(logged) = logged {
         lines.push(log_note(&logged.log));
     }
     lines
