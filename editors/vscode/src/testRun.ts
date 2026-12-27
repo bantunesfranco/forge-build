@@ -106,16 +106,16 @@ function vocabulary(tables: readonly TestTable[], root: string) {
     say(pathArg(root, file), built.get(path.normalize(file)) ?? []);
   return {
     /** Libraries and tables, which say the most. */
-    whole: [
+    whole: new Set([
       ...tables.flatMap(({ lib }) => byName(lib)),
       ...tables.flatMap(({ table }) => byName(table)),
-    ],
-    single: [
+    ]),
+    single: new Set([
       ...programs.flatMap(({ name }) => byName(name)),
       ...programs.map(({ file }) => byFile(file)),
       ...tables.flatMap(({ sources = [] }) => sources.map(byFile)),
       ...tables.flatMap(({ labels }) => labels.flatMap(byName)),
-    ],
+    ]),
   };
 }
 
@@ -206,7 +206,7 @@ export function testWords(
   const theirs = tables
     .filter((table) => table.programs.some(({ name }) => asked.has(name)))
     .map(({ table }) => table);
-  const inTheirs = whole
+  const inTheirs = [...whole]
     .filter(({ word }) => theirs.includes(word))
     .flatMap(({ runs }) => runs);
   const shorter = [without(theirs, inTheirs), without([], programs), theirs];
