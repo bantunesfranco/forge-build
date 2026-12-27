@@ -24,6 +24,7 @@ pub mod init;
 pub mod install;
 pub mod interrupt;
 pub mod lang;
+pub mod lsp;
 pub mod metadata;
 pub mod pkgconfig;
 pub mod planner;

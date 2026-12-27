@@ -254,11 +254,8 @@ fn decode_run(
             line,
             message: "invalid key".into(),
         })?;
-        let raw = Raw::new_unchecked(text.as_str(), encoding, span);
-        let mut decoded = String::new();
-        let mut key_errors: Vec<ParseError> = Vec::new();
-        raw.decode_key(&mut decoded, &mut key_errors);
-        if let Some(err) = key_errors.first() {
+        let (decoded, error) = decode_segment(text.as_str(), span, encoding);
+        if let Some(err) = error {
             return Err(FlatError {
                 line,
                 message: err.description().to_owned(),
@@ -267,6 +264,19 @@ fn decode_run(
         parts.push(decoded);
     }
     Ok(parts)
+}
+
+/// One segment of a key as forge reads it, from `raw`, the text at `span`, and
+/// the first thing that is wrong with it.
+pub(crate) fn decode_segment(
+    raw: &str,
+    span: Span,
+    encoding: Option<Encoding>,
+) -> (String, Option<ParseError>) {
+    let mut decoded = String::new();
+    let mut errors: Vec<ParseError> = Vec::new();
+    Raw::new_unchecked(raw, encoding, span).decode_key(&mut decoded, &mut errors);
+    (decoded, errors.into_iter().next())
 }
 
 /// A TOML basic string holding `s`.
