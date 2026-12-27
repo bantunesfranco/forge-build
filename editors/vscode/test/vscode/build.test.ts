@@ -67,16 +67,47 @@ describe('build and run', function () {
   const programOf = (task: vscode.Task) =>
     (task.definition as { program?: string }).program;
 
-  /** Resolves with the next run task that ends, and its exit code. */
+  /** Resolves once the next run task to start has ended, with its exit code. */
   function nextRun(): Promise<{ task: vscode.Task; code: number | undefined }> {
     return new Promise((resolve) => {
-      const listening = vscode.tasks.onDidEndTaskProcess(({ execution, exitCode }) => {
-        if (programOf(execution.task)) {
-          listening.dispose();
-          resolve({ task: execution.task, code: exitCode });
-        }
-      });
+      let run: vscode.TaskExecution | undefined;
+      let code: number | undefined;
+      const listening = vscode.Disposable.from(
+        vscode.tasks.onDidStartTask(({ execution }) => {
+          if (programOf(execution.task)) {
+            run ??= execution;
+          }
+        }),
+        vscode.tasks.onDidEndTaskProcess(({ execution, exitCode }) => {
+          if (execution === run) {
+            code = exitCode;
+          }
+        }),
+        vscode.tasks.onDidEndTask(({ execution }) => {
+          if (execution === run) {
+            listening.dispose();
+            resolve({ task: execution.task, code });
+          }
+        }),
+      );
     });
+  }
+
+  /**
+   * Ends every task and these processes, and waits until VS Code lists no task.
+   * It tells of a task late: what a test leaves behind, the next one is told of,
+   * and it cannot tell by name or id, as all runs of a program share them.
+   */
+  async function endTasks(processes: number[]): Promise<void> {
+    for (const pid of processes.filter(alive)) {
+      process.kill(pid, 'SIGKILL');
+    }
+    // Again and again: a task that is only starting does not heed it.
+    await eventually(() => {
+      vscode.tasks.taskExecutions.forEach((execution) => execution.terminate());
+      return vscode.tasks.taskExecutions.length === 0 && !processes.some(alive);
+    });
+    fs.rmSync(file('pid.txt'), { force: true });
   }
 
   /** The process of the program that was just started, as FOREVER says it. */
@@ -310,13 +341,7 @@ describe('build and run', function () {
     } finally {
       host.save = save;
       listening.dispose();
-      for (const execution of vscode.tasks.taskExecutions) {
-        execution.terminate();
-      }
-      for (const pid of started.filter(alive)) {
-        process.kill(pid);
-      }
-      await eventually(() => !started.some(alive));
+      await endTasks(started);
     }
   });
 
@@ -333,7 +358,6 @@ describe('build and run', function () {
       await vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
     };
     try {
-      await eventually(() => vscode.tasks.taskExecutions.length === 0);
       fs.rmSync(file('pid.txt'), { force: true });
       assert.notEqual(DEAF, FOREVER);
       fs.writeFileSync(file('main.c'), DEAF);
@@ -349,26 +373,18 @@ describe('build and run', function () {
       assert.deepEqual(started.map(alive), [false, true]);
     } finally {
       api.builds.stopLimit = limit;
-      for (const execution of vscode.tasks.taskExecutions) {
-        execution.terminate();
-      }
-      for (const pid of started.filter(alive)) {
-        process.kill(pid, 'SIGKILL');
-      }
-      await eventually(() => !started.some(alive));
-      fs.rmSync(file('pid.txt'), { force: true });
+      await endTasks(started);
     }
   });
 
   it('does not build while the program that it stopped is still there', async function () {
     await compiles(this, api);
     const wait = api.builds.processGone;
-    const processes: number[] = [];
-    const listening = vscode.tasks.onDidStartTaskProcess(({ execution, processId }) => {
-      if (programOf(execution.task) === 'hello') {
-        processes.push(processId);
-      }
-    });
+    /** Every start that VS Code tells of, of whichever execution. */
+    const starts: { execution: vscode.TaskExecution; processId: number }[] = [];
+    const listening = vscode.tasks.onDidStartTaskProcess((start) => starts.push(start));
+    /** The program, and what VS Code says is the process of its run. */
+    const started: number[] = [];
     const asked: number[] = [];
     const errors: string[] = [];
     const run = () => vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
@@ -377,13 +393,15 @@ describe('build and run', function () {
     let saved = false;
     let watched: ReturnType<typeof runs> | undefined;
     try {
-      // VS Code may still list the run that the test before this one ended.
-      await eventually(() => vscode.tasks.taskExecutions.length === 0);
       fs.rmSync(file('pid.txt'), { force: true });
       fs.writeFileSync(file('main.c'), FOREVER);
       await run();
-      await eventually(() => fs.existsSync(file('pid.txt')));
-      fs.rmSync(file('pid.txt'));
+      started.push(await programStarted());
+      const [tested, ...others] = vscode.tasks.taskExecutions.filter(
+        ({ task }) => programOf(task) === 'hello',
+      );
+      assert.ok(tested);
+      assert.deepEqual(others, []);
       api.ui.confirm = () => Promise.resolve(true);
       api.ui.error = (message) => Promise.resolve(void errors.push(message));
       // As if it had outlived being killed.
@@ -398,6 +416,10 @@ describe('build and run', function () {
       watched = runs();
       await run();
       // Only the process that the run task itself started.
+      const processes = starts
+        .filter(({ execution }) => execution === tested)
+        .map(({ processId }) => processId);
+      started.push(...processes);
       assert.equal(processes.length, 1);
       assert.deepEqual(asked, processes);
       assert.deepEqual(errors, [
@@ -410,12 +432,7 @@ describe('build and run', function () {
       host.save = save;
       listening.dispose();
       watched?.dispose();
-      // Again and again: a task that is only starting does not heed it.
-      await eventually(() => {
-        vscode.tasks.taskExecutions.forEach((execution) => execution.terminate());
-        return vscode.tasks.taskExecutions.length === 0 && !processes.some(alive);
-      });
-      fs.rmSync(file('pid.txt'), { force: true });
+      await endTasks(started);
     }
   });
 
