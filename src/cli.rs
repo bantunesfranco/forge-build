@@ -1,4 +1,7 @@
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{
+    ArgAction, CommandFactory, Parser, Subcommand,
+    error::{ContextKind, ContextValue},
+};
 use std::{
     env::current_dir,
     error::Error,
@@ -38,8 +41,14 @@ use crate::{
 };
 
 #[derive(Parser)]
-#[command(name = "forge", version, about)]
+#[command(
+    name = "forge",
+    version,
+    about,
+    after_help = "See all commands with `forge --list`."
+)]
 struct Cli {
+    /// A project.toml, or a directory with one (default: the nearest one upwards)
     #[arg(short, long, global = true)]
     manifest: Option<PathBuf>,
 
@@ -61,6 +70,10 @@ struct Cli {
     #[arg(long, value_name = "FILE", global = true)]
     toolchain: Option<PathBuf>,
 
+    /// List every command, hidden ones too
+    #[arg(long)]
+    list: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 
@@ -77,6 +90,11 @@ enum InitLang {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Build the libs and bins, or one target and what it needs
+    ///
+    /// Without TARGET: every lib and bin. With one: that target and its
+    /// dependency closure. Test programs are built only when named
+    /// (`forge build <test>`). compile_commands.json is written for editors.
     Build {
         /// Build this target and its dependency closure (default: all targets).
         target: Option<String>,
@@ -92,8 +110,10 @@ enum Commands {
         #[arg(long, hide = true)]
         interrupt_on_stdin_close: bool,
     },
-    /// Build a bin and its dependency closure like `forge build <bin>`, then run it.
-    /// Arguments after `--` go to the program.
+    /// Build a bin and run it
+    ///
+    /// The bin and its dependency closure are built as by `forge build <bin>`,
+    /// then it is run. Arguments after `--` go to the program.
     Run {
         /// The bin to run (default: the manifest's only bin).
         bin: Option<String>,
@@ -109,11 +129,12 @@ enum Commands {
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
     },
-    /// Build and run the test programs. WORDs pick them: a test table
-    /// (`engine/unit`), a label, a library (all tests scoped under it), a
-    /// program (`engine/unit/pool`) or a path (`./tests`, under the manifest
-    /// directory); none picks every program. Arguments after `--` go to every
-    /// program.
+    /// Build and run the test programs
+    ///
+    /// WORDs pick them: a test table (`engine/unit`), a label, a library (all
+    /// tests scoped under it), a program (`engine/unit/pool`) or a path
+    /// (`./tests`, under the manifest directory); none picks every program.
+    /// Arguments after `--` go to every program.
     Test {
         /// What to run (default: every test program).
         words: Vec<String>,
@@ -145,9 +166,12 @@ enum Commands {
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
     },
-    /// Build the libs and bins (default: every one) in the release profile,
-    /// then copy them, their public headers and a pkg-config file for each
-    /// library into the prefix. Nothing is installed if the build fails.
+    /// Build the libs and bins and copy them to a prefix
+    ///
+    /// Build the libs and bins (default: every one) in the release profile
+    /// (unless `--profile` names another), then copy them, their public headers
+    /// and a pkg-config file for each library into the prefix. Nothing is
+    /// installed if the build fails.
     Install {
         /// The libs and bins to install (default: all of them).
         #[arg(value_name = "TARGET")]
@@ -169,6 +193,8 @@ enum Commands {
         #[arg(long)]
         refresh_deps: bool,
     },
+    /// Create a new project, or a manifest for existing sources
+    ///
     /// Create a project in a directory (the current one by default): a
     /// manifest, and for a directory without sources a hello-world program.
     /// Needs no existing project.toml.
@@ -182,31 +208,79 @@ enum Commands {
         #[arg(long, value_enum)]
         lang: Option<InitLang>,
     },
+    /// Remove the build directory of the profile
+    ///
+    /// The directory of the selected profile (with `--target`, the one for that
+    /// platform) is removed; with `--all`, the whole of build/.
     Clean {
         #[arg(short, long)]
         all: bool,
     },
+    /// Show what a build would do and why
+    ///
+    /// With a lib, bin or dependency name: its merged configuration and where
+    /// each value came from. With a path: why that file is rebuilt. With
+    /// nothing: one line per task.
+    Explain { target: Option<PathBuf> },
+    /// Resolve git dependencies again and rewrite project.lock
+    Update {
+        /// Update only this git dependency (default: all of them).
+        dep: Option<String>,
+    },
+    /// Print the tasks of a build and what each one reads
+    ///
+    /// Print all tasks, or those of one target and its dependency closure, as
+    /// text; with `--dot`, as Graphviz.
     Graph {
         /// Show this target and its dependency closure (default: all targets).
         target: Option<String>,
         #[arg(long)]
         dot: bool,
     },
+    /// Write compile_commands.json for editors without building
+    ///
     /// Write compile_commands.json for editors without building anything.
     /// `forge build` writes it too.
     Compdb,
-    /// Print the project as one line of JSON, for editors. Fetches and builds
-    /// nothing.
+    /// Print the project as one line of JSON, for editors
+    ///
+    /// Fetches and builds nothing.
+    #[command(hide = true)]
     Metadata,
-    /// Show what build would do. With a lib, bin or dependency name: its merged
-    /// configuration and where each value came from. With a path: why that
-    /// file is rebuilt. With nothing: one line per task.
-    Explain { target: Option<PathBuf> },
-    /// Resolve git dependencies again and rewrite project.lock.
-    Update {
-        /// Update only this git dependency (default: all of them).
-        dep: Option<String>,
-    },
+}
+
+/// `forge --list`: every command with its short description, as clap has them.
+fn command_list() -> String {
+    let mut cli = Cli::command();
+    // adds `help`
+    cli.build();
+    let names = cli.get_subcommands().map(|c| c.get_name().len());
+    let width = names.max().unwrap_or(0);
+    cli.get_subcommands()
+        .map(|c| {
+            let about = c.get_about().map(ToString::to_string);
+            let about = about.unwrap_or_default();
+            format!("{:width$}  {about}\n", c.get_name())
+        })
+        .collect()
+}
+
+/// Takes the hidden commands out of clap's "a similar subcommand exists" tip.
+fn hide_suggestions(error: &mut clap::Error) {
+    let kind = ContextKind::SuggestedSubcommand;
+    let Some(ContextValue::Strings(mut names)) = error.remove(kind) else {
+        return;
+    };
+    let cli = Cli::command();
+    names.retain(|name| !cli.find_subcommand(name).is_some_and(|c| c.is_hide_set()));
+    if !names.is_empty() {
+        error.insert(kind, ContextValue::Strings(names));
+    } else if let Some(ContextValue::StyledStrs(tips)) = error.get(ContextKind::Suggested)
+        && tips.is_empty()
+    {
+        // clap leaves a blank line for an empty list of other tips
+        error.remove(ContextKind::Suggested);
+    }
 }
 
 /// The lines for the diagnostics after the first `printed` ones, each as
@@ -516,7 +590,10 @@ impl CommandLog {
 /// does not return from a `forge run` that starts its program: the process
 /// becomes the program.) Failures are errors.
 pub fn run() -> Result<i32, Box<dyn Error>> {
-    let mut args = Cli::parse();
+    let mut args = Cli::try_parse().unwrap_or_else(|mut error| {
+        hide_suggestions(&mut error);
+        error.exit()
+    });
     // Before any work, so that no Ctrl-C ends forge with tasks unrecorded.
     if stops_on_interrupt(args.command.as_ref())
         && let Err(e) = interrupt::install()
@@ -535,13 +612,19 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
     run_reporting_to(args, exec, &mut io::stdout())
 }
 
-/// [`run_with`], with the report of `forge test` and the JSON of `forge
-/// metadata` going to `report`.
+/// [`run_with`], with the report of `forge test`, the JSON of `forge metadata`
+/// and the list of `forge --list` going to `report`.
 fn run_reporting_to(
     args: Cli,
     exec: &(dyn Executor + Sync),
     report: &mut dyn Write,
 ) -> Result<i32, Box<dyn Error>> {
+    // Before the manifest is looked for: the list needs none.
+    if args.list {
+        // As for `--help`, a closed pipe is no error.
+        let _ = report.write_all(command_list().as_bytes());
+        return Ok(0);
+    }
     // `init` makes the manifest, so it must not look for one (or find a
     // parent directory's).
     if let Some(Commands::Init { dir, name, lang }) = &args.command {
@@ -1198,6 +1281,25 @@ mod tests {
         executor::{CommandSpec, Outcome},
     };
     use std::io;
+
+    #[test]
+    fn every_command_has_a_short_description() {
+        let mut cli = Cli::command();
+        // adds `help`
+        cli.build();
+        for command in cli.get_subcommands() {
+            let name = command.get_name();
+            let about = command.get_about().map(ToString::to_string);
+            let about = about.unwrap_or_default();
+            assert!(!about.is_empty(), "{name}");
+            assert!(about.chars().count() <= 70, "{name}: {about}");
+            assert!(
+                !about.contains('\n') && !about.ends_with('.'),
+                "{name}: {about}"
+            );
+        }
+        assert!(cli.get_subcommands().any(clap::Command::is_hide_set));
+    }
 
     #[test]
     fn diagnostics_are_printed_once_each() {
