@@ -98,8 +98,10 @@ enum Commands {
     Build {
         /// Build this target and its dependency closure (default: all targets).
         target: Option<String>,
+        /// How many tasks run at once (default: the number of processors)
         #[arg(short, long)]
         jobs: Option<NonZeroUsize>,
+        /// Print the command of every task and why it runs
         #[arg(short, long)]
         verbose: bool,
         /// Probe and build the dependencies again, ignoring what the last
@@ -117,8 +119,10 @@ enum Commands {
     Run {
         /// The bin to run (default: the manifest's only bin).
         bin: Option<String>,
+        /// How many tasks run at once (default: the number of processors)
         #[arg(short, long)]
         jobs: Option<NonZeroUsize>,
+        /// Print the command of every task and why it runs
         #[arg(short, long)]
         verbose: bool,
         /// Probe and build the dependencies again, ignoring what the last
@@ -147,8 +151,10 @@ enum Commands {
         /// Print the selected programs and exit; builds and runs nothing.
         #[arg(long)]
         list: bool,
+        /// How many tasks run at once (default: the number of processors)
         #[arg(short, long)]
         jobs: Option<NonZeroUsize>,
+        /// Print the command of every task and why it runs
         #[arg(short, long)]
         verbose: bool,
         /// Probe and build the dependencies again, ignoring what the last
@@ -184,8 +190,10 @@ enum Commands {
         /// the installed files still name the prefix. For packaging.
         #[arg(long, value_name = "DIR")]
         destdir: Option<PathBuf>,
+        /// How many tasks run at once (default: the number of processors)
         #[arg(short, long)]
         jobs: Option<NonZeroUsize>,
+        /// Print the command of every task and why it runs
         #[arg(short, long)]
         verbose: bool,
         /// Probe and build the dependencies again, ignoring what the last
@@ -213,6 +221,7 @@ enum Commands {
     /// The directory of the selected profile (with `--target`, the one for that
     /// platform) is removed; with `--all`, the whole of build/.
     Clean {
+        /// Remove all of build/, not only the directory of the profile
         #[arg(short, long)]
         all: bool,
     },
@@ -221,7 +230,10 @@ enum Commands {
     /// With a lib, bin or dependency name: its merged configuration and where
     /// each value came from. With a path: why that file is rebuilt. With
     /// nothing: one line per task.
-    Explain { target: Option<PathBuf> },
+    Explain {
+        /// A lib, bin, dependency or file (default: every task)
+        target: Option<PathBuf>,
+    },
     /// Resolve git dependencies again and rewrite project.lock
     Update {
         /// Update only this git dependency (default: all of them).
@@ -234,6 +246,7 @@ enum Commands {
     Graph {
         /// Show this target and its dependency closure (default: all targets).
         target: Option<String>,
+        /// Print Graphviz instead of text
         #[arg(long)]
         dot: bool,
     },
@@ -1283,7 +1296,7 @@ mod tests {
     use std::io;
 
     #[test]
-    fn every_command_has_a_short_description() {
+    fn every_command_and_option_has_a_short_description() {
         let mut cli = Cli::command();
         // adds `help`
         cli.build();
@@ -1297,6 +1310,16 @@ mod tests {
                 !about.contains('\n') && !about.ends_with('.'),
                 "{name}: {about}"
             );
+        }
+        for command in cli.get_subcommands() {
+            for arg in command.get_arguments().filter(|a| !a.is_hide_set()) {
+                assert!(
+                    arg.get_help().is_some(),
+                    "{} {}",
+                    command.get_name(),
+                    arg.get_id()
+                );
+            }
         }
         assert!(cli.get_subcommands().any(clap::Command::is_hide_set));
     }
