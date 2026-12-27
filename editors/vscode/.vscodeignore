@@ -1,0 +1,10 @@
+# Only what runs, the README and the licences go into the .vsix.
+**
+!dist/extension.js
+!syntaxes/forge-manifest.tmLanguage.json
+!language-configuration.json
+!package.json
+!README.md
+!LICENSE.md
+!LICENSE-APACHE
+!LICENSE-MIT

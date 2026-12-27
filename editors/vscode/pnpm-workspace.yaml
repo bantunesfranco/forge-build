@@ -1,0 +1,6 @@
+# Build scripts of dependencies. pnpm fails the install on one that is not
+# listed. esbuild's only swaps a shim for the native binary and vsce-sign's is
+# for publishing, so neither is needed here.
+allowBuilds:
+  esbuild: false
+  '@vscode/vsce-sign': false

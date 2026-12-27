@@ -341,12 +341,83 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The VS Code extension (editors/vscode): types, lint, grammar tests, tests
+  # inside a real VS Code and the .vsix. The forge built here is handed to the
+  # tests as FORGE_BIN.
+  vscode:
+    name: VS Code extension (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      FORGE_BIN: ${{ github.workspace }}/target/debug/forge${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # link.exe for cargo, as in the `rust` job.
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Build Forge
+        run: cargo build --locked
+        working-directory: .
+
+      # The pnpm version that `packageManager` pins.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: editors/vscode/package.json
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: editors/vscode/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type check
+        run: pnpm run check
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Unit and grammar tests
+        run: pnpm run test:unit
+
+      # VS Code needs a display.
+      - name: Tests in VS Code
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}pnpm run test:vscode
+
+      - name: Package
+        run: pnpm run package
+
+      # The same on every OS, so one job uploads it.
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: forge-vscode-vsix
+          path: editors/vscode/*.vsix
+          if-no-files-found: error
+          retention-days: 14
+
   # The one check that says whether a change can merge: every job above must
   # succeed, except that a cancelled macOS job (usually no runner was
   # available) only warns. A macOS job that ran and failed fails this one.
   result:
     name: CI result
-    needs: [lint, actionlint, deny, rust, macos, examples, wine, coverage]
+    needs: [lint, actionlint, deny, rust, macos, examples, wine, coverage, vscode]
     if: always()
     runs-on: ubuntu-latest
     steps:
