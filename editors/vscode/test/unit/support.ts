@@ -1,8 +1,11 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { Diagnostic, LoadResult, Project } from '../../src/metadata';
+import { prepare, type BuildHost } from '../../src/build';
+import { readMetadata, type Diagnostic, type LoadResult, type Project } from '../../src/metadata';
+import { Stopper } from '../../src/operations';
 import { ProjectStore, type Host } from '../../src/projects';
+import { VisualStudio, VisualStudioError } from '../../src/visualStudio';
 
 // This runs from out/unit/ (and, for the VS Code tests, out/vscode/).
 export const root = path.resolve(__dirname, '..', '..');
@@ -101,4 +104,48 @@ export async function storeOf(answers: Record<string, LoadResult>) {
   const store = new ProjectStore(host);
   await store.refresh();
   return { store, host, workspace };
+}
+
+/** What the extension does, with the first Visual Studio where one is needed. */
+export function realHost(): BuildHost {
+  const studio = new VisualStudio({
+    setting: () => '',
+    save: () => Promise.resolve(),
+    pick: ([first]) => Promise.resolve(first),
+    log: () => {},
+  });
+  const store = new ProjectStore({
+    find: () => Promise.resolve([]),
+    exists: fs.existsSync,
+    trusted: () => true,
+    memento: { get: () => undefined, update: () => Promise.resolve() },
+    load: (manifest, profile) => readMetadata(manifest, { profile }),
+    report: () => {},
+  });
+  return {
+    trusted: () => true,
+    save: () => Promise.resolve(true),
+    read: async (manifest) => {
+      await store.load(manifest);
+      return store.state(manifest);
+    },
+    environment: (compiler) => studio.visualStudioEnv(compiler),
+  };
+}
+
+/** Skips a test that needs a compiler on a Windows without Visual Studio. */
+export async function skipWithoutCompiler(
+  test: Mocha.Context,
+  host: BuildHost,
+  manifest: string,
+): Promise<void> {
+  try {
+    await prepare(host, manifest, new Stopper());
+  } catch (error) {
+    if (error instanceof VisualStudioError && /No Visual Studio/.test(error.message)) {
+      console.log(`      skipped: ${error.message}`);
+      test.skip();
+    }
+    throw error;
+  }
 }

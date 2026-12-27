@@ -27,6 +27,8 @@ export interface RunOptions {
   env?: NodeJS.ProcessEnv;
   onStdout?: (text: string) => void;
   onStderr?: (text: string) => void;
+  /** Stdout as forge wrote it, in the same pieces. */
+  onStdoutBytes?: (chunk: Buffer) => void;
   /** Stderr as forge wrote it, in the same pieces. */
   onStderrBytes?: (chunk: Buffer) => void;
   /**
@@ -223,7 +225,7 @@ export function runForge(args: string[], opts: RunOptions): Promise<RunResult> {
 
     // It may end without reading its stdin.
     child.stdin.on('error', () => {});
-    listen(child.stdout, opts.onStdout);
+    listen(child.stdout, opts.onStdout, opts.onStdoutBytes);
     listen(child.stderr, opts.onStderr, opts.onStderrBytes);
     child.on('error', (error) => {
       // Without a pid it never started; else a kill failed.

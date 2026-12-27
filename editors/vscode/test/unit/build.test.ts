@@ -10,11 +10,19 @@ import {
   type RunForge,
   type RunOptions,
 } from '../../src/forge';
-import { readMetadata } from '../../src/metadata';
 import { Operations, Stopper } from '../../src/operations';
-import { ProjectStore, type ProjectState } from '../../src/projects';
-import { VisualStudio, VisualStudioError } from '../../src/visualStudio';
-import { deferred, exe, forgeBin, project, remove, tempDir } from './support';
+import type { ProjectState } from '../../src/projects';
+import { VisualStudioError } from '../../src/visualStudio';
+import {
+  deferred,
+  exe,
+  forgeBin,
+  project,
+  realHost,
+  remove,
+  skipWithoutCompiler,
+  tempDir,
+} from './support';
 
 const MANIFEST = '/work/app/project.toml';
 
@@ -257,34 +265,6 @@ describe('building', () => {
       return file;
     }
 
-    /** What the extension does, with the first Visual Studio where one is needed. */
-    function real() {
-      const studio = new VisualStudio({
-        setting: () => '',
-        save: () => Promise.resolve(),
-        pick: ([first]) => Promise.resolve(first),
-        log: () => {},
-      });
-      const store = new ProjectStore({
-        find: () => Promise.resolve([]),
-        exists: fs.existsSync,
-        trusted: () => true,
-        memento: { get: () => undefined, update: () => Promise.resolve() },
-        load: (manifest, profile) => readMetadata(manifest, { profile }),
-        report: () => {},
-      });
-      const made: BuildHost = {
-        trusted: () => true,
-        save: () => Promise.resolve(true),
-        read: async (manifest) => {
-          await store.load(manifest);
-          return store.state(manifest);
-        },
-        environment: (compiler) => studio.visualStudioEnv(compiler),
-      };
-      return { host: made, studio };
-    }
-
     it('finds the errors of a project in a subfolder with spaces, and builds it', async function () {
       // A repository whose project is not at its top.
       const root = path.join(dir, 'my repo', 'sub dir (x86)');
@@ -301,16 +281,8 @@ describe('building', () => {
         '#include "h.h"\nint main(void) {\n  return missing;\n}\n',
       );
 
-      const { host: made } = real();
-      try {
-        await prepare(made, manifest, new Stopper());
-      } catch (error) {
-        if (error instanceof VisualStudioError && /No Visual Studio/.test(error.message)) {
-          console.log(`      skipped: ${error.message}`);
-          this.skip();
-        }
-        throw error;
-      }
+      const made = realHost();
+      await skipWithoutCompiler(this, made, manifest);
       const build = async () => {
         const shown = output();
         const code = await buildProject(

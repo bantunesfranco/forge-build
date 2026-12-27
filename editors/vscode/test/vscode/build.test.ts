@@ -1,49 +1,17 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { setTimeout } from 'node:timers/promises';
 import * as vscode from 'vscode';
 import type { Api } from '../../src/extension';
-import { VisualStudioError } from '../../src/visualStudio';
-import { activate, workspaceFile } from './support';
-
-/** It says which process it is, and runs until it is stopped. */
-const FOREVER = `#define _CRT_SECURE_NO_WARNINGS
-#include <stdio.h>
-#ifdef _WIN32
-#include <process.h>
-#include <windows.h>
-#define getpid _getpid
-#define nap() Sleep(1000)
-#else
-#include <unistd.h>
-#define nap() sleep(1)
-#endif
-int main(void) {
-  FILE *pid = fopen("pid.tmp", "w");
-  if (!pid) return 1;
-  fprintf(pid, "%d", (int)getpid());
-  fclose(pid);
-  if (rename("pid.tmp", "pid.txt")) return 1;
-  for (;;) nap();
-}
-`;
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Resolves once `condition` holds; the mocha timeout ends a wait that never does. */
-async function eventually(condition: () => boolean): Promise<void> {
-  while (!condition()) {
-    await setTimeout(50);
-  }
-}
+import {
+  FOREVER,
+  activate,
+  alive,
+  compiles,
+  eventually,
+  hold,
+  workspaceFile,
+} from './support';
 
 describe('build and run', function () {
   // A real compiler, and Visual Studio's scripts where they are needed.
@@ -62,8 +30,6 @@ describe('build and run', function () {
   let good: string;
   /** What the pickers offered, by their titles. */
   let offered: { title?: string; items: vscode.QuickPickItem[] }[];
-  /** Why the real builds are skipped, if they are. */
-  let noCompiler: string | undefined;
 
   before(async () => {
     api = await activate();
@@ -91,24 +57,6 @@ describe('build and run', function () {
     // The other tests expect the first project.
     await api.store.select(api.store.manifests[0]);
   });
-
-  /** Skips a test that needs a compiler on a Windows without Visual Studio. */
-  async function compiles(test: Mocha.Context): Promise<void> {
-    const compiler = api.store.lastGood?.platform.compiler;
-    assert.ok(compiler);
-    try {
-      await api.builds.host.environment(compiler);
-    } catch (error) {
-      if (!(error instanceof VisualStudioError && /No Visual Studio/.test(error.message))) {
-        throw error;
-      }
-      noCompiler = error.message;
-    }
-    if (noCompiler) {
-      console.log(`      skipped: ${noCompiler}`);
-      test.skip();
-    }
-  }
 
   const programOf = (task: vscode.Task) =>
     (task.definition as { program?: string }).program;
@@ -161,7 +109,7 @@ describe('build and run', function () {
   });
 
   it('saves, builds, and puts what the compiler says in the Problems panel', async function () {
-    await compiles(this);
+    await compiles(this, api);
     const document = await vscode.workspace.openTextDocument(file('main.c'));
     const edit = new vscode.WorkspaceEdit();
     edit.insert(document.uri, new vscode.Position(4, 0), '  int missing = nothing;\n');
@@ -194,7 +142,7 @@ describe('build and run', function () {
   });
 
   it('does not build what cannot be saved', async function () {
-    await compiles(this);
+    await compiles(this, api);
     const document = await vscode.workspace.openTextDocument(file('main.c'));
     await vscode.window.showTextDocument(document);
     const edit = new vscode.WorkspaceEdit();
@@ -213,7 +161,7 @@ describe('build and run', function () {
   });
 
   it('builds only the target of the row whose button is clicked', async function () {
-    await compiles(this);
+    await compiles(this, api);
     fs.rmSync(file('build'), { recursive: true, force: true });
     const rows = (await api.sidebar.getChildren()) ?? [];
     const library = rows.flatMap((row) => row.children ?? []).find((row) => row.name === 'greet');
@@ -224,7 +172,7 @@ describe('build and run', function () {
   });
 
   it('runs a program once it is built, and not after a failed build', async function () {
-    await compiles(this);
+    await compiles(this, api);
     fs.rmSync(file('ran.txt'), { force: true });
     const ran = nextRun();
     await vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
@@ -251,7 +199,7 @@ describe('build and run', function () {
   });
 
   it('runs the chosen program from the palette, and asks if that is not one', async function () {
-    await compiles(this);
+    await compiles(this, api);
     const watched = runs();
     try {
       // Two programs and the target "all": it asks, and a closed picker runs nothing.
@@ -279,7 +227,7 @@ describe('build and run', function () {
   });
 
   it('asks before running a program that still runs, and stops it first', async function () {
-    await compiles(this);
+    await compiles(this, api);
     const started: number[] = [];
     /** The process of the run that was just started. */
     const running = async () => {
@@ -360,28 +308,9 @@ describe('build and run', function () {
     }
   });
 
-  /** Holds the project's lock, as a build would, until stopped or released. */
-  function hold() {
-    let release!: () => void;
-    let stopped = false;
-    const done = api.builds.operations.run(
-      manifest,
-      { what: 'a build', confirm: () => Promise.resolve(false) },
-      (token) =>
-        new Promise<void>((resolve) => {
-          release = resolve;
-          token.onCancellationRequested(() => {
-            stopped = true;
-            resolve();
-          });
-        }),
-    );
-    return { done, release: () => release(), stopped: () => stopped };
-  }
-
   it('asks before a second build of a project, and stops the first', async function () {
-    await compiles(this);
-    const first = hold();
+    await compiles(this, api);
+    const first = hold(api, manifest);
     const questions: string[] = [];
     let answer = false;
     api.ui.confirm = (message) => {
@@ -399,7 +328,7 @@ describe('build and run', function () {
   });
 
   it('stops a build whose task is terminated', async () => {
-    const first = hold();
+    const first = hold(api, manifest);
     // Never answered, so the second one stays in its terminal.
     const asked = new Promise<void>((resolve) => {
       api.ui.confirm = () => {
@@ -423,7 +352,7 @@ describe('build and run', function () {
   });
 
   it('says why Visual Studio cannot be loaded, and builds nothing', async function () {
-    await compiles(this);
+    await compiles(this, api);
     const needed =
       (await api.builds.host.environment(api.store.lastGood?.platform.compiler ?? '')) !==
       undefined;

@@ -10,7 +10,7 @@ import { Operations, Stopper, type StopToken } from './operations';
 import type { ProjectStore } from './projects';
 import { programChoices, programToRun, projectName } from './selection';
 import type { Ui } from './sidebar';
-import { plain } from './text';
+import { crlf, plain } from './text';
 import { Cancelled, VisualStudio, VisualStudioError, changedEnv, type Install } from './visualStudio';
 
 /** The task type in package.json. */
@@ -42,6 +42,8 @@ export interface Builds {
   host: BuildHost;
   /** Asks whether to stop `running` for what is asked of the project now. */
   confirmStop(manifest: string): (running: string) => PromiseLike<boolean>;
+  /** Says why something was not done, in a notification where it helps. */
+  report(error: unknown): string;
   /** Shows these as the project's problems, instead of those it had. */
   publish(manifest: string, problems: readonly Problem[]): void;
   /** Resolves with whether the build succeeded. */
@@ -415,7 +417,7 @@ export function showTasks(
     ),
   );
 
-  return { operations, host, confirmStop, publish, build, run };
+  return { operations, host, confirmStop, report, publish, build, run };
 }
 
 /** Resolves once there is no process `pid`, which nothing tells of. */
@@ -488,8 +490,7 @@ function terminal(
     onDidClose: closed.event,
     open: () => {
       opened = true;
-      // A terminal wants a carriage return too.
-      const write = (text: string) => written.fire(text.replace(/(?<!\r)\n/g, '\r\n'));
+      const write = (text: string) => written.fire(crlf(text));
       void job(write, stop).then((code) => {
         done(code);
         closed.fire(code);

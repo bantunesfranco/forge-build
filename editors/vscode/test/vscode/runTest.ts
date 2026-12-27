@@ -68,6 +68,53 @@ int main(void) {
 }
 `;
 
+/**
+ * A project with tests that fail, one that takes too long, two tables with a
+ * program of one name, and a name that another starts with.
+ */
+const TO_TEST = `[workspace]
+name = "totest"
+version = "0.1.0"
+c = "17"
+
+[lib.greet]
+sources = ["greet.c"]
+
+[lib.greet.test.unit]
+programs = ["unit/*.c"]
+labels = ["unit"]
+
+[lib.other]
+sources = ["other.c"]
+
+[lib.other.test.unit]
+programs = ["other_unit/*.c"]
+
+[test.slow]
+sources = ["slow.c"]
+timeout = "1s"
+`;
+
+const SLOW = `#ifdef _WIN32
+#include <windows.h>
+#define nap() Sleep(1000)
+#else
+#include <unistd.h>
+#define nap() sleep(1)
+#endif
+int main(void) {
+  for (;;) nap();
+}
+`;
+
+/** Programs of \`TO_TEST\`: what each prints, and its exit code. */
+const PROGRAMS: [string, string, number][] = [
+  ['unit/pass', 'hello from pass', 0],
+  ['unit/pass_more', 'and from pass_more', 0],
+  ['unit/fail', 'this is why', 1],
+  ['other_unit/pass', 'the other pass', 0],
+];
+
 function write(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text);
@@ -88,6 +135,16 @@ function examples(dir: string): void {
   write(path.join(dir, 'to run (here)', 'main.c'), HELLO);
   write(path.join(dir, 'to run (here)', 'greet.c'), 'int greet(void) { return 0; }\n');
   write(path.join(dir, 'to run (here)', 'other.c'), 'int main(void) { return 0; }\n');
+  write(path.join(dir, 'to test', 'project.toml'), TO_TEST);
+  write(path.join(dir, 'to test', 'greet.c'), 'int greet(void) { return 0; }\n');
+  write(path.join(dir, 'to test', 'other.c'), 'int other(void) { return 0; }\n');
+  write(path.join(dir, 'to test', 'slow.c'), SLOW);
+  for (const [name, text, code] of PROGRAMS) {
+    write(
+      path.join(dir, 'to test', `${name}.c`),
+      `#include <stdio.h>\nint main(void) {\n  puts("${text}");\n  return ${code};\n}\n`,
+    );
+  }
   write(path.join(dir, 'c-library', 'build', 'project.toml'), BROKEN);
   write(path.join(dir, 'c-library', 'node_modules', 'x', 'project.toml'), BROKEN);
 }

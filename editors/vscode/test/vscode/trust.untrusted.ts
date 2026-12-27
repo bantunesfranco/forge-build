@@ -5,7 +5,7 @@ import { activate, workspaceFile } from './support';
 describe('an untrusted workspace', () => {
   it('starts no forge', async () => {
     assert.equal(vscode.workspace.isTrusted, false);
-    const { store, sidebar, builds } = await activate();
+    const { store, sidebar, builds, testing } = await activate();
     const manifest = workspaceFile('project.toml');
     await vscode.workspace.openTextDocument(manifest);
     // A trusted one would have an error here, once this resolves.
@@ -21,5 +21,10 @@ describe('an untrusted workspace', () => {
     assert.equal(await builds.build({ manifest: manifest.fsPath }), false);
     await builds.run({ manifest: manifest.fsPath, name: 'anything' });
     assert.deepEqual(vscode.tasks.taskExecutions, []);
+    // No tests, and running none asks nothing of forge.
+    assert.equal(testing.controller.items.size, 0);
+    const stop = new vscode.CancellationTokenSource();
+    await testing.profile.runHandler(new vscode.TestRunRequest(), stop.token);
+    assert.deepEqual(vscode.languages.getDiagnostics(manifest), []);
   });
 });

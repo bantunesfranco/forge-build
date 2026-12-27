@@ -6,6 +6,7 @@ import type { ProjectStore } from './projects';
 import { showSidebar, windowUi, type Ui, type Views } from './sidebar';
 import { showStatusBar, type StatusBar } from './statusBar';
 import { showTasks, type Builds } from './tasks';
+import { showTesting, type Testing } from './testing';
 import type { Node } from './tree';
 import { watchProjects } from './workspace';
 
@@ -18,6 +19,8 @@ export interface Api {
   statusBar: StatusBar;
   /** Building and running, and what tests need of it. */
   builds: Builds;
+  /** The Testing panel. */
+  testing: Testing;
   /** What the commands ask the user; a test may replace its methods. */
   ui: Ui;
 }
@@ -36,7 +39,8 @@ export function activate(context: vscode.ExtensionContext): Api {
   });
   const statusBar = showStatusBar(context, store);
   const builds = showTasks(context, { store, output, ui });
-  return { store, sidebar, switchOptions, statusBar, builds, ui };
+  const testing = showTesting(context, { store, builds });
+  return { store, sidebar, switchOptions, statusBar, builds, testing, ui };
 }
 
 export function deactivate(): Promise<void> {

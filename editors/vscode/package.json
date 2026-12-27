@@ -1,7 +1,7 @@
 {
   "name": "forge-build",
   "displayName": "Forge",
-  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml, forge's errors in it, a sidebar for the project, and build and run with compiler errors in the Problems panel.",
+  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml, forge's errors in it, a sidebar for the project, build and run with compiler errors in the Problems panel, and its tests in the Testing view.",
   "version": "0.1.0",
   "publisher": "bantunesfranco",
   "private": true,

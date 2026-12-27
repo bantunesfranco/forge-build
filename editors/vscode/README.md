@@ -7,9 +7,8 @@ So far it:
 - highlights the manifest, `project.toml`: tables, keys, strings, numbers, visibility words (`public`, `private`), condition names such as `windows` or `gcc_like`, and `${...}` lookups, with comment toggling and bracket matching;
 - shows forge's errors and warnings in the manifest and in the Problems panel, when it is opened, saved or changed on disk. Forge stops at the first error, so one shows at a time. It underlines the whole line.
 - has a **Forge** view in the activity bar with the profile, target, libraries, programs and options of the project;
-- builds and runs the project, with what the compiler says in the Problems panel.
-
-There is no test view yet.
+- builds and runs the project, with what the compiler says in the Problems panel;
+- shows the project's tests in the **Testing** view and runs them.
 
 ## Sidebar
 
@@ -55,19 +54,32 @@ A task of your own in `.vscode/tasks.json` can name what to build:
 
 Without `manifest` it builds the current project, without `target` the chosen one.
 
+## Tests
+
+The **Testing** view has the tests of the project that the sidebar shows: library, then test table, then program. A top-level table is at the top, and a table without `programs` is a single item. A click on a program opens its source file (on a failed one, it shows what failed). **Go to Test** on a table or library opens the manifest where it is declared. The `labels` of a table are tags: type `@forge:slow` in the filter to see what is labelled `slow`.
+
+**Run**, the only profile, has one `forge test` build and run what is asked for, in the chosen profile. There is no debugging or coverage.
+
+- Each program passes or fails as it finishes, with its duration. A failure has the reason (`exit 1`, `timed out after 30s`) and what the program printed. A program is one test: the cases inside it are not listed.
+- What the build and the programs print is in the **Test Results** view.
+- If the build fails, the tests are marked errored, and the compiler's errors go to the Problems panel. They are marked errored too, with why, if forge cannot run them for another reason.
+- Stopping the run stops forge. Programs that had not finished get no result.
+- A project has one build or test run at a time: asking for another asks whether to stop the first.
+- In rare cases forge runs more than was selected, and those results show too: a label can have the name of a program or table, and a selection of very many single programs does not fit on a Windows command line.
+
 ## Visual Studio
 
-On Windows `cl` is on the PATH only in a Developer Command Prompt. If the project is built with MSVC or clang-cl and `cl` is not on the PATH, the extension runs the `vcvarsall.bat` of a Visual Studio with the C++ tools, Build Tools included, and gives that environment to the forge it starts for builds and runs. VS Code and its other terminals do not see it.
+On Windows `cl` is on the PATH only in a Developer Command Prompt. If the project is built with MSVC or clang-cl and `cl` is not on the PATH, the extension runs the `vcvarsall.bat` of a Visual Studio with the C++ tools, Build Tools included, and gives that environment to the forge it starts for builds, runs and tests. VS Code and its other terminals do not see it.
 
 With one install there is nothing to do. With several it asks once, and saves the choice in the user setting `forge.visualStudioPath`; **Forge: Select Visual Studio** asks again. That setting is an installation folder, such as `C:\Program Files\Microsoft Visual Studio\2022\Community`, and can also name one that is not found by itself. A workspace cannot set it, as a script in that folder is run. A folder with `&`, `^` or `%` in its name is refused: Microsoft's own scripts do not work there. The environment is loaded once, until the setting changes or the window reloads; what the script prints is in the **Forge** output channel.
 
 ## Forge
 
-The errors, the sidebar and the builds need a forge that has `forge metadata`, 0.5.0 or newer, installed on the same machine (in a remote window, on the remote one). Highlighting needs none. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge inside the project folder is never picked up.
+The errors, the sidebar, the builds and the tests need a forge that has `forge metadata`, 0.5.0 or newer, installed on the same machine (in a remote window, on the remote one). Highlighting needs none. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge inside the project folder is never picked up.
 
 If forge is missing, too old or fails, nothing is underlined. The sidebar says so, with links to the releases page and to `forge.path`, and the **Forge** output channel says what was run and why it failed.
 
-It asks forge about the project the sidebar shows (at first, the first `project.toml` of the workspace by path), and about each one you open or save. `build/` and `node_modules/` are not searched. In an untrusted workspace it never starts forge, so only highlighting works there: nothing is built or run.
+It asks forge about the project the sidebar shows (at first, the first `project.toml` of the workspace by path), and about each one you open or save. `build/` and `node_modules/` are not searched. In an untrusted workspace it never starts forge, so only highlighting works there: nothing is built, run or tested.
 
 ## Install
 

@@ -11,6 +11,11 @@ export function plain(text: string): string {
   return text.replace(/\$\(/g, `$${BREAK}(`).replace(/\]\(/g, `]${BREAK}(`);
 }
 
+/** With the line ends that a terminal wants. */
+export function crlf(text: string): string {
+  return text.replace(/(?<!\r)\n/g, '\r\n');
+}
+
 /** For a label, which is one line. */
 export function oneLine(text: string): string {
   return text.replace(/\s*[\r\n]+\s*/g, ' ');
