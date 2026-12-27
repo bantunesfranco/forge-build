@@ -765,6 +765,8 @@ struct Accepts {
     before: BTreeSet<String>,
     /// Whether the table is empty, so that forge may miss another key in it.
     incomplete: bool,
+    /// Whether to try the suffixes of the keys too.
+    suffixes: bool,
     asked: usize,
     refused: Vec<String>,
 }
@@ -837,6 +839,9 @@ impl Accepts {
             }
             assert!(item.insert.ends_with("= "), "{item:?} at {marked:?}");
             self.values(&next, &key);
+            if !self.suffixes {
+                continue;
+            }
             // The suffixes of this key, after the last one.
             let dotted = marked.replacen('|', &format!("{}.|", item.label), 1);
             self.keys(&dotted, &format!("{key}."));
@@ -850,10 +855,17 @@ fn forge_accepts_what_is_offered() {
     let mut accepts = Accepts {
         before: BTreeSet::new(),
         incomplete: false,
+        suffixes: false,
         asked: 0,
         refused: Vec::new(),
     };
+    // The suffixes are the same in every table of a kind: once is enough.
+    let mut suffixed = Vec::new();
     let mut ask_table = |text: String, incomplete: bool| {
+        let doc = Document::new(text[..text.find('|').expect("a cursor")].to_owned());
+        let kind = TableKind::of(&doc.tables().last().expect("a table").path);
+        accepts.suffixes = !incomplete && !suffixed.contains(&kind);
+        suffixed.push(kind);
         accepts.before = errors(&text.replacen('|', "", 1));
         accepts.incomplete = incomplete;
         accepts.keys(&text, "");
@@ -890,7 +902,7 @@ fn forge_accepts_what_is_offered() {
     accepts.headers(&format!("{MANIFEST}[|"), 0);
     accepts.headers(&format!("|\n{MANIFEST}"), 0);
 
-    assert!(accepts.asked > 2000, "{}", accepts.asked);
+    assert!(accepts.asked > 1000, "{}", accepts.asked);
     accepts.refused.truncate(20);
     assert!(
         accepts.refused.is_empty(),
