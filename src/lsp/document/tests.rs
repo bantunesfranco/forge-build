@@ -3,6 +3,8 @@ use std::path::Path;
 use super::*;
 use crate::config::flat::parse_located;
 use crate::lsp::completion::complete;
+use crate::lsp::definition::definition;
+use crate::lsp::hover::hover;
 
 /// The place at the `|` of `marked`, in a short form: the kind, the table, what
 /// is around the word, and the word with its cursor. What every word must hold
@@ -522,12 +524,34 @@ fn ask(text: &str, offset: usize) {
         assert!(start.character <= at.character, "{item:?} {at:?}");
         assert!(at.character <= end.character, "{item:?} {at:?}");
     }
+    point(&doc, offset);
     for table in doc.tables() {
         assert!(table.header.end <= text.len());
         for key in doc.keys(&table.path) {
             doc.value(&table.path, &key);
         }
         doc.range(table.header.clone());
+    }
+}
+
+/// The hover and the definition at `offset`: in the text, and the hover around
+/// the offset.
+fn point(doc: &Document, offset: usize) {
+    let at = doc.range(offset..offset).start;
+    let within = |range: Range| {
+        let (start, end) = (doc.offset(range.start), doc.offset(range.end));
+        assert!(start <= end && end <= doc.text().len(), "{range:?}");
+        (start, end)
+    };
+    if let Some((markdown, range)) = hover(doc, at) {
+        let (start, end) = within(range);
+        // There is no position between a `\r` and its `\n`.
+        let asked = doc.offset(at);
+        assert!(start <= asked && asked <= end, "{range:?} {offset}");
+        assert!(!markdown.is_empty());
+    }
+    if let Some(range) = definition(doc, at) {
+        within(range);
     }
 }
 
@@ -538,6 +562,7 @@ fn every_example_cut_anywhere_has_an_answer() {
         for (end, _) in text.char_indices().chain([(text.len(), ' ')]) {
             ask(&text[..end], end);
             holds(&text, end, &whole.at(end));
+            point(&whole, end);
         }
     }
 }
@@ -563,6 +588,7 @@ fn any_text_has_an_answer() {
         let doc = Document::new(text.clone());
         for offset in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
             holds(&text, offset, &doc.at(offset));
+            point(&doc, offset);
         }
         ask(&text, text.len());
     }
@@ -602,7 +628,13 @@ fn hostile_input_is_read_in_time_and_without_deep_recursion() {
             doc.keys(&[]);
             doc.value(&[], "a");
             doc.value(&[], "x");
-            complete(&doc, doc.range(text.len()..text.len()).start);
+            let end = doc.range(text.len()..text.len()).start;
+            complete(&doc, end);
+            for at in [text.len() / 2, text.len()] {
+                let at = doc.range(at..at).start;
+                hover(&doc, at);
+                definition(&doc, at);
+            }
             assert!(
                 started.elapsed().as_secs() < 5,
                 "{start:?} {piece:?}: {:?}",

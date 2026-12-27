@@ -747,30 +747,97 @@ fn a_word_over_two_lines_is_not_replaced() {
 /// The kind of each item and what it is called.
 #[test]
 fn kinds_and_details() {
-    let first = |marked: &str| {
-        let item = items(marked).1.remove(0);
-        (item.kind, item.detail)
-    };
-    let is = |kind, detail: &str| (kind, detail.to_owned());
-    assert_eq!(first("[|"), is(ItemKind::Table, "table"));
-    assert_eq!(first("[lib.a]\n|"), is(ItemKind::Key, "key"));
-    assert_eq!(
-        first("[lib.a]\ndefines.|"),
-        is(ItemKind::Suffix, "visibility")
+    #[track_caller]
+    fn check(marked: &str, label: &str, kind: ItemKind, detail: &str) {
+        let items = items(marked).1;
+        let item = (items.iter().find(|i| i.label == label))
+            .unwrap_or_else(|| panic!("no {label:?} at {marked:?}"));
+        assert_eq!((item.kind, item.detail.as_str()), (kind, detail), "{label}");
+    }
+    use ItemKind::{Key, Name, Suffix, Table, Value};
+    check("[|", "lib.", Table, "A library, static or shared.");
+    check("|", "[workspace]", Table, "Settings for the whole project.");
+    check(
+        "[lib.a]\n[lib.|",
+        "a.test.",
+        Table,
+        "Test programs, built and run by forge test.",
     );
-    assert_eq!(
-        first("[lib.a]\nsources.|"),
-        is(ItemKind::Suffix, "condition")
+    check(
+        "[lib.a]\n|",
+        "kind",
+        Key,
+        "Whether the library is static or shared.",
     );
-    assert_eq!(first("[lib.a]\nopt = |"), is(ItemKind::Value, "value"));
-    assert_eq!(
-        first("[dependency.d]\n[lib.a]\ndeps = [|"),
-        is(ItemKind::Name, "dependency")
+    check(
+        "[dependency.d]\n|",
+        "kind",
+        Key,
+        "How the dependency is built.",
     );
-    assert_eq!(
-        first("[feature.f]\n[lib.a]\nfeatures = [|"),
-        is(ItemKind::Name, "feature")
+    check(
+        "[lib.a]\n|",
+        "remove.",
+        Key,
+        "Takes entries out of a list after everything is merged: remove.defines = [\"NOMINMAX\"] \
+         drops what workspace or a profile added.",
     );
+    check(
+        "[lib.a]\ndefines.|",
+        "public",
+        Suffix,
+        "Applies to this target and to everything that depends on it.",
+    );
+    check(
+        "[lib.a]\nsources.|",
+        "windows",
+        Suffix,
+        "Only in builds for Windows.",
+    );
+    check(
+        "[lib.a]\nopt = |",
+        "max",
+        Value,
+        "Optimizes the most: /O2 /Ob3 with MSVC, -O3 with gcc and clang.",
+    );
+    check(
+        "[profile.p]\nlto = |",
+        "false",
+        Value,
+        "No link-time optimization.",
+    );
+    check(
+        "[feature.f]\nwhen = { |",
+        "os",
+        Key,
+        "The operating system the build has to be for.",
+    );
+    check(
+        "[feature.f]\nwhen = { os = |",
+        "linux",
+        Value,
+        "Only in builds for Linux.",
+    );
+    check(
+        "[dependency.d]\nalias = { compiler = { |",
+        "gcc",
+        Key,
+        "Only with gcc.",
+    );
+    // Values that the manifest makes up.
+    check(
+        "[option.o]\ntype = \"bool\"\ndefault = |",
+        "true",
+        Value,
+        "value",
+    );
+    check(
+        "[dependency.d]\n[lib.a]\ndeps = [|",
+        "d",
+        Name,
+        "dependency",
+    );
+    check("[feature.f]\n[lib.a]\nfeatures = [|", "f", Name, "feature");
 }
 
 /// Tables with enough in them that forge says nothing about them, and then some

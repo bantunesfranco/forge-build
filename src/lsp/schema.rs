@@ -54,6 +54,26 @@ impl TableKind {
     }
 }
 
+/// The kind of table that a header is for, also of one that is not finished,
+/// such as `[lib]`.
+pub fn of_header(path: &[String]) -> std::option::Option<TableKind> {
+    match path {
+        [section] => Some(match section.as_str() {
+            "workspace" => TableKind::Workspace,
+            "option" => TableKind::Option,
+            "feature" => TableKind::Feature,
+            "profile" => TableKind::Profile,
+            "dependency" => TableKind::Dependency,
+            "lib" => TableKind::Lib,
+            "bin" => TableKind::Bin,
+            "test" => TableKind::Test,
+            _ => return None,
+        }),
+        [lib, _, test] if lib == "lib" && test == "test" => Some(TableKind::Test),
+        _ => TableKind::of(path),
+    }
+}
+
 /// What the value of a key, or an entry of it, may be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Values {

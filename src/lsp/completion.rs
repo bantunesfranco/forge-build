@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use super::document::{Document, Place, Word};
 use super::schema::{self, NameKind, TableKind, Values};
 use super::text::{Position, Range};
+use super::texts;
 use crate::config::key::{Visibility, parse_key};
 use crate::config::schema::{
     EXPOSE_KEYS, OPTION_TYPES, OptionType, REQUIRES_KEYS, Rules, TABLE_VALUED, TOP_LEVEL,
@@ -88,7 +89,7 @@ pub fn complete(doc: &Document, at: Position) -> Vec<Item> {
         .map(|offer| Item {
             label: offer.label,
             kind: offer.kind,
-            detail: offer.detail.to_owned(),
+            detail: texts::summary(offer.detail),
             replace,
             insert: offer.insert,
         })
@@ -99,6 +100,7 @@ pub fn complete(doc: &Document, at: Position) -> Vec<Item> {
 struct Offer {
     label: String,
     kind: ItemKind,
+    /// A text, of which the first sentence is shown.
     detail: &'static str,
     insert: String,
 }
@@ -270,9 +272,14 @@ impl<'a> Cursor<'a> {
                 } else {
                     format!("{}{dot}", written.join("."))
                 };
+                let path: Vec<String> = (before.iter().map(String::as_str))
+                    .chain(names.iter().copied())
+                    .map(str::to_owned)
+                    .collect();
+                let detail = schema::of_header(&path).map_or("table", texts::table);
                 Some(Offer {
                     insert,
-                    ..Offer::new(label, ItemKind::Table, "table")
+                    ..Offer::new(label, ItemKind::Table, detail)
                 })
             })
             .collect()
@@ -327,7 +334,7 @@ impl<'a> Cursor<'a> {
         let written = self.written(table);
         let candidates = if before.is_empty() || before == ["remove"] {
             (rules.names())
-                .map(|name| (name, ItemKind::Key, "key"))
+                .map(|name| (name, ItemKind::Key, key_detail(kind, name)))
                 .collect()
         } else {
             suffixes()
@@ -349,7 +356,7 @@ impl<'a> Cursor<'a> {
             })
             .collect();
         if before.is_empty() && rules.names().any(|name| parses(&format!("remove.{name}"))) {
-            offers.push(self.dotted("remove", ItemKind::Key, "removes inherited values"));
+            offers.push(self.dotted("remove", ItemKind::Key, texts::REMOVE));
         }
         offers
     }
@@ -436,12 +443,13 @@ impl<'a> Cursor<'a> {
             .collect()
     }
 
-    fn bools(&self) -> Vec<Offer> {
+    /// `true` and `false`, as the values of the key `name`.
+    fn bools(&self, name: &str) -> Vec<Offer> {
         if self.word.quoted {
             return Vec::new();
         }
         ["true", "false"]
-            .map(|value| Offer::new(value, ItemKind::Value, "value"))
+            .map(|value| Offer::new(value, ItemKind::Value, value_detail(name, value)))
             .into()
     }
 
@@ -462,7 +470,8 @@ impl<'a> Cursor<'a> {
             return match inside {
                 [axis] if name == "when" && !in_array => {
                     let names = axis_names(axis, true).into_iter();
-                    self.strings(names.map(|name| (name, "value")), ItemKind::Value, false)
+                    let names = names.map(|name| (name, suffix_detail(name)));
+                    self.strings(names, ItemKind::Value, false)
                 }
                 _ => Vec::new(),
             };
@@ -475,7 +484,7 @@ impl<'a> Cursor<'a> {
         let list = list && !in_array;
         if kind == TableKind::Option && name == "default" {
             return match self.option_type(&table[1]) {
-                Some(OptionType::Bool) => self.bools(),
+                Some(OptionType::Bool) => self.bools(name),
                 _ => {
                     let values = self.option_values(&table[1]);
                     let values = values.iter().map(|value| (value.as_str(), "value"));
@@ -488,7 +497,7 @@ impl<'a> Cursor<'a> {
             return Vec::new();
         }
         match schema::values(kind, name) {
-            Values::Bool => self.bools(),
+            Values::Bool => self.bools(name),
             Values::Fixed(values) => {
                 let written = self.written(table);
                 let has = |key: &str| written.contains(key);
@@ -502,7 +511,8 @@ impl<'a> Cursor<'a> {
                     }
                     _ => true,
                 });
-                self.strings(values.map(|v| (v, "value")), ItemKind::Value, list)
+                let values = values.map(|value| (value, value_detail(name, value)));
+                self.strings(values, ItemKind::Value, list)
             }
             Values::Names(names) => self.names(names, table, list),
             Values::Free => Vec::new(),
@@ -583,17 +593,22 @@ impl<'a> Cursor<'a> {
                     })
                 })
         };
+        // The names that an alias renames are those of conditions.
+        let detail = |name: &str| match (parsed.name.as_str(), inside) {
+            ("alias", [_]) => suffix_detail(name),
+            _ => texts::inner(&parsed.name, name).unwrap_or("key"),
+        };
         names
             .into_iter()
             .filter(|name| !taken(name))
-            .map(|name| self.key(name, ItemKind::Key, "key"))
+            .map(|name| self.key(name, ItemKind::Key, detail(name)))
             .collect()
     }
 }
 
 /// `[dependency.d.alias]` writes the table that is the value of `alias` as one
 /// of its own: the table of the key, the key, and what is within.
-fn inline_table(table: &[String]) -> Option<(&[String], &str, &[String])> {
+pub(super) fn inline_table(table: &[String]) -> Option<(&[String], &str, &[String])> {
     (1..table.len().min(5)).find_map(|at| {
         let kind = TableKind::of(&table[..at])?;
         let key = table[at].as_str();
@@ -606,7 +621,7 @@ fn inline_table(table: &[String]) -> Option<(&[String], &str, &[String])> {
 
 /// What leads from a key to a place in its value: the tables `above`, the key
 /// written there, and what is within.
-fn within(above: &[String], key: &str, inside: &[String]) -> Vec<String> {
+pub(super) fn within(above: &[String], key: &str, inside: &[String]) -> Vec<String> {
     let key = key.split('.').map(str::to_owned);
     (above.iter().cloned())
         .chain(key)
@@ -625,18 +640,30 @@ fn leads_on(rules: &Rules, key: &str, written: &BTreeSet<String>) -> bool {
 
 /// What goes after a key: its visibility, then its condition.
 fn suffixes() -> Vec<(&'static str, ItemKind, &'static str)> {
-    let visibility = [Visibility::Public, Visibility::Private]
-        .map(|v| (v.as_str(), ItemKind::Suffix, "visibility"));
+    let visibility = [Visibility::Public, Visibility::Private].map(Visibility::as_str);
     let conditions = (Os::ALL.iter().map(|c| c.as_str()))
         .chain(CompilerCond::ALL.iter().map(|c| c.as_str()))
-        .chain(Arch::ALL.iter().map(|c| c.as_str()))
-        .map(|name| (name, ItemKind::Suffix, "condition"));
-    visibility.into_iter().chain(conditions).collect()
+        .chain(Arch::ALL.iter().map(|c| c.as_str()));
+    (visibility.into_iter().chain(conditions))
+        .map(|name| (name, ItemKind::Suffix, suffix_detail(name)))
+        .collect()
+}
+
+fn key_detail(kind: TableKind, name: &str) -> &'static str {
+    texts::key(kind, name).map_or("key", |text| text.what)
+}
+
+fn suffix_detail(name: &str) -> &'static str {
+    (texts::visibility(name).or_else(|| texts::condition(name))).unwrap_or("suffix")
+}
+
+fn value_detail(key: &str, value: &str) -> &'static str {
+    texts::value(key, value).unwrap_or("value")
 }
 
 /// The names on the axis `axis`; `groups` adds those of several compilers,
 /// which a condition can be and an alias cannot.
-fn axis_names(axis: &str, groups: bool) -> Vec<&'static str> {
+pub(super) fn axis_names(axis: &str, groups: bool) -> Vec<&'static str> {
     match axis.parse() {
         Ok(Axis::Os) => Os::ALL.iter().map(|v| v.as_str()).collect(),
         Ok(Axis::Arch) => Arch::ALL.iter().map(|v| v.as_str()).collect(),
@@ -647,7 +674,7 @@ fn axis_names(axis: &str, groups: bool) -> Vec<&'static str> {
 }
 
 /// `name` as a segment of a header.
-fn segment(name: &str) -> String {
+pub(super) fn segment(name: &str) -> String {
     let bare = !name.is_empty()
         && name
             .chars()
