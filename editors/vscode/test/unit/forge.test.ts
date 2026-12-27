@@ -336,11 +336,25 @@ describe('forge', function () {
     it('does not start what is already cancelled', async () => {
       const token = cancellation();
       token.cancel();
+      const started: string[] = [];
       const { code, stdout } = await run([], {
         command: fake(`process.stdout.write('ran')`),
         token,
+        onStart: (command) => started.push(command),
       });
-      assert.deepEqual([code, stdout], [130, '']);
+      assert.deepEqual([code, stdout, started], [130, '', []]);
+    });
+
+    it('says what it starts, before that says anything', async () => {
+      const said: string[] = [];
+      const { command } = await runForge(['two words'], {
+        cwd: dir,
+        command: fake(`process.stdout.write('out')`),
+        onStart: (line) => said.push(line),
+        onStdout: (text) => said.push(text),
+      });
+      assert.deepEqual(said, [command, 'out']);
+      assert.match(command, /"two words"$/);
     });
 
     it('stops everything that runs', async () => {

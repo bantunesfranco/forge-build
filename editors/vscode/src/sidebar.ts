@@ -26,6 +26,11 @@ export interface Ui {
   status(message: string): void;
   /** A question that must be answered: `true` for `action`. */
   confirm(message: string, action: string): PromiseLike<boolean>;
+  /** A notification for as long as `task` runs, whose Cancel cancels its token. */
+  progress<T>(
+    title: string,
+    task: (token: vscode.CancellationToken) => Promise<T>,
+  ): PromiseLike<T>;
 }
 
 export const windowUi = (): Ui => ({
@@ -36,6 +41,11 @@ export const windowUi = (): Ui => ({
   status: (message) => void vscode.window.setStatusBarMessage(message, 5000),
   confirm: async (message, action) =>
     (await vscode.window.showWarningMessage(message, { modal: true }, action)) === action,
+  progress: (title, task) =>
+    vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title, cancellable: true },
+      (_progress, token) => task(token),
+    ),
 });
 
 export interface Sidebar {

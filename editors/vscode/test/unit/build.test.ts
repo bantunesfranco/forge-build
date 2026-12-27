@@ -107,6 +107,17 @@ describe('building', () => {
     assert.equal(runs[0].opts.killOnStop, undefined);
   });
 
+  it('writes the command line before what forge says', async () => {
+    const shown = output();
+    const run: RunForge = (args, opts) => {
+      opts.onStart?.('/bin/forge build');
+      opts.onStdout?.('built\n');
+      return Promise.resolve({ code: 0, command: '/bin/forge build' });
+    };
+    await buildProject(host().host, MANIFEST, undefined, shown.made, token, run);
+    assert.deepEqual(shown.text, ['$ /bin/forge build\n', 'built\n']);
+  });
+
   it('builds in the chosen profile, the chosen target or the one asked for', async () => {
     const built = async (answers: Partial<ProjectState>, name?: string) => {
       const { run, runs } = forge();

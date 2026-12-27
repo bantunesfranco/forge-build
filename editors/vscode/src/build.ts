@@ -8,7 +8,7 @@ import type { ProjectState } from './projects';
 import { selection } from './selection';
 
 /** How forge ends when it is interrupted. */
-const STOPPED = 130;
+export const STOPPED = 130;
 
 export interface BuildHost {
   trusted(): boolean;
@@ -63,7 +63,7 @@ export function forgeArgs({ manifest, profile }: ProjectState, ...command: strin
 }
 
 export interface BuildOutput {
-  /** What forge prints, as it comes. */
+  /** The command line, and then what forge prints, as it comes. */
   text(chunk: string): void;
   /** Every problem of this build so far: at its start, none. */
   problems(all: readonly Problem[]): void;
@@ -127,6 +127,7 @@ export async function buildProject(
     cwd: path.dirname(manifest),
     env,
     token,
+    onStart: (command) => text(`$ ${command}\n`),
     onStdout: text,
     onStderr: text,
     onStderrBytes: problems.push,

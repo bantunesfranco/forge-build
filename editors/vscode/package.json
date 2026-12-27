@@ -256,10 +256,6 @@
           "program": {
             "type": "string",
             "description": "Set by Forge: Run."
-          },
-          "request": {
-            "type": "number",
-            "description": "Set by the extension."
           }
         }
       }

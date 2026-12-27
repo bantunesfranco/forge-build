@@ -1,16 +1,18 @@
-// Build as a VS Code task with a terminal of its own making, Run as a process in
-// a real one, and the Problems panel. What a build does is in build.ts.
+// Build, with its output in a channel of its own, also as a VS Code task, Run as
+// a process in a terminal, and the Problems panel. What a build does is in
+// build.ts.
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { buildProject, forgeArgs, type BuildHost } from './build';
+import { STOPPED, buildProject, forgeArgs, type BuildHost } from './build';
+import { buildLog, type Channel } from './buildLog';
 import type { Place, Problem } from './compilerOutput';
 import { forgePath } from './forge';
-import { Operations, Stopper, type StopToken } from './operations';
+import { Operations, Stopper, unlessStopped, type StopToken } from './operations';
 import { LIMIT_MS, ensureGone, stopTask } from './processes';
 import type { ProjectStore } from './projects';
 import { programChoices, programToRun, projectName } from './selection';
 import type { Ui } from './sidebar';
-import { crlf, plain } from './text';
+import { plain } from './text';
 import { Cancelled, VisualStudio, VisualStudioError, changedEnv, type Install } from './visualStudio';
 
 /** The task type in package.json. */
@@ -24,8 +26,6 @@ interface Definition extends vscode.TaskDefinition {
   target?: string;
   /** Set on a run task: the program. */
   program?: string;
-  /** Tells the builds asked for apart, so that VS Code takes none for another. */
-  request?: number;
 }
 
 /** A project, and in it a library or program; a row of the sidebar is one. */
@@ -44,6 +44,8 @@ export interface Builds {
   confirmStop(manifest: string): (running: string) => PromiseLike<boolean>;
   /** Says why something was not done, in a notification where it helps. */
   report(error: unknown): string;
+  /** The `Forge Build` output channel. */
+  channel: Channel;
   /** Shows these as the project's problems, instead of those it had. */
   publish(manifest: string, problems: readonly Problem[]): void;
   /** Resolves with whether the build succeeded. */
@@ -119,6 +121,22 @@ export function showTasks(
     return message;
   }
 
+  const buildOutput = vscode.window.createOutputChannel('Forge Build');
+  context.subscriptions.push(buildOutput);
+  const channel: Channel = {
+    append: (text) => buildOutput.append(text),
+    clear: () => buildOutput.clear(),
+    show: (preserveFocus) => buildOutput.show(preserveFocus),
+  };
+  const startLog = buildLog(channel);
+
+  /** What tells the lines of a project from another's: its name, if only it has it. */
+  function labelOf(manifest: string): string {
+    const name = nameOf(manifest);
+    const twice = store.manifests.some((one) => one !== manifest && nameOf(one) === name);
+    return twice ? vscode.workspace.asRelativePath(manifest) : name;
+  }
+
   const collections = new Map<string, vscode.DiagnosticCollection>();
 
   /** `problems` only grows during a build, and is empty at its start. */
@@ -145,50 +163,105 @@ export function showTasks(
     }
   }
 
-  /** The job of one build task: what its terminal shows, and its exit code. */
-  async function buildInTerminal(
-    manifest: string | undefined,
+  /** Builds, writes it into the channel and resolves with forge's exit code. */
+  async function logged(
+    manifest: string,
     target: string | undefined,
-    write: (text: string) => void,
     token: StopToken,
   ): Promise<number> {
-    const say = (line: string) => write(`${line}\n`);
+    const log = startLog(labelOf(manifest));
+    let code = 1;
+    let last: string;
     try {
-      // Nothing may escape: the terminal waits for the exit code.
-      await searched();
-      const project = manifest ?? store.current?.manifest;
-      if (project === undefined) {
-        say('There is no forge project in this workspace.');
-        return 1;
+      const output = {
+        text: log.write,
+        problems: (all: readonly Problem[]) => publish(manifest, all),
+      };
+      code = await buildProject(host, manifest, target, output, token);
+      if (token.isCancellationRequested) {
+        code = STOPPED;
       }
-      const code = await operations.run(
-        project,
-        { what: 'a build', confirm: confirmStop(project), token },
-        (stop) =>
-          buildProject(
-            host,
-            project,
-            target,
-            { text: write, problems: (all) => publish(project, all) },
-            stop,
-          ),
-      );
-      if (code === undefined) {
-        say('Not built.');
-      }
-      return code ?? 1;
+      last =
+        code === STOPPED
+          ? 'Build stopped.'
+          : code === 0
+            ? 'Build succeeded.'
+            : `Build failed: forge exited with code ${code}.`;
     } catch (error) {
       const why = report(error);
-      say(error instanceof Cancelled ? `Not built: ${why}.` : why);
-      return 1;
+      last = error instanceof Cancelled ? `Not built: ${why}.` : why;
     }
+    log.end(last);
+    return code;
+  }
+
+  /** What else a build does while it has the project to itself. */
+  interface Around {
+    /** `false` builds nothing. */
+    before?: (token: StopToken) => Promise<boolean>;
+    /** After a build that succeeded. */
+    after?: (token: StopToken) => Promise<void>;
+  }
+
+  /**
+   * One build, as the project's one operation, with a notification whose Cancel
+   * cancels `stop`. Resolves with forge's exit code.
+   */
+  async function compile(
+    manifest: string,
+    target: string | undefined,
+    stop: Stopper,
+    { before, after }: Around = {},
+  ): Promise<number> {
+    // For its name, which is shown before the build reads the project.
+    if (!store.state(manifest).lastGood) {
+      await store.load(manifest);
+    }
+    const code = await operations.run(
+      manifest,
+      { what: 'a build', confirm: confirmStop(manifest), token: stop },
+      async (token) => {
+        if (before && !(await before(token))) {
+          return 1;
+        }
+        const of = target === undefined ? '' : `${target} of `;
+        const title = plain(`Building ${of}${nameOf(manifest)}`);
+        const code = await ui.progress(title, (cancel) => {
+          cancel.onCancellationRequested(() => stop.cancel());
+          return logged(manifest, target, token);
+        });
+        if (code === 0) {
+          await after?.(token);
+        }
+        return code;
+      },
+    );
+    return code ?? 1;
+  }
+
+  /** The job of one build task, which always has an exit code. */
+  async function buildForTask(
+    manifest: string | undefined,
+    target: string | undefined,
+    stop: Stopper,
+  ): Promise<number> {
+    try {
+      await searched();
+      const project = manifest ?? store.current?.manifest;
+      if (project !== undefined) {
+        return await compile(project, target, stop);
+      }
+      startLog('forge').end('There is no forge project in this workspace.');
+    } catch (error) {
+      startLog('forge').end(report(error));
+    }
+    return 1;
   }
 
   function buildTask(
     definition: Definition,
     scope: vscode.Task['scope'],
     name: string,
-    done: (code: number) => void = () => {},
   ): vscode.Task {
     // A relative manifest of tasks.json is one of its folder. Through a Uri, so
     // that it is written as the other manifests are.
@@ -203,16 +276,17 @@ export function showTasks(
       name,
       TYPE,
       new vscode.CustomExecution(() =>
-        Promise.resolve(
-          terminal(
-            (write, token) => buildInTerminal(manifest, definition.target, write, token),
-            done,
-          ),
-        ),
+        Promise.resolve(terminal((stop) => buildForTask(manifest, definition.target, stop))),
       ),
     );
     task.group = vscode.TaskGroup.Build;
-    task.presentationOptions = { clear: true };
+    // The terminal that a task has to have: it stays hidden, and goes with the task.
+    task.presentationOptions = {
+      reveal: vscode.TaskRevealKind.Never,
+      echo: false,
+      showReuseMessage: false,
+      close: true,
+    };
     task.problemMatchers = [];
     return task;
   }
@@ -250,11 +324,15 @@ export function showTasks(
    * elsewhere VS Code would ask in its own words, after the build. `false` if it
    * is not to go on.
    */
-  async function stopRun(manifest: string, name: string): Promise<boolean> {
+  async function stopRun(
+    manifest: string,
+    name: string,
+    token: StopToken = new Stopper(),
+  ): Promise<boolean> {
     if (!runOf(manifest, name)) {
       return true;
     }
-    if (!(await confirmStop(manifest)(name))) {
+    if (!(await unlessStopped(confirmStop(manifest)(name), token))) {
       return false;
     }
     // It may have ended while the question was open.
@@ -284,41 +362,44 @@ export function showTasks(
     return true;
   }
 
-  let requests = 0;
-
-  function build({ manifest, name }: BuildTarget): Promise<boolean> {
+  async function build({ manifest, name }: BuildTarget): Promise<boolean> {
     if (!vscode.workspace.isTrusted) {
-      return Promise.resolve(false);
+      return false;
     }
-    const request = ++requests;
-    const definition: Definition = {
-      type: TYPE,
-      manifest,
-      ...(name !== undefined && { target: name }),
-      request,
+    try {
+      return (await compile(manifest, name, new Stopper())) === 0;
+    } catch (error) {
+      void ui.error(plain(report(error)));
+      return false;
+    }
+  }
+
+  /** Runs a built program in a terminal of its own. */
+  async function startProgram(manifest: string, name: string, token: StopToken): Promise<void> {
+    const state = store.state(manifest);
+    const env = await host.environment(state.lastGood?.platform.compiler ?? '');
+    if (token.isCancellationRequested) {
+      return;
+    }
+    const task = new vscode.Task(
+      { type: TYPE, manifest, program: name } satisfies Definition,
+      scopeOf(manifest),
+      taskName(manifest, `run ${name}`),
+      TYPE,
+      // No shell: the program's input and Ctrl-C are its own.
+      new vscode.ProcessExecution(forgePath(), forgeArgs(state, 'run', name), {
+        cwd: path.dirname(manifest),
+        // VS Code adds these to what its terminals have anyway.
+        env: env && changedEnv(env, process.env),
+      }),
+    );
+    task.presentationOptions = {
+      panel: vscode.TaskPanelKind.Dedicated,
+      focus: true,
+      clear: true,
     };
-    return new Promise((resolve) => {
-      const finish = (succeeded: boolean) => {
-        listening.dispose();
-        resolve(succeeded);
-      };
-      // It can also end without its terminal ever having run.
-      const listening = vscode.tasks.onDidEndTask(({ execution }) => {
-        if (execution.task.definition.request === request) {
-          finish(false);
-        }
-      });
-      const task = buildTask(
-        definition,
-        scopeOf(manifest),
-        taskName(manifest, name === undefined ? 'build' : `build ${name}`),
-        (code) => finish(code === 0),
-      );
-      vscode.tasks.executeTask(task).then(undefined, (error: unknown) => {
-        void ui.error(plain(report(error)));
-        finish(false);
-      });
-    });
+    task.problemMatchers = [];
+    await vscode.tasks.executeTask(task);
   }
 
   async function run(target?: BuildTarget): Promise<void> {
@@ -343,34 +424,16 @@ export function showTasks(
           name = (await ui.pick(programs, { title: 'Run' }))?.value;
         }
       }
-      if (
-        name === undefined ||
-        !(await stopRun(manifest, name)) ||
-        !(await build({ manifest, name }))
-      ) {
+      if (name === undefined || !(await stopRun(manifest, name))) {
         return;
       }
-      const state = store.state(manifest);
-      const env = await host.environment(state.lastGood?.platform.compiler ?? '');
-      const task = new vscode.Task(
-        { type: TYPE, manifest, program: name } satisfies Definition,
-        scopeOf(manifest),
-        taskName(manifest, `run ${name}`),
-        TYPE,
-        // No shell: the program's input and Ctrl-C are its own.
-        new vscode.ProcessExecution(forgePath(), forgeArgs(state, 'run', name), {
-          cwd: path.dirname(manifest),
-          // VS Code adds these to what its terminals have anyway.
-          env: env && changedEnv(env, process.env),
-        }),
-      );
-      task.presentationOptions = {
-        panel: vscode.TaskPanelKind.Dedicated,
-        focus: true,
-        clear: true,
-      };
-      task.problemMatchers = [];
-      await vscode.tasks.executeTask(task);
+      const program = name;
+      await compile(manifest, program, new Stopper(), {
+        // It may have been started while this waited for the project.
+        before: (token) => stopRun(manifest, program, token),
+        // Before the project is free, so that the next build sees it running.
+        after: (token) => startProgram(manifest, program, token),
+      });
     } catch (error) {
       const why = report(error);
       // A Visual Studio error has its own notification.
@@ -438,6 +501,7 @@ export function showTasks(
     host,
     confirmStop,
     report,
+    channel,
     publish,
     build,
     run,
@@ -488,34 +552,21 @@ function rangeOf({ line, column }: Place): vscode.Range {
 }
 
 /**
- * The terminal of a build task. Closing it, ending the task or Ctrl+C stops the
- * job; `done` gets its exit code.
+ * The terminal that a build task needs; the output goes elsewhere. Closing it,
+ * ending the task or Ctrl+C stops the job, whose result is its exit code.
  */
-function terminal(
-  job: (write: (text: string) => void, token: StopToken) => Promise<number>,
-  done: (code: number) => void,
-): vscode.Pseudoterminal {
+function terminal(job: (stop: Stopper) => Promise<number>): vscode.Pseudoterminal {
   const written = new vscode.EventEmitter<string>();
   const closed = new vscode.EventEmitter<number>();
   const stop = new Stopper();
-  let opened = false;
   return {
     onDidWrite: written.event,
     onDidClose: closed.event,
     open: () => {
-      opened = true;
-      const write = (text: string) => written.fire(crlf(text));
-      void job(write, stop).then((code) => {
-        done(code);
-        closed.fire(code);
-      });
+      written.fire('The output of this build is in the Output tab, under "Forge Build".\r\n');
+      void job(stop).then((code) => closed.fire(code));
     },
-    close: () => {
-      stop.cancel();
-      if (!opened) {
-        done(130);
-      }
-    },
+    close: () => stop.cancel(),
     handleInput: (data) => {
       if (data === '\x03') {
         stop.cancel();

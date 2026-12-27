@@ -31,9 +31,10 @@ const MSVC =
   /^(.+?)\((\d+)(?:,(\d+))?(?:,\d+,\d+)?\) ?: (fatal error|error|warning|note)(?: ([A-Z]+\d+))? ?: (.*)$/;
 /** An indented line, or source that a compiler quotes: not a diagnostic of its own. */
 const QUOTED = /^(\s|\d+ \|)/;
-/** Terminal colours, and the links that gcc makes of its flags. */
-// eslint-disable-next-line no-control-regex
-const ESCAPES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+/** Terminal colours, the links that gcc makes of its flags, and any other escape. */
+export const ESCAPES =
+  // eslint-disable-next-line no-control-regex
+  /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])?/g;
 
 const DRIVE = /^([a-z]:|\\\\)/i;
 

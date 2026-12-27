@@ -25,6 +25,8 @@ export interface RunOptions {
   cwd: string;
   /** Instead of this process's environment. */
   env?: NodeJS.ProcessEnv;
+  /** Gets what `RunResult.command` will say, when forge is about to start. */
+  onStart?: (command: string) => void;
   onStdout?: (text: string) => void;
   onStderr?: (text: string) => void;
   /** Stdout as forge wrote it, in the same pieces. */
@@ -213,6 +215,7 @@ export function runForge(args: string[], opts: RunOptions): Promise<RunResult> {
       }
       return new ForgeStartError(`cannot start ${command}: ${error.message}`, missing);
     };
+    opts.onStart?.(command);
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(file, rest, { cwd: opts.cwd, env: opts.env, windowsHide: true });

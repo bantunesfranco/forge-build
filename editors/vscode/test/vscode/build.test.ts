@@ -1,6 +1,7 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import * as vscode from 'vscode';
 import type { Api } from '../../src/extension';
 import {
@@ -31,8 +32,12 @@ describe('build and run', function () {
   const problems = (name: string) =>
     vscode.languages.getDiagnostics(vscode.Uri.file(file(name)));
 
+  /** A second project of the workspace, for two at once. */
+  const other = workspaceFile('options', 'project.toml').fsPath;
+
   let api: Api;
   let ui: Api['ui'];
+  let channel: Api['builds']['channel'];
   let good: string;
   /** What the pickers offered, by their titles. */
   let offered: { title?: string; items: vscode.QuickPickItem[] }[];
@@ -40,6 +45,7 @@ describe('build and run', function () {
   before(async () => {
     api = await activate();
     ui = { ...api.ui };
+    channel = { ...api.builds.channel };
     await api.store.refresh();
     await api.store.select(manifest);
     good = fs.readFileSync(file('main.c'), 'utf8');
@@ -56,6 +62,7 @@ describe('build and run', function () {
   });
   afterEach(() => {
     Object.assign(api.ui, ui);
+    Object.assign(api.builds.channel, channel);
     fs.writeFileSync(file('main.c'), good);
   });
   after(async () => {
@@ -130,6 +137,60 @@ describe('build and run', function () {
     return { started, dispose: () => void listening.dispose() };
   }
 
+  /** What the builds from now on write into their channel, and do with it. */
+  function written() {
+    const seen = { text: '', cleared: 0, shown: [] as boolean[] };
+    api.builds.channel.append = (text) => (seen.text += text);
+    api.builds.channel.clear = () => {
+      seen.cleared++;
+      seen.text = '';
+    };
+    api.builds.channel.show = (preserveFocus) => void seen.shown.push(preserveFocus);
+    return seen;
+  }
+
+  /**
+   * The progress notifications from now on: their titles, and what clicking
+   * Cancel in the last of them does.
+   */
+  function notifications() {
+    const seen = { titles: [] as string[], cancel: () => {} };
+    const show = ui.progress.bind(ui);
+    api.ui.progress = (title, task) => {
+      seen.titles.push(title);
+      return show(title, (token) => {
+        const stop = new vscode.CancellationTokenSource();
+        token.onCancellationRequested(() => stop.cancel());
+        seen.cancel = () => stop.cancel();
+        return task(stop.token);
+      });
+    };
+    return seen;
+  }
+
+  const buildTask = async () => {
+    const [task, ...more] = await vscode.tasks.fetchTasks({ type: 'forge' });
+    assert.deepEqual(more, []);
+    return task;
+  };
+
+  /** Runs the task, and gives its exit code once VS Code no longer lists it. */
+  async function exitCode(task: vscode.Task): Promise<number | undefined> {
+    const exits = new Map<vscode.TaskExecution, number | undefined>();
+    const listening = vscode.tasks.onDidEndTaskProcess(({ execution, exitCode }) =>
+      exits.set(execution, exitCode),
+    );
+    try {
+      const execution = await vscode.tasks.executeTask(task);
+      await eventually(
+        () => exits.has(execution) && vscode.tasks.taskExecutions.length === 0,
+      );
+      return exits.get(execution);
+    } finally {
+      listening.dispose();
+    }
+  }
+
   it('has Build as a build task, in the status bar and on the palette', async () => {
     const tasks = await vscode.tasks.fetchTasks({ type: 'forge' });
     assert.deepEqual(
@@ -196,8 +257,10 @@ describe('build and run', function () {
     // Changed by someone else too, so VS Code will not write over it.
     fs.writeFileSync(file('main.c'), `${good}/* theirs, and longer */\n`);
     fs.rmSync(program('hello'), { force: true });
+    const output = written();
     try {
       assert.equal(await api.builds.build({ manifest }), false);
+      assert.equal(output.text, 'not every file could be saved\n');
       assert.equal(document.isDirty, true);
       assert.equal(fs.existsSync(program('hello')), false);
     } finally {
@@ -456,27 +519,237 @@ describe('build and run', function () {
   });
 
   it('stops a build whose task is terminated', async () => {
+    const task = await buildTask();
     const first = hold(api, manifest);
-    // Never answered, so the second one stays in its terminal.
+    // Never answered, so the second one waits for the answer.
     const asked = new Promise<void>((resolve) => {
       api.ui.confirm = () => {
         resolve();
         return new Promise<boolean>(() => {});
       };
     });
-    const started = new Promise<vscode.TaskExecution>((resolve) => {
-      const listening = vscode.tasks.onDidStartTask(({ execution }) => {
-        listening.dispose();
-        resolve(execution);
-      });
-    });
-    const second = api.builds.build({ manifest });
-    await asked;
-    (await started).terminate();
-    assert.equal(await second, false);
-    assert.equal(first.stopped(), false);
-    first.release();
-    await first.done;
+    const host = api.builds.host;
+    const save = host.save.bind(host);
+    let saves = 0;
+    host.save = () => {
+      saves++;
+      return save();
+    };
+    try {
+      const execution = await vscode.tasks.executeTask(task);
+      await asked;
+      execution.terminate();
+      await eventually(() => vscode.tasks.taskExecutions.length === 0);
+      assert.equal(first.stopped(), false);
+      first.release();
+      await first.done;
+      // It does not get the project after all.
+      await setTimeout(1000);
+      assert.equal(saves, 0);
+    } finally {
+      host.save = save;
+      first.release();
+    }
+  });
+
+  it('builds into the Forge Build channel, without a task or a terminal', async function () {
+    await compiles(this, api);
+    // What the compiler quotes of it has a colour's escape codes.
+    fs.writeFileSync(file('main.c'), `#pragma message("\\x1b[31mred\\x1b[0m")\n${good}`);
+    fs.rmSync(file('build'), { recursive: true, force: true });
+    const output = written();
+    const shown = notifications();
+    const terminals = vscode.window.terminals;
+    let tasks = 0;
+    const listening = vscode.tasks.onDidStartTask(() => tasks++);
+    try {
+      const rows = (await api.sidebar.getChildren()) ?? [];
+      const row = rows.flatMap((one) => one.children ?? []).find((one) => one.name === 'hello');
+      assert.equal(await vscode.commands.executeCommand('forge.build', row), true);
+      assert.deepEqual([output.cleared, output.shown], [1, [true]]);
+      assert.match(output.text, /^\$ .*build hello --interrupt-on-stdin-close\n/);
+      assert.match(output.text, /red/);
+      assert.equal(output.text.includes('\x1b'), false, output.text);
+      assert.match(output.text, /\nBuild succeeded\.\n$/);
+      assert.deepEqual(shown.titles, ['Building hello of torun']);
+
+      fs.writeFileSync(file('main.c'), 'int main(void) { return nothing; }\n');
+      assert.equal(await api.builds.build({ manifest }), false);
+      assert.equal(output.cleared, 2);
+      assert.match(output.text, /nothing/);
+      assert.match(output.text, /\nBuild failed: forge exited with code 1\.\n$/);
+
+      assert.equal(tasks, 0);
+      assert.deepEqual(vscode.window.terminals, terminals);
+    } finally {
+      listening.dispose();
+    }
+  });
+
+  it('shows the output in the Output tab', async function () {
+    await compiles(this, api);
+    assert.equal(await api.builds.build({ manifest }), true);
+    // VS Code reads what a channel got into a document, a little later.
+    await eventually(() =>
+      vscode.workspace.textDocuments.some(
+        (one) =>
+          one.uri.scheme === 'output' &&
+          decodeURIComponent(one.uri.toString()).includes('Forge Build') &&
+          one.getText().includes('Build succeeded.'),
+      ),
+    );
+  });
+
+  it('stops forge when the notification is cancelled, and runs nothing', async function () {
+    await compiles(this, api);
+    fs.rmSync(file('build'), { recursive: true, force: true });
+    const output = written();
+    const shown = notifications();
+    const append = api.builds.channel.append.bind(api.builds.channel);
+    // As soon as forge is started.
+    api.builds.channel.append = (text) => {
+      append(text);
+      if (text.startsWith('$ ')) {
+        shown.cancel();
+      }
+    };
+    const watched = runs();
+    try {
+      await vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+      assert.match(output.text, /\nBuild interrupted: kept 0 finished task\(s\)\n/);
+      assert.match(output.text, /\nBuild stopped\.\n$/);
+      assert.deepEqual(shown.titles, ['Building hello of torun']);
+      assert.deepEqual(watched.started, []);
+      assert.equal(fs.existsSync(program('hello')), false);
+    } finally {
+      watched.dispose();
+    }
+  });
+
+  it('gives forge\'s exit code as a task, and leaves no terminals behind', async function () {
+    await compiles(this, api);
+    const task = await buildTask();
+    assert.equal(task.presentationOptions.reveal, vscode.TaskRevealKind.Never);
+    const output = written();
+    const shown = notifications();
+    const before = vscode.window.terminals;
+    assert.equal(await exitCode(task), 0);
+    assert.match(output.text, /^\$ .*\n[^]*\nBuild succeeded\.\n$/);
+    fs.writeFileSync(file('main.c'), 'int main(void) { return nothing; }\n');
+    assert.equal(await exitCode(task), 1);
+    assert.match(output.text, /\nBuild failed: forge exited with code 1\.\n$/);
+    fs.writeFileSync(file('main.c'), good);
+    assert.equal(await exitCode(task), 0);
+    assert.equal(output.cleared, 3);
+    assert.deepEqual(shown.titles, Array(3).fill('Building torun'));
+    // VS Code tells of a closed terminal late.
+    await setTimeout(2000);
+    const left = vscode.window.terminals.filter((one) => !before.includes(one));
+    assert.ok(left.length <= 1, `${left.length} terminals are left`);
+  });
+
+  it('says whose line is whose while two projects build at once', async function () {
+    await compiles(this, api);
+    const output = written();
+    const shown = notifications();
+    const host = api.builds.host;
+    const save = host.save.bind(host);
+    let release!: () => void;
+    const both = new Promise<void>((resolve) => (release = resolve));
+    let saves = 0;
+    // Neither goes on before the other has started.
+    host.save = async () => {
+      if (++saves === 2) {
+        release();
+      }
+      await both;
+      return save();
+    };
+    try {
+      assert.deepEqual(
+        await Promise.all([
+          api.builds.build({ manifest }),
+          api.builds.build({ manifest: other }),
+        ]),
+        [true, true],
+      );
+      assert.equal(output.cleared, 1);
+      assert.deepEqual([...shown.titles].sort(), ['Building options', 'Building torun']);
+      const lines = output.text.trimEnd().split('\n');
+      for (const line of lines) {
+        assert.match(line, /^\[(torun|options)\] /);
+      }
+      for (const [name, its] of [
+        ['torun', manifest],
+        ['options', other],
+      ]) {
+        const own = lines.filter((line) => line.startsWith(`[${name}] `));
+        assert.ok(own[0].startsWith(`[${name}] $ `) && own[0].includes(its), own[0]);
+        assert.equal(own.at(-1), `[${name}] Build succeeded.`);
+      }
+    } finally {
+      host.save = save;
+      release();
+    }
+  });
+
+  it('asks again about a program that was started while the build waited', async function () {
+    await compiles(this, api);
+    const host = api.builds.host;
+    const save = host.save.bind(host);
+    const run = () => vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+    const started: number[] = [];
+    fs.rmSync(file('pid.txt'), { force: true });
+    fs.writeFileSync(file('main.c'), FOREVER);
+    try {
+      for (const stop of [false, true]) {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        let saves = 0;
+        let goneBeforeItsBuild: boolean | undefined;
+        host.save = async () => {
+          if (++saves === 1) {
+            await gate;
+          } else {
+            goneBeforeItsBuild = !alive(started[0]);
+          }
+          return save();
+        };
+        const questions: string[] = [];
+        api.ui.confirm = async (message) => {
+          questions.push(message);
+          if (questions.length > 1) {
+            return stop;
+          }
+          // The first run builds and starts its program while this is open.
+          release();
+          started.push(await programStarted());
+          return true;
+        };
+        const first = run();
+        await eventually(() => saves === 1);
+        await run();
+        await first;
+        assert.deepEqual(questions, [
+          'Forge is still running a build of torun. Stop it first?',
+          'Forge is still running hello of torun. Stop it first?',
+        ]);
+        if (stop) {
+          assert.equal(saves, 2);
+          assert.equal(goneBeforeItsBuild, true);
+          started.push(await programStarted());
+          assert.deepEqual(started.map(alive), [false, true]);
+        } else {
+          assert.equal(saves, 1);
+          assert.deepEqual(started.map(alive), [true]);
+        }
+        await endTasks(started);
+        started.length = 0;
+      }
+    } finally {
+      host.save = save;
+      await endTasks(started);
+    }
   });
 
   it('says why Visual Studio cannot be loaded, and builds nothing', async function () {

@@ -64,12 +64,14 @@ Each row but a group and a `bool` option also has an icon of its own. The greyed
 ## Build and run
 
 - **Build** builds the chosen target in the chosen profile. It is in the status bar and the command palette, and is a VS Code build task, so **Run Build Task** (Ctrl+Shift+B) finds it. The tools button on a library or program (🔨 above) builds that one. A header-only library has none, as there is nothing to build.
-- Forge's output shows in a terminal panel. Ctrl+C in it, **Terminate Task** or closing it stops the build; what is finished is kept.
-- Errors and warnings of gcc, clang and MSVC go to the Problems panel, with their notes, and the next build of the project replaces them. Linker errors name no line of a file, so they show in the terminal only.
-- **▶** builds a program and, if that succeeds, runs it with `forge run` in a terminal of its own, where it can be typed into and Ctrl+C reaches it. **Forge: Run** runs the chosen target if that is a program, else the only program, else it asks.
+- A build writes its command line, forge's output and how it ended into the **Forge Build** channel of the **Output** tab, which it shows and clears first, without taking the focus. While another project still builds, nothing is cleared, and from then on each line begins with the name of its project. The tab draws no colours, so escape codes are left out.
+- While it builds, a notification names the project (and what is built of it). Its **Cancel** stops the build; what is finished is kept.
+- **Build** from the sidebar, the status bar or the command palette starts no task and no terminal. **Run Build Task** and your own build tasks do run a task: it writes to the same channel, ends with forge's exit code and keeps its terminal hidden, which closes with it. **Terminate Task** stops the build too.
+- Errors and warnings of gcc, clang and MSVC go to the Problems panel, with their notes, and the next build of the project replaces them. Linker errors name no line of a file, so they show in the Output tab only.
+- **▶** builds a program and, if that succeeds, runs it with `forge run` in a terminal of its own, where it can be typed into and Ctrl+C reaches it. **Forge: Run** runs the chosen target if that is a program, else the only program, else it asks. A build that fails or is cancelled runs nothing.
 - Changed files are saved first. If one cannot be saved, nothing is built.
 - A project has one forge operation at a time (build, test run, explanation, completion update or clean): asking for another asks whether to stop the first. A running program does not count.
-- **▶** or **Forge: Run** for a program that still runs from an earlier Run asks whether to stop it, and builds once it has ended. A program that ignores the request (on Linux and macOS, `SIGHUP`) is killed after 10 seconds. **Build** does not ask, but on Windows a running `.exe` cannot be linked again; the linker then says `cannot open ... for writing`.
+- **▶** or **Forge: Run** for a program that still runs from an earlier Run asks whether to stop it, and builds once it has ended (also if that Run started it while this one waited for the project). A program that ignores the request (on Linux and macOS, `SIGHUP`) is killed after 10 seconds. **Build** does not ask, but on Windows a running `.exe` cannot be linked again; the linker then says `cannot open ... for writing`.
 - **Forge: Clean** removes `build/<profile>`, build logs included, without asking: forge can make the rest again. Saved options and `build/compile_commands.json` stay. On Windows a running program blocks it; forge then says `Access is denied`, and part of the folder may be left.
 
 A task of your own in `.vscode/tasks.json` can name what to build:
