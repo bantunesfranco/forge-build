@@ -10,8 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use toml_parser::decoder::Encoding;
-use toml_parser::parser::{Event, EventKind};
+use toml_parser::parser::{Event, EventKind, RecursionGuard};
 use toml_parser::{ParseError, Raw, Source, Span};
+
+/// As deep as `toml` reads.
+pub(crate) const DEPTH: u32 = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("line {line}: {message}")]
@@ -88,7 +91,10 @@ pub fn parse_all(src: &str) -> Result<(toml::Table, Locations), Vec<FlatError>> 
     let tokens = source.lex().into_vec();
     let mut events: Vec<Event> = Vec::new();
     let mut errors: Vec<ParseError> = Vec::new();
-    toml_parser::parser::parse_document(&tokens, &mut |e: Event| events.push(e), &mut errors);
+    // The parser calls itself for each array or inline table within another.
+    let mut receiver = |e: Event| events.push(e);
+    let mut guard = RecursionGuard::new(&mut receiver, DEPTH);
+    toml_parser::parser::parse_document(&tokens, &mut guard, &mut errors);
     let lines = Lines::new(src);
     let line = |span: Option<Span>| lines.of(span.map_or(src.len(), |s| s.start()));
     let mut found: Vec<FlatError> = errors
@@ -398,6 +404,16 @@ mod tests {
 
     fn located(src: &str) -> Locations {
         parse_located(src).unwrap().1
+    }
+
+    #[test]
+    fn a_deeply_nested_value_is_an_error_not_a_crash() {
+        for (open, close) in [("[", "]"), ("{a=", "}")] {
+            for closed in [0, 100_000] {
+                let (open, close) = (open.repeat(100_000), close.repeat(closed));
+                assert!(parse_all(&format!("x = {open}{close}\n")).is_err());
+            }
+        }
     }
 
     #[test]

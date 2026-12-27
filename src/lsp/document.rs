@@ -6,10 +6,7 @@ use toml_parser::parser::{Event, EventKind, RecursionGuard, parse_document};
 use toml_parser::{Source, Span};
 
 use super::text::{Lines, Position, Range, boundary};
-use crate::config::flat::decode_segment;
-
-/// As deep as `toml` reads.
-const DEPTH: u32 = 80;
+use crate::config::flat::{DEPTH, decode_segment};
 
 /// Read once, then asked. It takes any text.
 pub struct Document {
