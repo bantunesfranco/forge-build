@@ -43,5 +43,22 @@ describe('a folder that is removed from the workspace', () => {
     assert.deepEqual(more, []);
     assert.equal(error.source, 'forge');
     assert.ok(!store.manifests.includes(open.fsPath));
+
+    // Outside the workspace it is of interest only while it is open.
+    const tabs = vscode.window.tabGroups.all
+      .flatMap((group) => group.tabs)
+      .filter(
+        ({ input }) =>
+          input instanceof vscode.TabInputText && input.uri.fsPath === open.fsPath,
+      );
+    await vscode.window.tabGroups.close(tabs);
+    await until(store, () => !vscode.languages.getDiagnostics(open).length);
+    await store.refresh();
+    assert.deepEqual(vscode.languages.getDiagnostics(open), []);
+    assert.ok(!store.known.includes(open.fsPath));
+
+    // VS Code may still have the document, and says nothing of opening it.
+    await vscode.window.showTextDocument(open);
+    await until(store, () => vscode.languages.getDiagnostics(open).length === 1);
   });
 });

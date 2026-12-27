@@ -76,6 +76,15 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
     watcher.onDidCreate(onDisk('create')),
     watcher.onDidChange(onDisk('change')),
     watcher.onDidDelete(onDisk('delete')),
+    vscode.window.tabGroups.onDidChangeTabs(({ opened, closed }) => {
+      closeOutside(store, closed);
+      // VS Code keeps a closed document for a while, and then tells of no opening.
+      for (const file of manifestsOf(opened)) {
+        if (!store.known.includes(file)) {
+          void store.load(file);
+        }
+      }
+    }),
     vscode.workspace.onDidOpenTextDocument(loadManifest),
     vscode.workspace.onDidSaveTextDocument(loadManifest),
     vscode.workspace.onDidChangeConfiguration((event) => {
@@ -104,6 +113,30 @@ function leave(store: ProjectStore, removed: readonly vscode.WorkspaceFolder[]):
       store.leave(manifest, isOpen(manifest));
     }
   }
+}
+
+/** Drops the manifests outside the workspace whose last tab was closed. */
+function closeOutside(store: ProjectStore, closed: readonly vscode.Tab[]): void {
+  for (const manifest of manifestsOf(closed)) {
+    if (
+      store.known.includes(manifest) &&
+      !vscode.workspace.getWorkspaceFolder(vscode.Uri.file(manifest)) &&
+      !isOpen(manifest)
+    ) {
+      store.leave(manifest, false);
+    }
+  }
+}
+
+/** The manifests that these tabs have. */
+function manifestsOf(tabs: readonly vscode.Tab[]): string[] {
+  return tabs.flatMap(({ input }) =>
+    input instanceof vscode.TabInputText &&
+    input.uri.scheme === 'file' &&
+    path.basename(input.uri.fsPath) === 'project.toml'
+      ? [input.uri.fsPath]
+      : [],
+  );
 }
 
 /** Whether an editor has the file, in a tab that may be hidden. */
