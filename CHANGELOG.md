@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `forge metadata` prints the project as one line of JSON, for editors: its profiles, options, libraries, bins and tests, and errors and warnings with their manifest file and line. It fetches and builds no dependency, and a manifest that cannot be loaded is reported in the JSON.
+
 ## 0.4.0
 
 Fourth test release. Adds watched environment variables, tracking of system and dependency headers, a compiler identity cache, and clean stops on Ctrl-C, `SIGTERM` and `SIGHUP`, with fixes to how flags are merged and removed. Manifests written for 0.3.0 keep working, except that `remove.flags` and `remove.link_flags` without `.private` or `.public` now also remove from the public list (see Changed). The first build after upgrading rebuilds the gcc, clang and `clang-cl` compiles once and probes the dependencies again.

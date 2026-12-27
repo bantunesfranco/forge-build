@@ -26,6 +26,7 @@ use crate::{
     install::{self, InstallDirs, InstallError, InstallPlan},
     interrupt::{self, Interrupt},
     lang::Lang,
+    metadata,
     pkgconfig::pc_files,
     platform::host_os_arch,
     project::{BuildTargetKind, Project},
@@ -188,6 +189,9 @@ enum Commands {
     /// Write compile_commands.json for editors without building anything.
     /// `forge build` writes it too.
     Compdb,
+    /// Print the project as one line of JSON, for editors. Fetches and builds
+    /// nothing.
+    Metadata,
     /// Show what build would do. With a lib, bin or dependency name: its merged
     /// configuration and where each value came from. With a path: why that
     /// file is rebuilt. With nothing: one line per task.
@@ -229,10 +233,10 @@ fn print_diagnostics(diagnostics: &Diagnostics, locations: &Locations, printed: 
 }
 
 /// Whether a command needs its dependencies fetched and found (spec 11 step
-/// 7). `clean` only needs the build layout, so it works offline and without a
-/// system package installed.
+/// 7). `clean` only needs the build layout and `metadata` only what the
+/// manifest says, so both work offline and without a system package installed.
 fn needs_dependencies(command: Option<&Commands>) -> bool {
-    !matches!(command, Some(Commands::Clean { .. }))
+    !matches!(command, Some(Commands::Clean { .. } | Commands::Metadata))
 }
 
 /// `--refresh-deps`, and where `--verbose` says what the dependency cache did:
@@ -303,7 +307,7 @@ fn load_project(
     args: &Cli,
     exec: &dyn Executor,
     log: Arc<RunLog>,
-) -> Result<Project, Box<dyn std::error::Error>> {
+) -> Result<Project, ConfigError> {
     let prepare = needs_dependencies(args.command.as_ref());
     let options = args
         .opt
@@ -514,7 +518,8 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
     run_reporting_to(args, exec, &mut io::stdout())
 }
 
-/// [`run_with`], with the report of `forge test` going to `report`.
+/// [`run_with`], with the report of `forge test` and the JSON of `forge
+/// metadata` going to `report`.
 fn run_reporting_to(
     args: Cli,
     exec: &(dyn Executor + Sync),
@@ -530,6 +535,9 @@ fn run_reporting_to(
     if let Some(Commands::Update { dep }) = &args.command {
         update(&manifest, dep.as_deref())?;
         return Ok(0);
+    }
+    if let Some(Commands::Metadata) = &args.command {
+        return print_metadata(&manifest, &args, exec, report);
     }
     // A command that builds starts its log now, so that the system packages
     // found while loading are in it; the directory comes once the project
@@ -548,10 +556,10 @@ fn run_reporting_to(
         Err(error) => {
             // Ctrl-C also ends the tools that loading runs: whatever they
             // report then is its doing.
-            let error = if args.interrupt.is_set() {
+            let error: Box<dyn Error> = if args.interrupt.is_set() {
                 Box::new(ConfigError::Interrupted)
             } else {
-                error
+                Box::new(error)
             };
             // A failure while the dependencies were prepared has attached the
             // log (`Project::load`): end it and name where the full output is.
@@ -671,10 +679,30 @@ fn run_reporting_to(
             let text = explain_arg(&project, target.as_deref(), &cwd, exec)?;
             println!("{}", text)
         }
-        Some(Commands::Update { .. } | Commands::Init { .. }) | None => {}
+        Some(Commands::Update { .. } | Commands::Init { .. } | Commands::Metadata) | None => {}
     }
 
     Ok(0)
+}
+
+/// `forge metadata`: what an editor shows of the project, or why it cannot be
+/// loaded, as one line of JSON. The diagnostics are in it and not on stderr.
+fn print_metadata(
+    manifest: &Path,
+    args: &Cli,
+    exec: &dyn Executor,
+    out: &mut dyn Write,
+) -> Result<i32, Box<dyn Error>> {
+    let loaded = load_project(manifest, args, exec, Arc::new(RunLog::disabled()))
+        // the project does not keep what the manifest declares
+        .and_then(|project| Ok((config::load(manifest)?, project)));
+    let (metadata, code) = match loaded {
+        Ok((declared, project)) => (metadata::success(&declared, &project), 0),
+        Err(error) => (metadata::failure(manifest, &error), 1),
+    };
+    writeln!(out, "{}", serde_json::to_string(&metadata)?)?;
+    out.flush()?;
+    Ok(code)
 }
 
 /// `forge init`: writes the project and says what it did and what to do next.
@@ -1692,10 +1720,11 @@ cxx = \"my-c++\"
     }
 
     #[test]
-    fn only_clean_skips_the_dependencies() {
+    fn only_clean_and_metadata_skip_the_dependencies() {
         for (args, want) in [
             (&["clean"][..], false),
             (&["clean", "--all"], false),
+            (&["metadata"], false),
             (&["run"], true),
             (&["build"], true),
             (&["graph"], true),

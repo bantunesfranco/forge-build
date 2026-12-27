@@ -35,7 +35,7 @@ pub struct Entry {
 
 /// An absolute path as editors expect it: `..` resolved and `/` as the
 /// separator on every OS.
-fn absolute(root: &Path, path: &Path) -> String {
+pub(crate) fn absolute(root: &Path, path: &Path) -> String {
     let mut out = PathBuf::new();
     for component in root.join(path).components() {
         match component {
