@@ -44,7 +44,8 @@ The commands are **Forge: Build**, **Run**, **Refresh**, **Select Profile**, **S
 - Errors and warnings of gcc, clang and MSVC go to the Problems panel, with their notes, and the next build of the project replaces them. Linker errors name no line of a file, so they show in the terminal only.
 - **▶** builds a program and, if that succeeds, runs it with `forge run` in a terminal of its own, where it can be typed into and Ctrl+C reaches it. **Forge: Run** runs the chosen target if that is a program, else the only program, else it asks.
 - Changed files are saved first. If one cannot be saved, nothing is built.
-- A project has one build at a time: asking for another asks whether to stop the first. A running program does not count, but on Windows its `.exe` cannot be linked again until it has ended; the linker then says `cannot open ... for writing`.
+- A project has one build at a time: asking for another asks whether to stop the first. A running program does not count.
+- **▶** or **Forge: Run** for a program that still runs from an earlier Run asks whether to stop it, and builds once it has ended. **Build** does not ask, but on Windows a running `.exe` cannot be linked again; the linker then says `cannot open ... for writing`.
 
 A task of your own in `.vscode/tasks.json` can name what to build:
 

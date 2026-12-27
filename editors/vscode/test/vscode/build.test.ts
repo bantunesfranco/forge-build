@@ -1,10 +1,49 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import * as vscode from 'vscode';
 import type { Api } from '../../src/extension';
 import { VisualStudioError } from '../../src/visualStudio';
 import { activate, workspaceFile } from './support';
+
+/** It says which process it is, and runs until it is stopped. */
+const FOREVER = `#define _CRT_SECURE_NO_WARNINGS
+#include <stdio.h>
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+#define getpid _getpid
+#define nap() Sleep(1000)
+#else
+#include <unistd.h>
+#define nap() sleep(1)
+#endif
+int main(void) {
+  FILE *pid = fopen("pid.tmp", "w");
+  if (!pid) return 1;
+  fprintf(pid, "%d", (int)getpid());
+  fclose(pid);
+  if (rename("pid.tmp", "pid.txt")) return 1;
+  for (;;) nap();
+}
+`;
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolves once `condition` holds; the mocha timeout ends a wait that never does. */
+async function eventually(condition: () => boolean): Promise<void> {
+  while (!condition()) {
+    await setTimeout(50);
+  }
+}
 
 describe('build and run', function () {
   // A real compiler, and Visual Studio's scripts where they are needed.
@@ -236,6 +275,88 @@ describe('build and run', function () {
     } finally {
       watched.dispose();
       await api.store.setTarget(manifest, null);
+    }
+  });
+
+  it('asks before running a program that still runs, and stops it first', async function () {
+    await compiles(this);
+    const started: number[] = [];
+    /** The process of the run that was just started. */
+    const running = async () => {
+      await eventually(() => fs.existsSync(file('pid.txt')));
+      const pid = Number(fs.readFileSync(file('pid.txt'), 'utf8'));
+      fs.rmSync(file('pid.txt'));
+      started.push(pid);
+      return pid;
+    };
+    const run = () => vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+    const questions: string[] = [];
+    const answer = (stop: boolean | (() => Promise<boolean>)) => {
+      api.ui.confirm = (message, action) => {
+        questions.push(`${message} [${action}]`);
+        return typeof stop === 'function' ? stop() : Promise.resolve(stop);
+      };
+    };
+    const tasks: string[] = [];
+    const listening = vscode.tasks.onDidStartTask(({ execution }) =>
+      tasks.push(execution.task.name),
+    );
+    const host = api.builds.host;
+    const save = host.save.bind(host);
+    try {
+      fs.rmSync(file('pid.txt'), { force: true });
+      fs.writeFileSync(file('main.c'), FOREVER);
+      await run();
+      const first = await running();
+      // A plain build does not ask: confirm would reject.
+      assert.equal(await api.builds.build({ manifest }), true);
+
+      // It has to be linked again, which Windows cannot while it runs.
+      fs.writeFileSync(file('main.c'), `${FOREVER}int more(void) { return 1; }\n`);
+      tasks.length = 0;
+      answer(false);
+      await run();
+      assert.deepEqual(questions, [
+        'Forge is still running hello of torun. Stop it first? [Stop It]',
+      ]);
+      assert.deepEqual(tasks, []);
+      assert.equal(alive(first), true);
+
+      answer(true);
+      let goneBeforeTheBuild: boolean | undefined;
+      host.save = () => {
+        goneBeforeTheBuild = !alive(first);
+        return save();
+      };
+      await run();
+      assert.equal(goneBeforeTheBuild, true);
+      const second = await running();
+      assert.equal(alive(first), false);
+      assert.equal(alive(second), true);
+      assert.equal(questions.length, 2);
+
+      // It ends while the question is open: there is nothing left to stop.
+      answer(async () => {
+        process.kill(second);
+        await eventually(
+          () => !vscode.tasks.taskExecutions.some(({ task }) => programOf(task) === 'hello'),
+        );
+        return true;
+      });
+      await run();
+      const third = await running();
+      assert.equal(alive(third), true);
+      assert.equal(questions.length, 3);
+    } finally {
+      host.save = save;
+      listening.dispose();
+      for (const execution of vscode.tasks.taskExecutions) {
+        execution.terminate();
+      }
+      for (const pid of started.filter(alive)) {
+        process.kill(pid);
+      }
+      await eventually(() => !started.some(alive));
     }
   });
 
