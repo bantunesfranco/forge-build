@@ -97,9 +97,12 @@ function vocabulary(tables: readonly TestTable[], root: string) {
     words.set(word, said);
     return said;
   };
-  /** Forge reserves `:` in what is not a path. */
+  /**
+   * Forge reserves `:` in what is not a path. A label can be anything, also what
+   * reads as an option or a path.
+   */
   const byName = (word: string | null): Word[] =>
-    word === null || word.includes(':')
+    word === null || word.includes(':') || /^(-|\.{0,2}[\\/])/.test(word)
       ? []
       : [say(word, named.get(word) ?? (names.has(word) ? [word] : []))];
   const byFile = (file: string) =>

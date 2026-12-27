@@ -139,6 +139,18 @@ describe('selecting tests', () => {
     assert.deepEqual(words([program('api'), program('odd')], [], tables), ['api']);
   });
 
+  it('says no label that forge would read as a path or an option', () => {
+    // Of one source, and each named as a label of the other: only the odd label
+    // would tell them apart, if forge read it as one.
+    for (const label of ['./missing.c', '../missing.c', '/missing.c', '--list', '-l', 'fine']) {
+      const [one, two] = [table('one', null, ['two', label]), table('two', null, ['one'])];
+      one.programs[0].file = two.programs[0].file = source('shared');
+      one.sources = two.sources = [source('shared')];
+      const said = words([program('one')], [], [one, two]);
+      assert.deepEqual(said, [label === 'fine' ? 'fine' : 'one'], label);
+    }
+  });
+
   it('goes outside the project for a path where the source is', () => {
     const outside = table('api', null);
     const tables = [outside, table('odd', null, ['api'])];
