@@ -89,7 +89,8 @@ pub fn parse_all(src: &str) -> Result<(toml::Table, Locations), Vec<FlatError>> 
     let mut events: Vec<Event> = Vec::new();
     let mut errors: Vec<ParseError> = Vec::new();
     toml_parser::parser::parse_document(&tokens, &mut |e: Event| events.push(e), &mut errors);
-    let line = |span: Option<Span>| line_of(src, span.map_or(src.len(), |s| s.start()));
+    let lines = Lines::new(src);
+    let line = |span: Option<Span>| lines.of(span.map_or(src.len(), |s| s.start()));
     let mut found: Vec<FlatError> = errors
         .iter()
         .map(|err| FlatError {
@@ -104,7 +105,7 @@ pub fn parse_all(src: &str) -> Result<(toml::Table, Locations), Vec<FlatError>> 
         .map(|e| line(e.context()))
         .min();
 
-    let (replacements, locations) = scan(source, &events, &mut found);
+    let (replacements, locations) = scan(source, &lines, &events, &mut found);
     let mut rewritten = src.to_owned();
     for (span, key) in replacements.iter().rev() {
         rewritten.replace_range(span.start()..span.end(), key);
@@ -119,8 +120,9 @@ pub fn parse_all(src: &str) -> Result<(toml::Table, Locations), Vec<FlatError>> 
             if all.is_empty() {
                 all.push(first);
             }
+            let lines = Lines::new(&rewritten);
             found.extend(all.iter().map(|e| FlatError {
-                line: e.span().map_or(1, |s| line_of(&rewritten, s.start)),
+                line: e.span().map_or(1, |s| lines.of(s.start)),
                 message: e.message().to_owned(),
             }));
         }
@@ -146,15 +148,20 @@ fn without_followers(errors: Vec<FlatError>, unclosed: Option<usize>) -> Vec<Fla
         .collect()
 }
 
-/// One-based line of the byte offset `at`. Rewriting never adds or removes
-/// newlines, so this is valid for the original and the rewritten text.
-fn line_of(src: &str, at: usize) -> usize {
-    let end = at.min(src.len());
-    src.as_bytes()[..end]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
+/// Where the newlines of a text are. Rewriting never adds or removes one, so a
+/// line of the original text is the same line of the rewritten one.
+struct Lines(Vec<usize>);
+
+impl Lines {
+    fn new(src: &str) -> Lines {
+        let newlines = src.bytes().enumerate().filter(|&(_, b)| b == b'\n');
+        Lines(newlines.map(|(at, _)| at).collect())
+    }
+
+    /// One-based line of the byte offset `at`.
+    fn of(&self, at: usize) -> usize {
+        self.0.partition_point(|&newline| newline < at) + 1
+    }
 }
 
 /// Finds every dotted key of a table body (outside headers, inline tables and
@@ -162,6 +169,7 @@ fn line_of(src: &str, at: usize) -> usize {
 /// table header and each key is. A key that cannot be rewritten goes to `errors`.
 fn scan(
     source: Source<'_>,
+    lines: &Lines,
     events: &[Event],
     errors: &mut Vec<FlatError>,
 ) -> (Vec<(Span, String)>, Locations) {
@@ -182,11 +190,11 @@ fn scan(
             }
             EventKind::StdTableClose | EventKind::ArrayTableClose => {
                 in_header = false;
-                match decode_run(source, &header) {
+                match decode_run(source, lines, &header) {
                     Ok(parts) => {
                         table = parts.join(".");
                         if let Some(&(first, _)) = header.first() {
-                            let line = line_of(source.input(), first.start());
+                            let line = lines.of(first.start());
                             locations.tables.entry(table.clone()).or_insert(line);
                         }
                     }
@@ -208,11 +216,11 @@ fn scan(
             }
             EventKind::KeyValSep if !in_header && inline_depth == 0 && array_depth == 0 => {
                 if run.len() > 1 {
-                    match decode_run(source, &run) {
+                    match decode_run(source, lines, &run) {
                         Ok(parts) => {
                             if let Some(bad) = parts.iter().find(|p| p.contains('.')) {
                                 errors.push(FlatError {
-                                    line: line_of(source.input(), run[0].0.start()),
+                                    line: lines.of(run[0].0.start()),
                                     message: format!("key segment `{bad}` must not contain `.`"),
                                 });
                             } else {
@@ -227,8 +235,8 @@ fn scan(
                     }
                 }
                 // A key that does not decode is reported by the TOML parser.
-                if let Ok(parts) = decode_run(source, &run) {
-                    let line = line_of(source.input(), run[0].0.start());
+                if let Ok(parts) = decode_run(source, lines, &run) {
+                    let line = lines.of(run[0].0.start());
                     locations
                         .keys
                         .entry((table.clone(), parts.join(".")))
@@ -245,11 +253,12 @@ fn scan(
 /// The decoded text of each key segment.
 fn decode_run(
     source: Source<'_>,
+    lines: &Lines,
     segments: &[(Span, Option<Encoding>)],
 ) -> Result<Vec<String>, FlatError> {
     let mut parts = Vec::with_capacity(segments.len());
     for &(span, encoding) in segments {
-        let line = line_of(source.input(), span.start());
+        let line = lines.of(span.start());
         let text = source.get(span).ok_or_else(|| FlatError {
             line,
             message: "invalid key".into(),
@@ -389,6 +398,15 @@ mod tests {
 
     fn located(src: &str) -> Locations {
         parse_located(src).unwrap().1
+    }
+
+    #[test]
+    fn a_long_manifest_is_read_in_time() {
+        let keys: String = (0..20_000).map(|i| format!("a.k{i} = 1\n")).collect();
+        let started = std::time::Instant::now();
+        let locations = located(&format!("[lib.a]\n{keys}"));
+        assert_eq!(locations.key("lib.a", "a.k19999"), Some(20_001));
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 
     #[test]
