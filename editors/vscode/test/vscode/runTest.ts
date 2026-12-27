@@ -1,6 +1,6 @@
 // Starts VS Code with the extension and runs index.ts inside it, once for each
-// kind of workspace: a trusted one, one with two folders and one that is not
-// trusted.
+// kind of workspace: a trusted one, a copy of examples/ alone, one with two
+// folders and one that is not trusted.
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runTests } from '@vscode/test-electron';
@@ -132,15 +132,17 @@ function folders(dir: string): void {
   );
 }
 
-/**
- * A copy of examples/, which the tests may change, a project of their own, and
- * manifests to pass over.
- */
+/** A copy of examples/, which the tests may change. */
 function examples(dir: string): void {
   fs.cpSync(path.join(root, '..', '..', 'examples'), dir, {
     recursive: true,
     filter: (source) => path.basename(source) !== 'build',
   });
+}
+
+/** `examples`, with projects of the tests' own, and manifests to pass over. */
+function projects(dir: string): void {
+  examples(dir);
   write(path.join(dir, 'options', 'project.toml'), OPTIONS);
   write(path.join(dir, 'options', 'main.c'), 'int main(void) { return 0; }\n');
   write(path.join(dir, 'to run (here)', 'project.toml'), TO_RUN);
@@ -227,7 +229,8 @@ async function main(): Promise<void> {
   }
 
   try {
-    await suite('trusted', examples);
+    await suite('trusted', projects);
+    await suite('examples', examples);
     await suite('folders', folders, { open: 'two.code-workspace' });
     await suite(
       'untrusted',

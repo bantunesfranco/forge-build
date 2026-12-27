@@ -180,6 +180,14 @@ checkout. It uses a CMake dependency that an earlier `forge build` built; one th
 not built yet contributes only the include directories declared in the manifest (and
 `forge compdb` says so) until you run `forge build` once.
 
+### VS Code extension
+
+The extension in `editors/vscode` highlights `project.toml` and shows forge's errors
+in it, has a sidebar for the profile, target, libraries, programs and options, builds,
+runs and tests the project, and says why a file rebuilds. It needs a forge newer than
+0.4.0. Nothing is published yet, so build it from `editors/vscode`; its
+[README](editors/vscode/README.md) says how, and what it does.
+
 ## Configuration
 
 The manifest is `project.toml`. The [manifest specification](docs/manifest-spec.md)

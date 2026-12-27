@@ -6,6 +6,7 @@
 
 - `forge metadata` prints the project as one line of JSON, for editors: its profiles, options, libraries, bins and tests, and errors and warnings with their manifest file and line. It fetches and builds no dependency, and a manifest that cannot be loaded is reported in the JSON.
 - `forge test --message-format json` reports the run as one JSON object per line, for editors: an event when a test program starts, one when it finishes, with its result, reason, time and output, and a summary at the end.
+- A VS Code extension in `editors/vscode`, not published yet: `project.toml` highlighting and errors, a sidebar, build, run and tests, and why a file rebuilds.
 
 ## 0.4.0
 
