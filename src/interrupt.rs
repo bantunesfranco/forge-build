@@ -127,8 +127,10 @@ impl State {
             .compare_exchange(0, SIGINT, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
         if first {
-            self.interrupted.store(true, Ordering::SeqCst);
+            // Before the flag: whoever sees that may press Ctrl-C at once, and
+            // theirs has to count as the second.
             self.sigint.store(true, Ordering::SeqCst);
+            self.interrupted.store(true, Ordering::SeqCst);
         }
         first
     }
