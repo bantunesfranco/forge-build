@@ -7,7 +7,7 @@ describe('extension', () => {
     const [folder] = vscode.workspace.workspaceFolders ?? [];
     assert.ok(folder, 'no workspace folder');
     const document = await vscode.workspace.openTextDocument(
-      vscode.Uri.joinPath(folder.uri, 'project.toml'),
+      vscode.Uri.joinPath(folder.uri, 'c-library', 'project.toml'),
     );
     assert.equal(document.languageId, 'forge-manifest');
 

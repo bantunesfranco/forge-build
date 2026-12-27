@@ -1,7 +1,7 @@
 {
   "name": "forge-build",
   "displayName": "Forge",
-  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml.",
+  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml and forge's errors in it.",
   "version": "0.1.0",
   "publisher": "bantunesfranco",
   "private": true,
@@ -19,6 +19,9 @@
   ],
   "packageManager": "pnpm@12.31.0",
   "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:**/project.toml"
+  ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
@@ -26,6 +29,17 @@
     }
   },
   "contributes": {
+    "configuration": {
+      "title": "Forge",
+      "properties": {
+        "forge.path": {
+          "type": "string",
+          "default": "forge",
+          "scope": "machine",
+          "markdownDescription": "The forge to run: a name to look up on the PATH, or an absolute path. On Windows it must be an `.exe`."
+        }
+      }
+    },
     "languages": [
       {
         "id": "forge-manifest",

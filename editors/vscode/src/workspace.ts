@@ -1,0 +1,130 @@
+// Gives the project store what VS Code knows: where the manifests are, what
+// happens to them, whether forge may run, its settings, and where errors go.
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import { useForgeSetting } from './forge';
+import { readMetadata, type Diagnostic, type Problem } from './metadata';
+import { underlines } from './problems';
+import { ProjectStore, affectsProjects, debounce, isProjectManifest } from './projects';
+
+/** How long the files have to be quiet before forge is asked again. */
+const QUIET_MS = 500;
+
+const SEVERITY = {
+  error: vscode.DiagnosticSeverity.Error,
+  warning: vscode.DiagnosticSeverity.Warning,
+  info: vscode.DiagnosticSeverity.Information,
+};
+
+export function watchProjects(context: vscode.ExtensionContext): ProjectStore {
+  const output = vscode.window.createOutputChannel('Forge');
+  const problems = vscode.languages.createDiagnosticCollection('forge');
+  useForgeSetting(() => vscode.workspace.getConfiguration('forge').get<string>('path'));
+
+  const store = new ProjectStore({
+    find: findManifests,
+    exists: fs.existsSync,
+    trusted: () => vscode.workspace.isTrusted,
+    memento: context.workspaceState,
+    load: async (manifest, profile) => {
+      const result = await readMetadata(manifest, { profile });
+      if ('problem' in result) {
+        log(output, result.problem);
+      }
+      return result;
+    },
+    report: (manifest, diagnostics) => report(problems, manifest, diagnostics),
+  });
+
+  const refresh = () => void store.refresh();
+  const later = debounce(refresh, QUIET_MS);
+  const onDisk = (kind: 'create' | 'change' | 'delete') => (uri: vscode.Uri) => {
+    if (
+      affectsProjects(vscode.workspace.asRelativePath(uri, false), kind) ||
+      // A deleted folder, whatever its name, takes its manifests along.
+      (kind === 'delete' && store.manifests.some((m) => m.startsWith(uri.fsPath + path.sep)))
+    ) {
+      later();
+    }
+  };
+  const loadManifest = ({ uri }: vscode.TextDocument) => {
+    if (uri.scheme === 'file' && path.basename(uri.fsPath) === 'project.toml') {
+      void store.load(uri.fsPath);
+    }
+  };
+  const watcher = vscode.workspace.createFileSystemWatcher('**/*');
+
+  context.subscriptions.push(
+    output,
+    problems,
+    store,
+    later,
+    watcher,
+    watcher.onDidCreate(onDisk('create')),
+    watcher.onDidChange(onDisk('change')),
+    watcher.onDidDelete(onDisk('delete')),
+    vscode.workspace.onDidOpenTextDocument(loadManifest),
+    vscode.workspace.onDidSaveTextDocument(loadManifest),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration('forge.path')) {
+        refresh();
+      }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(refresh),
+    vscode.workspace.onDidGrantWorkspaceTrust(refresh),
+  );
+  refresh();
+  vscode.workspace.textDocuments.forEach(loadManifest);
+  return store;
+}
+
+async function findManifests(): Promise<string[]> {
+  const files = await vscode.workspace.findFiles(
+    '**/project.toml',
+    '**/{build,node_modules}/**',
+  );
+  // The search may ignore case: Julia's Project.toml is not one.
+  return files
+    .filter(
+      (uri) =>
+        uri.scheme === 'file' && isProjectManifest(vscode.workspace.asRelativePath(uri, false)),
+    )
+    .map((uri) => uri.fsPath);
+}
+
+function report(
+  problems: vscode.DiagnosticCollection,
+  manifest: string,
+  diagnostics: readonly Diagnostic[],
+): void {
+  const uri = vscode.Uri.file(manifest);
+  if (diagnostics.length === 0) {
+    problems.delete(uri);
+    return;
+  }
+  let text = '';
+  try {
+    text = fs.readFileSync(manifest, 'utf8');
+  } catch {
+    // Gone since forge read it: the errors go on the first line.
+  }
+  problems.set(
+    uri,
+    underlines(text, diagnostics).map(({ line, start, end, severity, message }) => {
+      const range = new vscode.Range(line, start, line, end);
+      const diagnostic = new vscode.Diagnostic(range, message, SEVERITY[severity]);
+      diagnostic.source = 'forge';
+      return diagnostic;
+    }),
+  );
+}
+
+function log(output: vscode.OutputChannel, { command, stderr, message }: Problem): void {
+  const lines = new Set([command && `$ ${command}`, stderr, message]);
+  for (const line of lines) {
+    if (line) {
+      output.appendLine(line);
+    }
+  }
+}
