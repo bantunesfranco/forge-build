@@ -1,6 +1,7 @@
 // The projects of the workspace: which there are, which one is current, and
 // what forge last said about each. It runs forge through its host, and needs
 // nothing of VS Code itself.
+import * as path from 'node:path';
 import { timeout, type Schedule } from './forge';
 import type { Diagnostic, LoadResult, OptionSetting, Problem, Project } from './metadata';
 
@@ -78,6 +79,7 @@ export class ProjectStore {
   private readonly loaded = new Map<string, Loaded>();
   private readonly runs = new Map<string, () => Promise<void>>();
   private readonly listeners = new Set<() => void>();
+  private readonly dropListeners = new Set<(manifest: string) => void>();
   /** The end of each manifest's line of runs. */
   private readonly turns = new Map<string, Promise<unknown>>();
   private hasSearched = false;
@@ -94,6 +96,11 @@ export class ProjectStore {
   /** Whether the first search has ended, so that no manifests means none. */
   get searched(): boolean {
     return this.hasSearched;
+  }
+
+  /** Every manifest that forge was asked about. */
+  get known(): readonly string[] {
+    return [...this.loaded.keys()];
   }
 
   get trusted(): boolean {
@@ -132,6 +139,37 @@ export class ProjectStore {
     return { dispose: () => this.listeners.delete(listener) };
   }
 
+  /**
+   * `listener` gets each manifest that is deleted or leaves the workspace, so
+   * that whatever else was said of its project can be taken back.
+   */
+  onDidDrop(listener: (manifest: string) => void): { dispose(): void } {
+    this.dropListeners.add(listener);
+    return { dispose: () => this.dropListeners.delete(listener) };
+  }
+
+  /**
+   * The manifest is no longer in the workspace. Its errors go, unless it is
+   * still open.
+   */
+  leave(manifest: string, open: boolean): void {
+    this.found = this.found.filter((one) => one !== manifest);
+    if (!open) {
+      this.forget(manifest);
+    }
+    this.dropped(manifest);
+    this.changed();
+  }
+
+  private forget(manifest: string): void {
+    this.loaded.delete(manifest);
+    this.host.report(manifest, []);
+  }
+
+  private dropped(manifest: string): void {
+    this.dropListeners.forEach((listener) => listener(manifest));
+  }
+
   /** Looks for manifests again, then reloads the current one and those loaded before. */
   async refresh(): Promise<void> {
     if (!this.disposed) {
@@ -149,8 +187,8 @@ export class ProjectStore {
     this.hasSearched = true;
     for (const manifest of [...this.loaded.keys()]) {
       if (!this.host.exists(manifest)) {
-        this.loaded.delete(manifest);
-        this.host.report(manifest, []);
+        this.forget(manifest);
+        this.dropped(manifest);
       }
     }
     this.changed();
@@ -315,11 +353,19 @@ export class ProjectStore {
   dispose(): void {
     this.disposed = true;
     this.listeners.clear();
+    this.dropListeners.clear();
   }
 
   private changed(): void {
     this.listeners.forEach((listener) => listener());
   }
+}
+
+/** Whether `file` is somewhere in `folder`. */
+export function isInside(folder: string, file: string): boolean {
+  const relative = path.relative(folder, file);
+  // Nothing is relative to another drive, and `..` leads out.
+  return relative !== '' && relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative);
 }
 
 /** Forge's own output, and what a JavaScript project next to it installs. */

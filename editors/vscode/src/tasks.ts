@@ -1,12 +1,12 @@
 // Build as a VS Code task with a terminal of its own making, Run as a process in
 // a real one, and the Problems panel. What a build does is in build.ts.
 import * as path from 'node:path';
-import { setTimeout } from 'node:timers/promises';
 import * as vscode from 'vscode';
 import { buildProject, forgeArgs, type BuildHost } from './build';
 import type { Place, Problem } from './compilerOutput';
 import { forgePath } from './forge';
 import { Operations, Stopper, type StopToken } from './operations';
+import { ensureGone } from './processes';
 import type { ProjectStore } from './projects';
 import { programChoices, programToRun, projectName } from './selection';
 import type { Ui } from './sidebar';
@@ -50,6 +50,8 @@ export interface Builds {
   build(target: BuildTarget): Promise<boolean>;
   /** Builds a program and, if that succeeds, runs it in a terminal. */
   run(target?: BuildTarget): Promise<void>;
+  /** `ensureGone`, for the process of a run that was stopped. */
+  processGone: (pid: number) => Promise<boolean>;
 }
 
 export interface Tasks {
@@ -224,8 +226,8 @@ export function showTasks(
   const taskName = (manifest: string, what: string) =>
     plain(store.manifests.length > 1 ? `${what} (${nameOf(manifest)})` : what);
 
-  /** The process of each program's last run task: forge, or what became of it. */
-  const processes = new Map<string, number>();
+  /** The process of each run task: forge, or what became of it. */
+  const processes = new WeakMap<vscode.TaskExecution, number>();
 
   /** The task that still runs the program `name` of the project. */
   const runOf = (manifest: string, name: string) =>
@@ -241,7 +243,7 @@ export function showTasks(
   /**
    * Before a program is run again: while it runs, Windows cannot link it, and
    * elsewhere VS Code would ask in its own words, after the build. `false` if it
-   * is to go on.
+   * is not to go on.
    */
   async function stopRun(manifest: string, name: string): Promise<boolean> {
     if (!runOf(manifest, name)) {
@@ -250,24 +252,37 @@ export function showTasks(
     if (!(await confirmStop(manifest)(name))) {
       return false;
     }
-    const pid = processes.get(`${manifest}|${name}`);
-    await new Promise<void>((resolve) => {
+    // It may have ended while the question was open.
+    const execution = runOf(manifest, name);
+    if (!execution) {
+      return true;
+    }
+    // Of a task that still runs, so this is the process that it started.
+    const pid = processes.get(execution);
+    let listening!: vscode.Disposable;
+    const ended = new Promise<void>((resolve) => {
       const check = () => {
         if (!runOf(manifest, name)) {
-          listening.dispose();
           resolve();
         }
       };
-      const listening = vscode.tasks.onDidEndTask(check);
-      runOf(manifest, name)?.terminate();
-      // It may have ended while the question was open.
+      listening = vscode.tasks.onDidEndTask(check);
+      execution.terminate();
       check();
     });
-    // VS Code says that a task has ended before its processes have.
-    if (pid !== undefined) {
-      await exited(pid);
+    try {
+      // VS Code may say that a task has ended before its processes have, and
+      // where a program ignores SIGHUP it may not say it at all.
+      if (pid !== undefined && !(await builds.processGone(pid))) {
+        const why = `${name} of ${nameOf(manifest)} did not stop (process ${pid})`;
+        void ui.error(plain(`${why}, so it was not built.`));
+        return false;
+      }
+      await ended;
+      return true;
+    } finally {
+      listening.dispose();
     }
-    return true;
   }
 
   let requests = 0;
@@ -378,10 +393,12 @@ export function showTasks(
     process.platform === 'win32',
   );
   context.subscriptions.push(
+    // What a project that is gone was told of by its compiler is stale.
+    store.onDidDrop((manifest) => collections.get(manifest)?.clear()),
     vscode.tasks.onDidStartTaskProcess(({ execution, processId }) => {
-      const { type, manifest, program } = execution.task.definition as Definition;
+      const { type, program } = execution.task.definition as Definition;
       if (type === TYPE && program !== undefined) {
-        processes.set(`${manifest}|${program}`, processId);
+        processes.set(execution, processId);
       }
     }),
     vscode.tasks.registerTaskProvider(TYPE, {
@@ -417,20 +434,17 @@ export function showTasks(
     ),
   );
 
-  return { operations, host, confirmStop, report, publish, build, run };
-}
-
-/** Resolves once there is no process `pid`, which nothing tells of. */
-async function exited(pid: number): Promise<void> {
-  for (;;) {
-    try {
-      // Signal 0 only asks whether it is there.
-      process.kill(pid, 0);
-    } catch {
-      return;
-    }
-    await setTimeout(20);
-  }
+  const builds: Builds = {
+    operations,
+    host,
+    confirmStop,
+    report,
+    publish,
+    build,
+    run,
+    processGone: ensureGone,
+  };
+  return builds;
 }
 
 /** Saves every changed file; `false` if one could not be saved. */

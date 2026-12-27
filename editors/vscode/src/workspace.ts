@@ -6,7 +6,13 @@ import * as vscode from 'vscode';
 import { useForgeSetting } from './forge';
 import { readMetadata, type Diagnostic, type Problem } from './metadata';
 import { underlines } from './problems';
-import { ProjectStore, affectsProjects, debounce, isProjectManifest } from './projects';
+import {
+  ProjectStore,
+  affectsProjects,
+  debounce,
+  isInside,
+  isProjectManifest,
+} from './projects';
 import { VIEW } from './sidebar';
 
 /** How long the files have to be quiet before forge is asked again. */
@@ -81,12 +87,36 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
         refresh();
       }
     }),
-    vscode.workspace.onDidChangeWorkspaceFolders(refresh),
+    vscode.workspace.onDidChangeWorkspaceFolders(({ removed }) => {
+      leave(store, removed);
+      void refresh();
+    }),
     vscode.workspace.onDidGrantWorkspaceTrust(refresh),
   );
   void refresh();
   vscode.workspace.textDocuments.forEach(loadManifest);
   return { store, refresh, output };
+}
+
+/** Drops the manifests that the removed folders took out of the workspace. */
+function leave(store: ProjectStore, removed: readonly vscode.WorkspaceFolder[]): void {
+  for (const manifest of store.known) {
+    if (
+      removed.some(({ uri }) => isInside(uri.fsPath, manifest)) &&
+      !vscode.workspace.getWorkspaceFolder(vscode.Uri.file(manifest))
+    ) {
+      store.leave(manifest, isOpen(manifest));
+    }
+  }
+}
+
+/** Whether an editor has the file, in a tab that may be hidden. */
+function isOpen(file: string): boolean {
+  return vscode.window.tabGroups.all.some(({ tabs }) =>
+    tabs.some(
+      ({ input }) => input instanceof vscode.TabInputText && input.uri.fsPath === file,
+    ),
+  );
 }
 
 async function findManifests(): Promise<string[]> {

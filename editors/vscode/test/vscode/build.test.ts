@@ -308,6 +308,65 @@ describe('build and run', function () {
     }
   });
 
+  it('does not build while the program that it stopped is still there', async function () {
+    await compiles(this, api);
+    const wait = api.builds.processGone;
+    const processes: number[] = [];
+    const listening = vscode.tasks.onDidStartTaskProcess(({ execution, processId }) => {
+      if (programOf(execution.task) === 'hello') {
+        processes.push(processId);
+      }
+    });
+    const asked: number[] = [];
+    const errors: string[] = [];
+    const run = () => vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+    const host = api.builds.host;
+    const save = host.save.bind(host);
+    let saved = false;
+    let watched: ReturnType<typeof runs> | undefined;
+    try {
+      // VS Code may still list the run that the test before this one ended.
+      await eventually(() => vscode.tasks.taskExecutions.length === 0);
+      fs.rmSync(file('pid.txt'), { force: true });
+      fs.writeFileSync(file('main.c'), FOREVER);
+      await run();
+      await eventually(() => fs.existsSync(file('pid.txt')));
+      fs.rmSync(file('pid.txt'));
+      api.ui.confirm = () => Promise.resolve(true);
+      api.ui.error = (message) => Promise.resolve(void errors.push(message));
+      // As if it had outlived being killed.
+      api.builds.processGone = (pid) => {
+        asked.push(pid);
+        return Promise.resolve(false);
+      };
+      host.save = () => {
+        saved = true;
+        return save();
+      };
+      watched = runs();
+      await run();
+      // Only the process that the run task itself started.
+      assert.equal(processes.length, 1);
+      assert.deepEqual(asked, processes);
+      assert.deepEqual(errors, [
+        `hello of torun did not stop (process ${asked[0]}), so it was not built.`,
+      ]);
+      assert.equal(saved, false);
+      assert.deepEqual(watched.started, []);
+    } finally {
+      api.builds.processGone = wait;
+      host.save = save;
+      listening.dispose();
+      watched?.dispose();
+      // Again and again: a task that is only starting does not heed it.
+      await eventually(() => {
+        vscode.tasks.taskExecutions.forEach((execution) => execution.terminate());
+        return vscode.tasks.taskExecutions.length === 0 && !processes.some(alive);
+      });
+      fs.rmSync(file('pid.txt'), { force: true });
+    }
+  });
+
   it('asks before a second build of a project, and stops the first', async function () {
     await compiles(this, api);
     const first = hold(api, manifest);

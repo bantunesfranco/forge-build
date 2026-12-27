@@ -1,5 +1,6 @@
-// Starts VS Code with the extension and runs index.ts inside it: once in a
-// trusted workspace and once in one that is not.
+// Starts VS Code with the extension and runs index.ts inside it, once for each
+// kind of workspace: a trusted one, one with two folders and one that is not
+// trusted.
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runTests } from '@vscode/test-electron';
@@ -120,6 +121,17 @@ function write(file: string, text: string): void {
   fs.writeFileSync(file, text);
 }
 
+/** A workspace of two folders, so that the second can be removed. */
+function folders(dir: string): void {
+  write(path.join(dir, 'a', 'project.toml'), BROKEN);
+  write(path.join(dir, 'b', 'closed', 'project.toml'), BROKEN);
+  write(path.join(dir, 'b', 'open', 'project.toml'), BROKEN);
+  write(
+    path.join(dir, 'two.code-workspace'),
+    JSON.stringify({ folders: [{ path: 'a' }, { path: 'b' }] }),
+  );
+}
+
 /**
  * A copy of examples/, which the tests may change, a project of their own, and
  * manifests to pass over.
@@ -156,7 +168,12 @@ async function main(): Promise<void> {
   const forge = forgeBin();
   const temp = tempDir();
 
-  async function suite(name: string, fill: (workspace: string) => void, trust: boolean) {
+  /** `open` is a file of the workspace to open instead of its folder. */
+  async function suite(
+    name: string,
+    fill: (workspace: string) => void,
+    { trust = false, open = '' } = {},
+  ) {
     const workspace = path.join(temp, name, 'workspace');
     const userData = path.join(temp, name, 'user-data');
     fill(workspace);
@@ -177,16 +194,21 @@ async function main(): Promise<void> {
       extensionTestsPath: path.join(__dirname, 'index.js'),
       extensionTestsEnv: { FORGE_TEST_SUITE: name },
       enableWorkspaceTrust: trust,
-      launchArgs: [workspace, `--user-data-dir=${userData}`, '--disable-extensions'],
+      launchArgs: [
+        path.join(workspace, open),
+        `--user-data-dir=${userData}`,
+        '--disable-extensions',
+      ],
     });
   }
 
   try {
-    await suite('trusted', examples, false);
+    await suite('trusted', examples);
+    await suite('folders', folders, { open: 'two.code-workspace' });
     await suite(
       'untrusted',
       (workspace) => write(path.join(workspace, 'project.toml'), BROKEN),
-      true,
+      { trust: true },
     );
   } finally {
     remove(temp);

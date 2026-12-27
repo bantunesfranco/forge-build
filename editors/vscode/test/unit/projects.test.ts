@@ -5,6 +5,7 @@ import {
   ProjectStore,
   affectsProjects,
   debounce,
+  isInside,
   isProjectManifest,
   type Host,
 } from '../../src/projects';
@@ -200,6 +201,63 @@ describe('projects', () => {
       await settle();
       assert.deepEqual(f.reported, [['/b', []]]);
       assert.deepEqual(f.store.state('/b').diagnostics, []);
+    });
+
+    /** A store that has also loaded `/b`, which forge has something to say about. */
+    async function withErrorsIn(manifest: string) {
+      const f = await loaded('/a', manifest);
+      const done = f.store.load(manifest);
+      await settle();
+      f.runs[0].resolve(answer(null, 'bad'));
+      await done;
+      const dropped: string[] = [];
+      f.store.onDidDrop((one) => dropped.push(one));
+      f.runs.length = 0;
+      f.reported.length = 0;
+      return { ...f, dropped };
+    }
+
+    it('forgets a manifest that left the workspace, and clears what was said of it', async () => {
+      const f = await withErrorsIn('/b');
+      assert.deepEqual(f.store.known, ['/a', '/b']);
+      void f.store.load('/b');
+      await settle();
+      let changes = 0;
+      f.store.onDidChange(() => changes++);
+      f.store.leave('/b', false);
+      assert.deepEqual(f.store.manifests, ['/a']);
+      assert.deepEqual(f.store.known, ['/a']);
+      assert.deepEqual(f.reported, [['/b', []]]);
+      assert.deepEqual(f.dropped, ['/b']);
+      assert.ok(changes > 0);
+      f.runs[0].resolve(answer(null, 'late'));
+      await settle();
+      assert.deepEqual(f.reported, [['/b', []]]);
+    });
+
+    it('keeps the errors of a manifest that left the workspace and is still open', async () => {
+      const f = await withErrorsIn('/b');
+      f.store.leave('/b', true);
+      assert.deepEqual(f.store.manifests, ['/a']);
+      assert.deepEqual(f.reported, []);
+      assert.deepEqual(
+        f.store.state('/b').diagnostics.map((d) => d.message),
+        ['bad'],
+      );
+      assert.deepEqual(f.dropped, ['/b']);
+      f.workspace.found = ['/a'];
+      void f.store.refresh();
+      await settle();
+      assert.deepEqual(f.started().sort(), ['/a', '/b']);
+    });
+
+    it('drops a manifest that is deleted', async () => {
+      const f = await withErrorsIn('/b');
+      f.workspace.found = ['/a'];
+      f.workspace.gone.add('/b');
+      void f.store.refresh();
+      await settle();
+      assert.deepEqual(f.dropped, ['/b']);
     });
   });
 
@@ -502,6 +560,18 @@ describe('projects', () => {
         assert.ok(affectsProjects('tests/unit', kind));
       }
       assert.ok(!affectsProjects('a.cpp', 'change'));
+    });
+
+    it('tells what is inside a folder', () => {
+      assert.equal(isInside('/w/a', '/w/a/project.toml'), true);
+      assert.equal(isInside('/w/a', '/w/a/..b/project.toml'), true);
+      assert.equal(isInside('/w/a', '/w/a'), false);
+      assert.equal(isInside('/w/a', '/w/ab/project.toml'), false);
+      assert.equal(isInside('/w/a', '/w/project.toml'), false);
+      if (process.platform === 'win32') {
+        assert.equal(isInside('C:\\w', 'c:\\W\\project.toml'), true);
+        assert.equal(isInside('C:\\w', 'D:\\w\\project.toml'), false);
+      }
     });
 
     it('waits until the events have stopped', () => {
