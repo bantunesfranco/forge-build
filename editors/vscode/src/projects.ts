@@ -295,6 +295,10 @@ export class ProjectStore {
       const project = 'metadata' in without ? without.metadata.project : null;
       if (project && !project.profiles.includes(profile)) {
         await this.choose(PROFILES, manifest, undefined);
+        // It may have left the workspace while that was stored.
+        if (unwanted()) {
+          return;
+        }
         result = without;
       }
     }

@@ -416,6 +416,21 @@ describe('projects', () => {
       assert.equal(f.store.lastGood?.name, 'third');
     });
 
+    it('says nothing of a manifest that left while the choice was stored', async () => {
+      const f = await chosen();
+      f.runs[0].resolve(answer(null, 'unknown profile'));
+      await settle();
+      const stored = deferred();
+      const update = f.host.memento.update.bind(f.host.memento);
+      f.host.memento.update = (key, value) => update(key, value).then(() => stored.promise);
+      f.runs[1].resolve(answer('second', 'a warning'));
+      await settle();
+      f.store.leave('/a', false);
+      stored.resolve();
+      await f.done;
+      assert.deepEqual(f.reported, [['/a', []]]);
+    });
+
     it('nor one that is stored and not yet loaded with', async () => {
       const f = await chosen();
       f.runs[0].resolve(answer(null, 'unknown profile'));
