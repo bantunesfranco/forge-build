@@ -1554,7 +1554,7 @@ fn parse_expose(origin: &str, v: &toml::Value, errors: &mut Vec<ConfigError>) ->
         return names;
     };
     for (k, val) in table {
-        if k != "target" {
+        if !EXPOSE_KEYS.contains(&k.as_str()) {
             errors.push(ConfigError::at_key(
                 origin,
                 "expose",
