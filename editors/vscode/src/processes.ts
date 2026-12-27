@@ -34,8 +34,9 @@ export async function ensureGone(
       // Signal 0 only asks whether it is there.
       signal(pid, 0);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // Only this says so: one that may not be signalled is still there.
+      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
     }
   };
   const gone = async () => {
@@ -53,7 +54,7 @@ export async function ensureGone(
   try {
     signal(pid, 'SIGKILL');
   } catch {
-    // It has just ended.
+    // It has just ended, or may not be killed: the wait says which.
   }
   return gone();
 }

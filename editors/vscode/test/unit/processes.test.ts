@@ -7,6 +7,9 @@ import { ensureGone, stopTask, type RunTask, type Waiting } from '../../src/proc
  * A process and a timer that only count: `dies` says after how many
  * milliseconds it is gone by itself, `onKill` whether SIGKILL ends it.
  */
+/** As `process.kill` throws. */
+const refused = (code: 'ESRCH' | 'EPERM') => Object.assign(new Error(code), { code });
+
 function fake({ dies = Infinity, onKill = true } = {}) {
   const seen = { waited: 0, kills: [] as [number, number][] };
   let gone = dies === 0;
@@ -21,7 +24,7 @@ function fake({ dies = Infinity, onKill = true } = {}) {
         seen.kills.push([pid, seen.waited]);
         gone ||= onKill;
       } else if (gone) {
-        throw new Error('ESRCH');
+        throw refused('ESRCH');
       }
     },
   };
@@ -60,11 +63,20 @@ describe('a process that was asked to end', () => {
     const signal = waiting.signal;
     waiting.signal = (pid, one) => {
       if (one === 'SIGKILL') {
-        throw new Error('ESRCH');
+        throw refused('ESRCH');
       }
       signal?.(pid, one);
     };
     assert.equal(await ensureGone(7, waiting), true);
+  });
+
+  it('is said to live if it may not be signalled, which is still there', async () => {
+    const { waiting, seen } = fake();
+    waiting.signal = () => {
+      throw refused('EPERM');
+    };
+    assert.equal(await ensureGone(7, waiting), false);
+    assert.equal(seen.waited, 20_000);
   });
 
   it('is really killed, also one that ignores SIGHUP', async () => {
