@@ -85,6 +85,9 @@ enum Commands {
         /// build recorded in the build directory's deps.db.
         #[arg(long)]
         refresh_deps: bool,
+        /// Stop as on Ctrl-C once stdin is closed.
+        #[arg(long, hide = true)]
+        interrupt_on_stdin_close: bool,
     },
     /// Build a bin and its dependency closure like `forge build <bin>`, then run it.
     /// Arguments after `--` go to the program.
@@ -128,6 +131,9 @@ enum Commands {
         /// build recorded in the build directory's deps.db.
         #[arg(long)]
         refresh_deps: bool,
+        /// Stop as on Ctrl-C once stdin is closed.
+        #[arg(long, hide = true)]
+        interrupt_on_stdin_close: bool,
         /// Arguments for every program, after `--`.
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
@@ -269,6 +275,23 @@ fn stops_on_interrupt(command: Option<&Commands>) -> bool {
                 | Commands::Run { .. }
                 | Commands::Test { .. }
                 | Commands::Install { .. }
+        )
+    )
+}
+
+/// Whether the command is to stop once its stdin is closed
+/// (`--interrupt-on-stdin-close`), for a caller that cannot send it Ctrl-C.
+fn watches_stdin(command: Option<&Commands>) -> bool {
+    matches!(
+        command,
+        Some(
+            Commands::Build {
+                interrupt_on_stdin_close: true,
+                ..
+            } | Commands::Test {
+                interrupt_on_stdin_close: true,
+                ..
+            }
         )
     )
 }
@@ -480,6 +503,10 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
         eprintln!("warning: cannot handle Ctrl-C: {e}");
     }
     args.interrupt = Interrupt::process();
+    // Here and not in `run_with`: only this process's stdin is its own to read.
+    if watches_stdin(args.command.as_ref()) {
+        interrupt::set_on_eof(io::stdin(), args.interrupt.clone());
+    }
     run_with(args, &ProcessExecutor)
 }
 
@@ -2716,6 +2743,24 @@ cxx = \"my-c++\"
                 .ends_with("s, interrupted, FAILED: 1 task(s) failed)"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn only_build_and_test_take_the_hidden_flag_that_watches_stdin() {
+        for (command, takes) in [
+            ("build", true),
+            ("test", true),
+            ("run", false),
+            ("install", false),
+        ] {
+            let flagged = Cli::try_parse_from(["forge", command, "--interrupt-on-stdin-close"]);
+            let watched = flagged.is_ok_and(|a| watches_stdin(a.command.as_ref()));
+            assert_eq!(watched, takes, "{command}");
+            assert!(!watches_stdin(cli(&[command]).command.as_ref()));
+            let help = Cli::try_parse_from(["forge", command, "--help"]).err();
+            let help = help.expect("help").to_string();
+            assert!(!help.contains("stdin"), "{help}");
+        }
     }
 
     #[test]

@@ -5,10 +5,14 @@
 //! through Ctrl-C too, and on Unix through `SIGTERM` and `SIGHUP`. A waiting
 //! one on Unix leaves the number of the signal it gets in `signalled-<source>`.
 //! Of the sources that say `queued`, the first two to be compiled finish and
-//! the later ones are slow. While the file `fast` exists nothing waits.
+//! the later ones are slow, or stuck if they say that too. While the file
+//! `fast` exists nothing waits. What it links is a copy of itself: run with no
+//! arguments, as `forge test` runs a program, it waits like a `slow` compile of
+//! `test`.
 
 use std::{
     env, fs,
+    io::{self, Read},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -18,7 +22,14 @@ use std::{
 use std::sync::atomic::{AtomicI32, Ordering};
 
 fn main() {
+    // forge gives what it starts no input. An inherited stdin that is still
+    // open would keep this from going on.
+    io::stdin().read_to_end(&mut Vec::new()).unwrap();
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        wait("test", false);
+        return;
+    }
     if args.iter().any(|a| a == "--version") {
         println!("gcc (GCC) 13.2.0");
         return;
@@ -31,14 +42,18 @@ fn main() {
     if let Some(source) = after("-c") {
         let text = fs::read_to_string(source).unwrap();
         let stuck = text.contains("stuck");
-        let slow = stuck || text.contains("slow") || (text.contains("queued") && !one_of_two());
+        let queued = text.contains("queued");
+        let first_queued = queued && one_of_two();
+        let slow = !first_queued && (stuck || queued || text.contains("slow"));
         if slow && !Path::new("fast").exists() {
             wait(source, stuck);
         }
         let depfile = after("-MF").expect("no -MF");
         fs::write(depfile, format!("{output}: {source}\n")).unwrap();
+        fs::write(output, "").unwrap();
+    } else {
+        fs::copy(env::current_exe().unwrap(), output).unwrap();
     }
-    fs::write(output, "").unwrap();
 }
 
 /// Takes one of two places, if one is free; creating a directory does that in
