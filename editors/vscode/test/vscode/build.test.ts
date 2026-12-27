@@ -251,6 +251,9 @@ describe('build and run', function () {
     await compiles(this, api);
     const document = await vscode.workspace.openTextDocument(file('main.c'));
     await vscode.window.showTextDocument(document);
+    // It may still hold what an earlier test saved, until VS Code reads it again.
+    await vscode.commands.executeCommand('workbench.action.files.revert');
+    assert.equal(document.getText(), good);
     const edit = new vscode.WorkspaceEdit();
     edit.insert(document.uri, new vscode.Position(0, 0), '/* mine */\n');
     await vscode.workspace.applyEdit(edit);
