@@ -82,10 +82,12 @@ describe('forge', function () {
 
   beforeEach(() => {
     dir = tempDir();
+    // These cases are about how forge is looked for, on their own PATH.
+    useForgeSetting(() => 'forge');
   });
   afterEach(() => {
     process.env.PATH = PATH;
-    useForgeSetting(() => 'forge');
+    useForgeSetting(forgeBin);
     remove(dir);
   });
 

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { prepare, type BuildHost } from '../../src/build';
+import { useForgeSetting } from '../../src/forge';
 import { readMetadata, type Diagnostic, type LoadResult, type Project } from '../../src/metadata';
 import { Stopper } from '../../src/operations';
 import { ProjectStore, type Host } from '../../src/projects';
@@ -24,6 +25,16 @@ export function forgeBin(): string {
   }
   return bin;
 }
+
+// A test uses nothing of the user's PC by accident: not the forge on the PATH,
+// and not the compilers that CC, CXX, AR or a toolchain file of the user name.
+// Each test file that runs forge is a bundle of its own and imports this one.
+useForgeSetting(forgeBin);
+for (const name of ['CC', 'CXX', 'AR']) {
+  delete process.env[name];
+}
+// A file that is not there: forge takes its defaults.
+process.env.FORGE_TOOLCHAIN = path.join(root, 'no-toolchain.toml');
 
 /** A new directory, by the name the file system has for it, not a short or linked one. */
 export function tempDir(): string {

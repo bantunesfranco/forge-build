@@ -37,10 +37,9 @@ describe('metadata', function () {
     manifest = path.join(dir, 'project.toml');
     fs.writeFileSync(manifest, GOOD);
     fs.writeFileSync(path.join(dir, 'main.c'), 'int main(void) { return 0; }\n');
-    useForgeSetting(() => forgeBin());
   });
   afterEach(() => {
-    useForgeSetting(() => 'forge');
+    useForgeSetting(forgeBin);
     remove(path.dirname(manifest));
   });
 

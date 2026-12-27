@@ -224,6 +224,8 @@ async function main(): Promise<void> {
         path.join(workspace, open),
         `--user-data-dir=${userData}`,
         '--disable-extensions',
+        // Nothing of the user's shell profile, on Linux and macOS.
+        '--force-disable-user-env',
       ],
     });
   }

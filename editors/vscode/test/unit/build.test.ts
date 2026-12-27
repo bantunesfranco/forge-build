@@ -6,7 +6,6 @@ import type { Problem } from '../../src/compilerOutput';
 import {
   ForgeStartError,
   runForge,
-  useForgeSetting,
   type RunForge,
   type RunOptions,
 } from '../../src/forge';
@@ -16,7 +15,6 @@ import { VisualStudioError } from '../../src/visualStudio';
 import {
   deferred,
   exe,
-  forgeBin,
   project,
   realHost,
   remove,
@@ -252,8 +250,6 @@ describe('building', () => {
     this.timeout(180_000);
     let dir: string;
 
-    before(() => useForgeSetting(() => forgeBin()));
-    after(() => useForgeSetting(() => 'forge'));
     beforeEach(() => {
       dir = tempDir();
     });

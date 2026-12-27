@@ -5,7 +5,6 @@ import type { BuildHost } from '../../src/build';
 import {
   ForgeStartError,
   runForge,
-  useForgeSetting,
   type RunForge,
   type RunOptions,
 } from '../../src/forge';
@@ -23,7 +22,6 @@ import {
 import { Cancelled, VisualStudioError } from '../../src/visualStudio';
 import {
   deferred,
-  forgeBin,
   project,
   realHost,
   remove,
@@ -448,8 +446,6 @@ describe('a test run', () => {
     this.timeout(180_000);
     let dir: string;
 
-    before(() => useForgeSetting(() => forgeBin()));
-    after(() => useForgeSetting(() => 'forge'));
     beforeEach(() => {
       dir = tempDir();
     });
