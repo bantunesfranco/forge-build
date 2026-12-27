@@ -2,7 +2,7 @@
 // the same way, with `prepare`. It needs nothing of VS Code.
 import * as path from 'node:path';
 import { CompilerOutputParser, type Problem } from './compilerOutput';
-import { runForge, type RunForge, type StopToken } from './forge';
+import { runForge, type RunForge, type RunOptions, type StopToken } from './forge';
 import { unlessStopped } from './operations';
 import type { ProjectState } from './projects';
 import { selection } from './selection';
@@ -133,4 +133,74 @@ export async function buildProject(
   });
   problems.end();
   return code;
+}
+
+/** A path as an argument of forge, which takes it for one by its start. */
+export function pathArg(root: string, file: string): string {
+  const relative = path.relative(root, file);
+  // Nothing is relative to another drive.
+  return path.isAbsolute(relative) ? relative : `.${path.sep}${relative}`;
+}
+
+/**
+ * Runs a forge command that ends by itself, and resolves with what it printed,
+ * `undefined` if `token` stopped it. A failure rejects with what forge said.
+ * `log` gets all it wrote to stderr.
+ */
+export async function forgeOutput(
+  args: string[],
+  { cwd, env, token }: Pick<RunOptions, 'cwd' | 'env' | 'token'>,
+  log: (text: string) => void,
+  run: RunForge = runForge,
+): Promise<string | undefined> {
+  if (token?.isCancellationRequested) {
+    return undefined;
+  }
+  let stdout = '';
+  let stderr = '';
+  const { code, command } = await run(args, {
+    cwd,
+    env,
+    token,
+    // It does not stop when its stdin is closed, as build and test can.
+    killOnStop: true,
+    onStdout: (text) => (stdout += text),
+    onStderr: (text) => (stderr += text),
+  });
+  if (token?.isCancellationRequested) {
+    return undefined;
+  }
+  const said = stderr.replace(/\r/g, '').trim();
+  if (code !== 0) {
+    log(`$ ${command}`);
+  }
+  if (said) {
+    log(said);
+  }
+  if (code !== 0) {
+    // Warnings may come first; what follows the error belongs to it.
+    const at = said.search(/^error: /m);
+    const why = at < 0 ? said : said.slice(at + 'error: '.length);
+    throw new Error(why || `forge exited with code ${code}`);
+  }
+  return stdout;
+}
+
+/**
+ * Removes the build of the project's profile, and resolves with what forge
+ * says it did. It needs no compiler's environment, and nothing saved.
+ */
+export async function cleanProject(
+  host: BuildHost,
+  state: ProjectState,
+  token: StopToken,
+  log: (text: string) => void,
+  run: RunForge = runForge,
+): Promise<string | undefined> {
+  if (!host.trusted()) {
+    throw new Error('forge runs only in trusted workspaces');
+  }
+  const cwd = path.dirname(state.manifest);
+  const said = await forgeOutput(forgeArgs(state, 'clean'), { cwd, token }, log, run);
+  return said?.trim();
 }

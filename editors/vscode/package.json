@@ -102,6 +102,21 @@
         "command": "forge.selectVisualStudio",
         "title": "Select Visual Studio",
         "category": "Forge"
+      },
+      {
+        "command": "forge.clean",
+        "title": "Clean",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.updateCompletion",
+        "title": "Update Code Completion",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.explain",
+        "title": "Why Does This Rebuild?",
+        "category": "Forge"
       }
     ],
     "menus": {
@@ -137,6 +152,32 @@
         {
           "command": "forge.selectVisualStudio",
           "when": "forge.onWindows && isWorkspaceTrusted"
+        },
+        {
+          "command": "forge.clean",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.updateCompletion",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.explain",
+          "when": "forge.canSelect && resourceScheme == file && resourceExtname =~ /^\\.(c|cc|cpp|cxx)$/"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "forge.explain",
+          "when": "forge.canSelect && resourceScheme == file && resourceExtname =~ /^\\.(c|cc|cpp|cxx)$/",
+          "group": "forge"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "forge.explain",
+          "when": "forge.canSelect && resourceScheme == file && resourceExtname =~ /^\\.(c|cc|cpp|cxx)$/",
+          "group": "6_forge"
         }
       ],
       "view/title": [

@@ -2,7 +2,7 @@
 // for, and what forge's events and its end mean for them. It needs nothing of
 // VS Code.
 import * as path from 'node:path';
-import { forgeArgs, prepare, readProblems, type BuildHost } from './build';
+import { forgeArgs, pathArg, prepare, readProblems, type BuildHost } from './build';
 import type { Problem } from './compilerOutput';
 import { runForge, type RunForge, type StopToken } from './forge';
 import type { TestTable } from './metadata';
@@ -71,13 +71,6 @@ function picks(tables: readonly TestTable[], word: string): string[] {
   return named.length > 0 ? programs(named) : programs(tables).filter((one) => one === word);
 }
 
-/** A path as a word of `forge test`, which takes it for one by its start. */
-function pathWord(root: string, file: string): string {
-  const relative = path.relative(root, file);
-  // Nothing is relative to another drive.
-  return path.isAbsolute(relative) ? relative : `.${path.sep}${relative}`;
-}
-
 /** Windows allows a command line of 32767 characters, forge's path included. */
 const WORDS_LIMIT = 30_000;
 
@@ -120,7 +113,7 @@ export function testWords(
       // path of the program's own file is neither.
       const byName =
         !name.includes(':') && runs.includes(name) && runs.every((one) => asked.has(one));
-      add(byName ? name : pathWord(root, file), byName ? runs : [name]);
+      add(byName ? name : pathArg(root, file), byName ? runs : [name]);
     }
   }
   if (!tooLong(words)) {

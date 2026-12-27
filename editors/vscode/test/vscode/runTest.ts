@@ -161,6 +161,30 @@ function examples(dir: string): void {
   write(path.join(dir, 'c-library', 'node_modules', 'x', 'project.toml'), BROKEN);
 }
 
+/**
+ * A stand-in for cpptools, which is not installed for the tests: only the
+ * setting that the extension reads and writes.
+ */
+function cpptools(dir: string): string {
+  write(
+    path.join(dir, 'package.json'),
+    JSON.stringify({
+      name: 'cpptools',
+      publisher: 'ms-vscode',
+      version: '0.0.0',
+      engines: { vscode: '^1.0.0' },
+      contributes: {
+        configuration: {
+          properties: {
+            'C_Cpp.default.compileCommands': { type: 'string', default: '', scope: 'resource' },
+          },
+        },
+      },
+    }),
+  );
+  return dir;
+}
+
 async function main(): Promise<void> {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {
     engines: { vscode: string };
@@ -190,7 +214,7 @@ async function main(): Promise<void> {
     await runTests({
       // The oldest VS Code that package.json allows.
       version: manifest.engines.vscode.replace('^', ''),
-      extensionDevelopmentPath: root,
+      extensionDevelopmentPath: [root, cpptools(path.join(temp, name, 'cpptools'))],
       extensionTestsPath: path.join(__dirname, 'index.js'),
       extensionTestsEnv: { FORGE_TEST_SUITE: name },
       enableWorkspaceTrust: trust,

@@ -1,6 +1,7 @@
 // VS Code calls these when it loads and unloads the extension. Highlighting
 // needs no code: package.json contributes it.
 import type * as vscode from 'vscode';
+import { showCommands } from './commands';
 import { stopAllForge } from './forge';
 import type { ProjectStore } from './projects';
 import { showSidebar, windowUi, type Ui, type Views } from './sidebar';
@@ -40,6 +41,7 @@ export function activate(context: vscode.ExtensionContext): Api {
   const statusBar = showStatusBar(context, store);
   const builds = showTasks(context, { store, output, ui });
   const testing = showTesting(context, { store, builds });
+  showCommands(context, { store, builds, output, ui });
   return { store, sidebar, switchOptions, statusBar, builds, testing, ui };
 }
 

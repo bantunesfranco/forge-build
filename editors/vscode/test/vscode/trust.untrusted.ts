@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
 import * as vscode from 'vscode';
 import { activate, workspaceFile } from './support';
 
@@ -26,5 +27,17 @@ describe('an untrusted workspace', () => {
     const stop = new vscode.CancellationTokenSource();
     await testing.profile.runHandler(new vscode.TestRunRequest(), stop.token);
     assert.deepEqual(vscode.languages.getDiagnostics(manifest), []);
+    // Nor do the other commands of forge.
+    const source = workspaceFile('main.c');
+    await vscode.commands.executeCommand('forge.explain', source);
+    await vscode.commands.executeCommand('forge.updateCompletion');
+    await vscode.commands.executeCommand('forge.clean');
+    const tabs = vscode.window.tabGroups.all.flatMap((group) => group.tabs);
+    const explained = tabs.filter(
+      ({ input }) =>
+        input instanceof vscode.TabInputText && input.uri.scheme === 'forge-explain',
+    );
+    assert.deepEqual(explained, []);
+    assert.equal(fs.existsSync(workspaceFile('build').fsPath), false);
   });
 });
