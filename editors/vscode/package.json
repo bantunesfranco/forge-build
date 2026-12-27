@@ -228,8 +228,8 @@
     "build": "node esbuild.mjs",
     "check": "tsc --noEmit",
     "lint": "eslint .",
-    "test:unit": "node esbuild.mjs --tests && mocha \"out/**/*.test.js\" --ignore \"out/vscode/**\"",
-    "test:vscode": "node esbuild.mjs && node esbuild.mjs --tests && node out/vscode/runTest.js",
+    "test:unit": "node esbuild.mjs --tests=unit && mocha \"out/{unit,grammar}/**/*.test.js\"",
+    "test:vscode": "node esbuild.mjs && node esbuild.mjs --tests=vscode && node out/vscode/runTest.js",
     "package": "node esbuild.mjs --production && vsce package --no-dependencies"
   },
   "devDependencies": {

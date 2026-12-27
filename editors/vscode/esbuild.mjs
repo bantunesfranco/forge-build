@@ -1,5 +1,5 @@
-// Bundles the extension into dist/extension.js. With --tests, builds the tests
-// into out/ instead.
+// Bundles the extension into dist/extension.js. With --tests=unit or
+// --tests=vscode, builds that kind of test into out/ instead.
 import { globSync, rmSync } from 'node:fs';
 import { build } from 'esbuild';
 
@@ -12,12 +12,19 @@ const common = {
   logLevel: 'warning',
 };
 
-if (process.argv.includes('--tests')) {
+// Each kind has its own folders, so that both can run at once.
+const TESTS = { unit: ['unit', 'grammar'], vscode: ['vscode'] };
+
+const tests = process.argv.find((arg) => arg.startsWith('--tests='));
+if (tests) {
+  const folders = TESTS[tests.slice('--tests='.length)];
   // A deleted test must not keep running from an earlier build.
-  rmSync('out', { recursive: true, force: true });
+  for (const folder of folders) {
+    rmSync(`out/${folder}`, { recursive: true, force: true });
+  }
   await build({
     ...common,
-    entryPoints: globSync('test/**/*.ts'),
+    entryPoints: folders.flatMap((folder) => globSync(`test/${folder}/**/*.ts`)),
     outbase: 'test',
     outdir: 'out',
     // Tests load their dependencies from node_modules.
