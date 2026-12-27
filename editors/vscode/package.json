@@ -1,0 +1,287 @@
+{
+  "name": "forge-build",
+  "displayName": "Forge",
+  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml, forge's errors in it, a sidebar for the project, build and run with compiler errors in the Problems panel, its tests in the Testing view, why a file rebuilds and code completion.",
+  "version": "0.1.0",
+  "publisher": "bantunesfranco",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bantunesfranco/forge-build.git",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "packageManager": "pnpm@12.31.0",
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:**/project.toml"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Only highlighting of project.toml works in an untrusted workspace."
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "forge",
+          "title": "Forge",
+          "icon": "media/forge.svg"
+        }
+      ]
+    },
+    "views": {
+      "forge": [
+        {
+          "id": "forge.sidebar",
+          "name": "Forge"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "forge.sidebar",
+        "contents": "A forge project needs a project.toml, and this workspace has none.\nTo start one, run forge init in a terminal.\n[Refresh](command:forge.refresh)",
+        "when": "isWorkspaceTrusted && forge.noProject"
+      },
+      {
+        "view": "forge.sidebar",
+        "contents": "Forge runs only in trusted workspaces, because it runs compilers and CMake.\n[Manage Workspace Trust](command:workbench.trust.manage)",
+        "when": "!isWorkspaceTrusted"
+      }
+    ],
+    "commands": [
+      {
+        "command": "forge.refresh",
+        "title": "Refresh",
+        "category": "Forge",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "forge.selectProfile",
+        "title": "Select Profile",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.selectTarget",
+        "title": "Select Target",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.selectProject",
+        "title": "Select Project",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.editOption",
+        "title": "Edit Option",
+        "category": "Forge",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "forge.build",
+        "title": "Build",
+        "category": "Forge",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "forge.run",
+        "title": "Run",
+        "category": "Forge",
+        "icon": "$(play)"
+      },
+      {
+        "command": "forge.selectVisualStudio",
+        "title": "Select Visual Studio",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.clean",
+        "title": "Clean",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.updateCompletion",
+        "title": "Update Code Completion",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.explain",
+        "title": "Why Does This Rebuild?",
+        "category": "Forge"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "forge.refresh",
+          "when": "isWorkspaceTrusted"
+        },
+        {
+          "command": "forge.selectProfile",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.selectTarget",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.selectProject",
+          "when": "forge.severalProjects"
+        },
+        {
+          "command": "forge.editOption",
+          "when": "false"
+        },
+        {
+          "command": "forge.build",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.run",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.selectVisualStudio",
+          "when": "forge.onWindows && isWorkspaceTrusted"
+        },
+        {
+          "command": "forge.clean",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.updateCompletion",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.explain",
+          "when": "forge.canSelect && resourceScheme == file && resourceExtname =~ /^\\.(c|cc|cpp|cxx)$/"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "forge.explain",
+          "when": "forge.canSelect && resourceScheme == file && resourceExtname =~ /^\\.(c|cc|cpp|cxx)$/",
+          "group": "forge"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "forge.explain",
+          "when": "forge.canSelect && resourceScheme == file && resourceExtname =~ /^\\.(c|cc|cpp|cxx)$/",
+          "group": "6_forge"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "forge.refresh",
+          "when": "view == forge.sidebar && isWorkspaceTrusted",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "forge.editOption",
+          "when": "view == forge.sidebar && viewItem == option",
+          "group": "inline"
+        },
+        {
+          "command": "forge.run",
+          "when": "view == forge.sidebar && viewItem == program",
+          "group": "inline@1"
+        },
+        {
+          "command": "forge.build",
+          "when": "view == forge.sidebar && viewItem =~ /^(library|program)$/",
+          "group": "inline@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Forge",
+      "properties": {
+        "forge.path": {
+          "type": "string",
+          "default": "forge",
+          "scope": "machine",
+          "markdownDescription": "The forge to run: a name to look up on the PATH, or an absolute path. On Windows it must be an `.exe`."
+        },
+        "forge.visualStudioPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Windows only: the installation folder of the Visual Studio whose environment builds use when `cl` is not on the PATH. Empty: the one found, or asked for."
+        }
+      }
+    },
+    "languages": [
+      {
+        "id": "forge-manifest",
+        "aliases": [
+          "Forge Manifest"
+        ],
+        "filenames": [
+          "project.toml"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "forge-manifest",
+        "scopeName": "source.forge-manifest",
+        "path": "./syntaxes/forge-manifest.tmLanguage.json"
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "forge",
+        "properties": {
+          "manifest": {
+            "type": "string",
+            "description": "The project.toml, relative to the workspace folder. Without it, the current project."
+          },
+          "target": {
+            "type": "string",
+            "description": "The library or program to build. Without it, the chosen target."
+          },
+          "program": {
+            "type": "string",
+            "description": "Set by Forge: Run."
+          }
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "check": "tsc --noEmit",
+    "lint": "eslint .",
+    "test:unit": "node esbuild.mjs --tests=unit && mocha \"out/{unit,grammar}/**/*.test.js\"",
+    "test:vscode": "node esbuild.mjs && node esbuild.mjs --tests=vscode && node out/vscode/runTest.js",
+    "package": "node esbuild.mjs --production && vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "~20.19.43",
+    "@types/vscode": "1.100.0",
+    "@vscode/test-electron": "^4.0.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
+    "mocha": "^12.0.3",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.1"
+  }
+}

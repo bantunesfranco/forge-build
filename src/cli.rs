@@ -13,7 +13,9 @@ use std::{
 use crate::{
     build::{BuildError, BuildOptions, Stream, build_logged},
     compdb,
-    config::{self, ConfigError, Diagnostics, Level, find_manifest, flat::Locations},
+    config::{
+        self, ConfigError, Diagnostics, Level, find_manifest, flat::Locations, schema::Manifest,
+    },
     configure::{
         model::{Invocation, UnitKind},
         options::{cache_path, load_cache, parse_cli_opt, save_cache},
@@ -26,11 +28,12 @@ use crate::{
     install::{self, InstallDirs, InstallError, InstallPlan},
     interrupt::{self, Interrupt},
     lang::Lang,
+    metadata,
     pkgconfig::pc_files,
     platform::host_os_arch,
     project::{BuildTargetKind, Project},
     run_log::RunLog,
-    test_runner::{RunOptions, Summary, TEST_LOG, run_tests_logged, runs_for},
+    test_runner::{ReportFormat, RunOptions, Summary, TEST_LOG, run_tests_logged, runs_for},
     test_select::{self, Selected},
 };
 
@@ -85,6 +88,9 @@ enum Commands {
         /// build recorded in the build directory's deps.db.
         #[arg(long)]
         refresh_deps: bool,
+        /// Stop as on Ctrl-C once stdin is closed.
+        #[arg(long, hide = true)]
+        interrupt_on_stdin_close: bool,
     },
     /// Build a bin and its dependency closure like `forge build <bin>`, then run it.
     /// Arguments after `--` go to the program.
@@ -128,6 +134,13 @@ enum Commands {
         /// build recorded in the build directory's deps.db.
         #[arg(long)]
         refresh_deps: bool,
+        /// Stop as on Ctrl-C once stdin is closed.
+        #[arg(long, hide = true)]
+        interrupt_on_stdin_close: bool,
+        /// How to report the run on stdout; `json` is one event per line, for
+        /// editors, and cannot be used with `--list`.
+        #[arg(long, value_enum, value_name = "FORMAT", default_value_t)]
+        message_format: ReportFormat,
         /// Arguments for every program, after `--`.
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<String>,
@@ -182,6 +195,9 @@ enum Commands {
     /// Write compile_commands.json for editors without building anything.
     /// `forge build` writes it too.
     Compdb,
+    /// Print the project as one line of JSON, for editors. Fetches and builds
+    /// nothing.
+    Metadata,
     /// Show what build would do. With a lib, bin or dependency name: its merged
     /// configuration and where each value came from. With a path: why that
     /// file is rebuilt. With nothing: one line per task.
@@ -223,10 +239,10 @@ fn print_diagnostics(diagnostics: &Diagnostics, locations: &Locations, printed: 
 }
 
 /// Whether a command needs its dependencies fetched and found (spec 11 step
-/// 7). `clean` only needs the build layout, so it works offline and without a
-/// system package installed.
+/// 7). `clean` only needs the build layout and `metadata` only what the
+/// manifest says, so both work offline and without a system package installed.
 fn needs_dependencies(command: Option<&Commands>) -> bool {
-    !matches!(command, Some(Commands::Clean { .. }))
+    !matches!(command, Some(Commands::Clean { .. } | Commands::Metadata))
 }
 
 /// `--refresh-deps`, and where `--verbose` says what the dependency cache did:
@@ -273,6 +289,23 @@ fn stops_on_interrupt(command: Option<&Commands>) -> bool {
     )
 }
 
+/// Whether the command is to stop once its stdin is closed
+/// (`--interrupt-on-stdin-close`), for a caller that cannot send it Ctrl-C.
+fn watches_stdin(command: Option<&Commands>) -> bool {
+    matches!(
+        command,
+        Some(
+            Commands::Build {
+                interrupt_on_stdin_close: true,
+                ..
+            } | Commands::Test {
+                interrupt_on_stdin_close: true,
+                ..
+            }
+        )
+    )
+}
+
 /// Loads the project for this invocation. `--opt` values are written to the
 /// option cache once configure accepted them, so later runs reuse them.
 fn load_project(
@@ -280,7 +313,17 @@ fn load_project(
     args: &Cli,
     exec: &dyn Executor,
     log: Arc<RunLog>,
-) -> Result<Project, Box<dyn std::error::Error>> {
+) -> Result<Project, ConfigError> {
+    load_declared_project(manifest, args, exec, log).map(|(_, project)| project)
+}
+
+/// [`load_project`], with the manifest that the project was configured from.
+fn load_declared_project(
+    manifest: &Path,
+    args: &Cli,
+    exec: &dyn Executor,
+    log: Arc<RunLog>,
+) -> Result<(Manifest, Project), ConfigError> {
     let prepare = needs_dependencies(args.command.as_ref());
     let options = args
         .opt
@@ -302,11 +345,7 @@ fn load_project(
         verbose,
         interrupt: args.interrupt.clone(),
     };
-    let project = if prepare {
-        Project::load(manifest, &inv, exec)?
-    } else {
-        Project::load_unprepared(manifest, &inv, exec)?
-    };
+    let (declared, project) = Project::load_declared(manifest, &inv, exec, prepare)?;
     if !inv.options.is_empty() {
         let target = project
             .target_override
@@ -318,7 +357,7 @@ fn load_project(
         cache.retain(|name, _| project.configured.options.contains_key(name));
         save_cache(&path, &cache).map_err(|source| ConfigError::Io { path, source })?;
     }
-    Ok(project)
+    Ok((declared, project))
 }
 
 /// An error from a command that has a run log, with the path of the log that
@@ -480,6 +519,10 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
         eprintln!("warning: cannot handle Ctrl-C: {e}");
     }
     args.interrupt = Interrupt::process();
+    // Here and not in `run_with`: only this process's stdin is its own to read.
+    if watches_stdin(args.command.as_ref()) {
+        interrupt::set_on_eof(io::stdin(), args.interrupt.clone());
+    }
     run_with(args, &ProcessExecutor)
 }
 
@@ -487,7 +530,8 @@ fn run_with(args: Cli, exec: &(dyn Executor + Sync)) -> Result<i32, Box<dyn Erro
     run_reporting_to(args, exec, &mut io::stdout())
 }
 
-/// [`run_with`], with the report of `forge test` going to `report`.
+/// [`run_with`], with the report of `forge test` and the JSON of `forge
+/// metadata` going to `report`.
 fn run_reporting_to(
     args: Cli,
     exec: &(dyn Executor + Sync),
@@ -503,6 +547,9 @@ fn run_reporting_to(
     if let Some(Commands::Update { dep }) = &args.command {
         update(&manifest, dep.as_deref())?;
         return Ok(0);
+    }
+    if let Some(Commands::Metadata) = &args.command {
+        return print_metadata(&manifest, &args, exec, report);
     }
     // A command that builds starts its log now, so that the system packages
     // found while loading are in it; the directory comes once the project
@@ -521,10 +568,10 @@ fn run_reporting_to(
         Err(error) => {
             // Ctrl-C also ends the tools that loading runs: whatever they
             // report then is its doing.
-            let error = if args.interrupt.is_set() {
+            let error: Box<dyn Error> = if args.interrupt.is_set() {
                 Box::new(ConfigError::Interrupted)
             } else {
-                error
+                Box::new(error)
             };
             // A failure while the dependencies were prepared has attached the
             // log (`Project::load`): end it and name where the full output is.
@@ -580,6 +627,7 @@ fn run_reporting_to(
             list,
             jobs,
             verbose,
+            message_format,
             args: program_args,
             ..
         }) => {
@@ -590,6 +638,7 @@ fn run_reporting_to(
                 list,
                 jobs: jobs.map_or_else(|| BuildOptions::default().jobs, |j| j.get()),
                 verbose,
+                format: message_format,
                 args: program_args,
             };
             return test_project(&mut project, request, printed, exec, report);
@@ -644,10 +693,28 @@ fn run_reporting_to(
             let text = explain_arg(&project, target.as_deref(), &cwd, exec)?;
             println!("{}", text)
         }
-        Some(Commands::Update { .. } | Commands::Init { .. }) | None => {}
+        Some(Commands::Update { .. } | Commands::Init { .. } | Commands::Metadata) | None => {}
     }
 
     Ok(0)
+}
+
+/// `forge metadata`: what an editor shows of the project, or why it cannot be
+/// loaded, as one line of JSON. The diagnostics are in it and not on stderr.
+fn print_metadata(
+    manifest: &Path,
+    args: &Cli,
+    exec: &dyn Executor,
+    out: &mut dyn Write,
+) -> Result<i32, Box<dyn Error>> {
+    let loaded = load_declared_project(manifest, args, exec, Arc::new(RunLog::disabled()));
+    let (metadata, code) = match loaded {
+        Ok((declared, project)) => (metadata::success(&declared, &project), 0),
+        Err(error) => (metadata::failure(manifest, &error), 1),
+    };
+    writeln!(out, "{}", serde_json::to_string(&metadata)?)?;
+    out.flush()?;
+    Ok(code)
 }
 
 /// `forge init`: writes the project and says what it did and what to do next.
@@ -739,6 +806,7 @@ struct TestRequest {
     list: bool,
     jobs: usize,
     verbose: bool,
+    format: ReportFormat,
     args: Vec<String>,
 }
 
@@ -753,6 +821,12 @@ fn test_project(
     exec: &(dyn Executor + Sync),
     report: &mut dyn Write,
 ) -> Result<i32, Box<dyn Error>> {
+    // Said before anything is selected or built.
+    if request.list && request.format == ReportFormat::Json {
+        return Err("`--message-format json` cannot be used with `--list`; \
+             `forge metadata` lists the tests as JSON"
+            .into());
+    }
     let root = std::path::absolute(&project.root).unwrap_or_else(|_| project.root.clone());
     let names: Vec<String> = {
         let selected = test_select::select(
@@ -822,6 +896,7 @@ fn build_and_run_tests(
         jobs: request.jobs,
         verbose: request.verbose,
         extra_args: request.args,
+        format: request.format,
     };
     let summary = run_tests_logged(runs, &run_opts, report, log, &project.interrupt);
     let _ = report.flush();
@@ -1177,6 +1252,35 @@ mod tests {
     }
 
     #[test]
+    fn metadata_describes_the_manifest_that_was_configured() {
+        /// A clang, after whose first answer the manifest declares another option.
+        struct Edits(PathBuf);
+        impl Executor for Edits {
+            fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+                let changed = MANIFEST
+                    .replace("[\"low\", \"high\"]", "[\"on\", \"off\"]")
+                    .replace("default = \"low\"", "default = \"on\"");
+                fs::write(&self.0, changed)?;
+                Clang.run(spec)
+            }
+        }
+        let (_t, root) = project_dir();
+        let manifest = root.join("project.toml");
+        let edits = Edits(manifest.clone());
+        // Named so that the compiler is asked, on Windows too.
+        let toolchain = root.join("t.toml");
+        fs::write(&toolchain, "[toolchain]\nc = \"my-cc\"\ncxx = \"my-c++\"\n").unwrap();
+        let args = cli(&["--toolchain", toolchain.to_str().unwrap(), "metadata"]);
+        let mut out = Vec::new();
+        let code = print_metadata(&manifest, &args, &edits, &mut out).unwrap();
+        assert_eq!(code, 0);
+        let said: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let level = &said["project"]["options"][0];
+        assert_eq!(level["value"], "low");
+        assert_eq!(level["values"], serde_json::json!(["low", "high"]));
+    }
+
+    #[test]
     fn refresh_deps_and_verbose_reach_the_project_on_the_commands_progress_stream() {
         let (_t, root) = project_dir();
         let manifest = root.join("project.toml");
@@ -1448,8 +1552,27 @@ cxx = \"my-c++\"
     #[test]
     fn test_takes_words_filters_and_the_programs_arguments() {
         let a = cli(&[
-            "test", "engine", "./tests", "-l", "unit", "--label", "fast", "--skip", "slow",
-            "--skip", "x", "--list", "-j", "3", "-v", "--", "a", "--flag", "-l",
+            "test",
+            "engine",
+            "./tests",
+            "-l",
+            "unit",
+            "--label",
+            "fast",
+            "--skip",
+            "slow",
+            "--skip",
+            "x",
+            "--list",
+            "-j",
+            "3",
+            "-v",
+            "--message-format",
+            "json",
+            "--",
+            "a",
+            "--flag",
+            "-l",
         ]);
         let Some(Commands::Test {
             words,
@@ -1458,12 +1581,14 @@ cxx = \"my-c++\"
             list,
             jobs,
             verbose,
+            message_format,
             args,
             ..
         }) = a.command
         else {
             panic!("expected test");
         };
+        assert_eq!(message_format, ReportFormat::Json);
         assert_eq!(words, ["engine", "./tests"]);
         assert_eq!(label, ["unit", "fast"]);
         assert_eq!(skip, ["slow", "x"]);
@@ -1476,12 +1601,14 @@ cxx = \"my-c++\"
             label,
             skip,
             list,
+            message_format,
             args,
             ..
         }) = cli(&["test"]).command
         else {
             panic!("expected test");
         };
+        assert_eq!(message_format, ReportFormat::Text);
         assert!(words.is_empty() && label.is_empty() && skip.is_empty() && args.is_empty());
         assert!(!list);
 
@@ -1665,10 +1792,11 @@ cxx = \"my-c++\"
     }
 
     #[test]
-    fn only_clean_skips_the_dependencies() {
+    fn only_clean_and_metadata_skip_the_dependencies() {
         for (args, want) in [
             (&["clean"][..], false),
             (&["clean", "--all"], false),
+            (&["metadata"], false),
             (&["run"], true),
             (&["build"], true),
             (&["graph"], true),
@@ -2716,6 +2844,24 @@ cxx = \"my-c++\"
                 .ends_with("s, interrupted, FAILED: 1 task(s) failed)"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn only_build_and_test_take_the_hidden_flag_that_watches_stdin() {
+        for (command, takes) in [
+            ("build", true),
+            ("test", true),
+            ("run", false),
+            ("install", false),
+        ] {
+            let flagged = Cli::try_parse_from(["forge", command, "--interrupt-on-stdin-close"]);
+            let watched = flagged.is_ok_and(|a| watches_stdin(a.command.as_ref()));
+            assert_eq!(watched, takes, "{command}");
+            assert!(!watches_stdin(cli(&[command]).command.as_ref()));
+            let help = Cli::try_parse_from(["forge", command, "--help"]).err();
+            let help = help.expect("help").to_string();
+            assert!(!help.contains("stdin"), "{help}");
+        }
     }
 
     #[test]

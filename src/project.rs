@@ -179,7 +179,7 @@ impl Project {
         inv: &Invocation,
         exec: &dyn Executor,
     ) -> Result<Project, ConfigError> {
-        Self::load_inner(manifest, inv, exec, true, Surroundings::of_this_process())
+        Self::load_inner(manifest, inv, exec, true, Surroundings::of_this_process()).map(|l| l.1)
     }
 
     /// [`Project::load`], seeing `surroundings` instead of this process's own.
@@ -190,7 +190,7 @@ impl Project {
         exec: &dyn Executor,
         surroundings: Surroundings,
     ) -> Result<Project, ConfigError> {
-        Self::load_inner(manifest, inv, exec, true, surroundings)
+        Self::load_inner(manifest, inv, exec, true, surroundings).map(|l| l.1)
     }
 
     /// Like `load`, but no dependency is fetched, found or built. For commands
@@ -200,7 +200,25 @@ impl Project {
         inv: &Invocation,
         exec: &dyn Executor,
     ) -> Result<Project, ConfigError> {
-        Self::load_inner(manifest, inv, exec, false, Surroundings::of_this_process())
+        Self::load_declared(manifest, inv, exec, false).map(|l| l.1)
+    }
+
+    /// [`Project::load`], or without `prepare` [`Project::load_unprepared`],
+    /// with the manifest as it was read for this, for what the project does
+    /// not keep of it.
+    pub fn load_declared(
+        manifest: &Path,
+        inv: &Invocation,
+        exec: &dyn Executor,
+        prepare: bool,
+    ) -> Result<(Manifest, Project), ConfigError> {
+        Self::load_inner(
+            manifest,
+            inv,
+            exec,
+            prepare,
+            Surroundings::of_this_process(),
+        )
     }
 
     fn load_inner(
@@ -209,7 +227,7 @@ impl Project {
         exec: &dyn Executor,
         prepare: bool,
         surroundings: Surroundings,
-    ) -> Result<Project, ConfigError> {
+    ) -> Result<(Manifest, Project), ConfigError> {
         let manifest_dir = match manifest.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
@@ -224,15 +242,13 @@ impl Project {
         let mut probes =
             ProbeCache::load(root.join(BUILD_ROOT).join(probe_cache::FILE), surroundings);
         probes.interrupt = inv.interrupt.clone();
-        Self::configure_manifest(&m, root, inv, exec, prepare, probes).map_err(|e| {
+        match Self::configure_manifest(&m, root, inv, exec, prepare, probes) {
+            Ok(project) => Ok((m, project)),
             // Whatever went wrong once Ctrl-C was pressed is its doing, a
             // probe that was not run for it included.
-            if inv.interrupt.is_set() {
-                ConfigError::Interrupted
-            } else {
-                m.locations.locate(e)
-            }
-        })
+            Err(_) if inv.interrupt.is_set() => Err(ConfigError::Interrupted),
+            Err(e) => Err(m.locations.locate(e)),
+        }
     }
 
     fn configure_manifest(

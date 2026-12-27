@@ -1,0 +1,66 @@
+# Forms that the example projects do not use. Read by snapshots.test.ts.
+[workspace]
+name = "cases"
+defines.public.windows = ["NOMINMAX", "WIN32_LEAN_AND_MEAN"] # after a value
+link_flags.linux = ["-Wl,--as-needed"]
+
+[option.simd]
+type          = "enum"
+values        = ["none", "avx2", "neon"]
+default       = "avx2"
+default.arm64 = "neon"
+doc           = "SIMD level. Use `none` # for the widest compatibility."
+
+[option.jobs]
+type    = "int"
+default = 1_000
+
+[feature.simd.avx2]
+when                  = { arch = "x86_64", compiler = "gcc_like" }
+flags.public.msvc_like = ["/arch:AVX2"]
+flags.private.gcc_like = [
+  "-mavx2", # a comment inside an array
+
+  "-mfma",
+]
+
+[feature.simd.neon]
+
+[profile.release]
+lto = true
+
+[lib.engine]
+kind           = "${option.lib_kind}"
+include.public = ['include', 'third_party\${os}']
+defines        = ["NAME=\"${option.simd}\"", "TAB=\t", 'PATH=C:\tmp']
+remove.defines = ["NOMINMAX"]
+remove.flags   = [
+  "-Wshadow",
+  ["-isystem", "third_party/old"],
+]
+warnings_as_errors = "${option.werror}"
+
+[lib.engine.test.unit]
+programs        = ["engine/tests/*.cpp"]
+args            = ["""
+one \
+  ${triplet} "quoted" \u00e9
+""", '''
+${compiler}-${arch} \n
+''']
+timeout.windows = "4m"
+
+[dependency.foo]
+path    = "vendor/foo"
+kind    = "prebuilt"
+lib_dir = "lib/${arch}-${os}/${profile}"
+alias   = { arch = { x86_64 = "x64", arm64 = "aarch64" },
+            os   = { macos = "darwin" } }
+
+[dependency.glfw]
+kind          = "cmake"
+options       = { GLFW_BUILD_DOCS = false, BUILD_SHARED_LIBS = false }
+options.linux = {
+  GLFW_BUILD_X11 = true,
+}
+expose = { target = "glfw" }

@@ -104,6 +104,17 @@ impl ConfigError {
         }
     }
 
+    /// The message without the `path:line: ` in front of it, and the place in
+    /// the manifest it is about, if it is about one.
+    pub fn split(&self) -> (String, Option<&Location>) {
+        match self {
+            ConfigError::Invalid {
+                field, message, at, ..
+            } => (format!("{}{message}", label(field)), at.as_ref()),
+            other => (other.to_string(), None),
+        }
+    }
+
     /// Says that this error is about the key `raw_key` of `table`, unless it
     /// already says what it is about.
     pub fn in_key(self, table: &str, raw_key: &str) -> Self {
@@ -283,17 +294,32 @@ impl Diagnostics {
         self.warn(text);
     }
 
-    /// The items with `path:line: ` in front of those whose table or key is in `locations`.
-    pub fn located(&self, locations: &Locations) -> Vec<(Level, String)> {
-        let mut items = self.items.clone();
+    /// The items, each with the line of the table or key it is about, where
+    /// that is in `locations`.
+    pub fn with_lines(&self, locations: &Locations) -> Vec<(Level, &str, Option<usize>)> {
+        let mut items: Vec<_> = self
+            .items
+            .iter()
+            .map(|(level, text)| (*level, text.as_str(), None))
+            .collect();
         for (index, table, key) in &self.at {
-            if let Some(line) = locations.line(table, key.as_deref())
-                && let Some((_, text)) = items.get_mut(*index)
-            {
-                *text = format!("{}:{line}: {text}", locations.file().display());
+            if let Some(item) = items.get_mut(*index) {
+                item.2 = locations.line(table, key.as_deref());
             }
         }
         items
+    }
+
+    /// The items with `path:line: ` in front of those whose table or key is in `locations`.
+    pub fn located(&self, locations: &Locations) -> Vec<(Level, String)> {
+        let file = locations.file().display();
+        self.with_lines(locations)
+            .into_iter()
+            .map(|(level, text, line)| match line {
+                Some(line) => (level, format!("{file}:{line}: {text}")),
+                None => (level, text.to_owned()),
+            })
+            .collect()
     }
 
     pub fn info(&mut self, message: impl Into<String>) {

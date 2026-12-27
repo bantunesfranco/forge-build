@@ -1069,13 +1069,15 @@ mod tests {
         let (_t, root) = temp();
         let bin = root.join("bin");
         let passes = ["cl.exe", "c1.dll", "c1xx.dll", "c2.dll"];
-        for file in passes {
-            tool(&bin.join(file), "old");
-        }
         let path = search(&[&bin]);
         let windows = host(Os::Windows, &root, &path);
         // the word before the version is in the compiler's language
         for word in ["Version", "バージョン"] {
+            // For each word anew: written over with the same content again, a
+            // file can keep its size and its time.
+            for file in passes {
+                tool(&bin.join(file), "old");
+            }
             let mut banner = "Microsoft (R) C/C++ Optimizing Compiler Version 19.40 for x64\r\n\
                               \r\nCompiler Passes:\r\n"
                 .to_string();

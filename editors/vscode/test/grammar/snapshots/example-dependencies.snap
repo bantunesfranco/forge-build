@@ -1,0 +1,127 @@
+> [workspace]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |workspace| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> name    = "dependencies"
+  |name| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |dependencies| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> version = "0.1.0"
+  |version| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |0.1.0| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> c       = "17"
+  |c| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |17| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+>
+> [profile.debug]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |profile| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |debug| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> opt        = "none"
+  |opt| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |none| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> debug_info = true
+  |debug_info| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |true| constant.language.boolean.forge-manifest
+>
+> [profile.release]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |profile| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |release| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> opt        = "speed"
+  |opt| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |speed| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> debug_info = false
+  |debug_info| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |false| constant.language.boolean.forge-manifest
+>
+> [dependency.math_utils]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |dependency| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |math_utils| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> path           = "../c-library"
+  |path| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |../c-library| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> kind           = "sources"
+  |kind| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |sources| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> files          = ["src/math_utils.c"]
+  |files| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |src/math_utils.c| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+> include.public = ["include"]
+  |include| support.type.property-name.forge-manifest
+  |.| punctuation.separator.dot.forge-manifest
+  |public| storage.modifier.visibility.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |include| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+> system.public  = ["math"]
+  |system| support.type.property-name.forge-manifest
+  |.| punctuation.separator.dot.forge-manifest
+  |public| storage.modifier.visibility.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |math| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+>
+> [bin.dependencies]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |bin| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |dependencies| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> sources = ["src/main.c"]
+  |sources| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |src/main.c| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+> deps    = ["math_utils"]
+  |deps| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |math_utils| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+>

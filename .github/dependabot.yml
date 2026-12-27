@@ -18,3 +18,16 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+
+  # The VS Code extension.
+  - package-ecosystem: npm
+    directory: /editors/vscode
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      # The types of the oldest VS Code that `engines.vscode` allows, and of its
+      # Node.js: raised by hand, together with it.
+      - dependency-name: "@types/vscode"
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]

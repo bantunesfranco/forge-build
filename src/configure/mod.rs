@@ -89,6 +89,19 @@ fn builtin_profile(name: &str) -> Option<ProfileScalars> {
 
 const BUILTIN_NAMES: &[&str] = &["debug", "release", "relwithdebinfo"];
 
+/// The profiles `-p` takes: the built-in ones, then those only the manifest
+/// declares, by name.
+pub(crate) fn profile_names(m: &Manifest) -> Vec<&str> {
+    let mut names = BUILTIN_NAMES.to_vec();
+    names.extend(
+        m.profiles
+            .keys()
+            .map(String::as_str)
+            .filter(|n| !BUILTIN_NAMES.contains(n)),
+    );
+    names
+}
+
 /// The built-in values of a profile as a table, so they take part in the
 /// merge as the first profile layer and a manifest `[profile.<name>]` overlays them.
 fn builtin_table(name: &str, s: &ProfileScalars) -> Table {
@@ -509,18 +522,11 @@ pub fn configure(
     let profile = inv.profile.clone().unwrap_or_else(|| "debug".to_string());
     let builtin = builtin_profile(&profile);
     if builtin.is_none() && !m.profiles.contains_key(&profile) {
-        let mut available: Vec<&str> = BUILTIN_NAMES.to_vec();
-        available.extend(
-            m.profiles
-                .keys()
-                .map(String::as_str)
-                .filter(|n| !BUILTIN_NAMES.contains(n)),
-        );
         return Err(ConfigError::invalid(
             "--profile",
             format!(
                 "unknown profile `{profile}` (available: {})",
-                available.join(", ")
+                profile_names(m).join(", ")
             ),
         ));
     }

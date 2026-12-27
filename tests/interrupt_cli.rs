@@ -2,15 +2,18 @@
 //! real interrupt sent to the process group. Unix: `SIGINT`, as a terminal
 //! sends it, and also `SIGINT`, `SIGTERM` and `SIGHUP` sent to forge alone.
 //! Windows: Ctrl-Break, which forge takes like Ctrl-C and which, unlike Ctrl-C,
-//! can be sent to one process group.
+//! can be sent to one process group. And the same stop asked for by closing
+//! forge's stdin, with `--interrupt-on-stdin-close`.
 mod common;
 
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -68,8 +71,8 @@ fn project(sources: &[(&str, &str)]) -> Option<(Fixture, tempfile::TempDir)> {
     Some((f, tools))
 }
 
-/// A `forge build -j 2` in a process group of its own, so that an interrupt
-/// reaches it and its compilers and not the test run.
+/// A `forge`, mostly `build -j 2`, in a process group of its own, so that an
+/// interrupt reaches it and its compilers and not the test run.
 struct Forge {
     child: Option<Child>,
     root: PathBuf,
@@ -82,12 +85,26 @@ impl Forge {
 
     /// [`Forge::build`], after `adjust` has had the command.
     fn build_with(f: &Fixture, adjust: impl FnOnce(&mut Command)) -> Forge {
+        Forge::start(f, &["build", "-j", "2"], adjust)
+    }
+
+    /// `forge <args> --interrupt-on-stdin-close` with a stdin that stays open
+    /// until [`Forge::close_stdin`].
+    fn watching_stdin(f: &Fixture, args: &[&str]) -> Forge {
+        Forge::start(f, args, |command| {
+            command
+                .arg("--interrupt-on-stdin-close")
+                .stdin(Stdio::piped());
+        })
+    }
+
+    fn start(f: &Fixture, args: &[&str], adjust: impl FnOnce(&mut Command)) -> Forge {
         let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
         command
             .current_dir(&f.root)
             .arg("--toolchain")
             .arg(f.root.join("toolchain.toml"))
-            .args(["build", "-j", "2"])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         in_own_group(&mut command);
@@ -139,6 +156,11 @@ impl Forge {
         interrupt_group(self.child.as_ref().unwrap());
     }
 
+    fn close_stdin(&mut self) {
+        let stdin = self.child.as_mut().unwrap().stdin.take();
+        drop(stdin.expect("stdin is not a pipe"));
+    }
+
     /// `signal` to forge alone, as `kill <pid>` sends it.
     #[cfg(unix)]
     fn signal(&self, signal: libc::c_int) {
@@ -148,7 +170,6 @@ impl Forge {
     }
 
     /// Fails if forge ends within the time a signal takes to end it.
-    #[cfg(unix)]
     fn assert_stays(&mut self, what: &str) {
         thread::sleep(Duration::from_millis(500));
         assert!(self.status().is_none(), "{what} ended forge");
@@ -351,13 +372,25 @@ fn an_interrupted_build_keeps_what_finished_and_the_next_one_does_the_rest() {
 /// on, so that the running ones stop, and keeps what had finished.
 #[cfg(unix)]
 fn forge_alone_stops_its_compiles(signal: libc::c_int, code: i32) {
+    stops_its_compiles(Forge::build, |forge| forge.signal(signal), signal, code);
+}
+
+/// Starts a build with `start` and stops it with `stop`: the running compiles
+/// are to get `signal`, and forge is to exit with `code`.
+#[cfg(unix)]
+fn stops_its_compiles(
+    start: impl FnOnce(&Fixture) -> Forge,
+    stop: impl FnOnce(&mut Forge),
+    signal: libc::c_int,
+    code: i32,
+) {
     let sources = ["a.c", "b.c", "c.c", "d.c"].map(|name| (name, "// queued\n"));
     let Some((f, _tools)) = project(&sources) else {
         return;
     };
-    let mut forge = Forge::build(&f);
+    let mut forge = start(&f);
     let unfinished = forge.wait_for_slow(2);
-    forge.signal(signal);
+    stop(&mut forge);
     // the slow ones run far longer than this waits, unless they are stopped
     let status = forge.wait_for_exit();
     let out = forge.output();
@@ -650,6 +683,147 @@ fn no_cmake_starts_after_a_ninja_probe_that_ctrl_c_ended() {
         .unwrap();
     assert_eq!(out.status.code(), Some(130), "{out:?}");
     assert!(!f.root.join(ran).exists(), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_stdin_signals_the_compiles_as_a_sigint_to_forge_alone_does() {
+    stops_its_compiles(
+        |f| Forge::watching_stdin(f, &["build", "-j", "2"]),
+        Forge::close_stdin,
+        libc::SIGINT,
+        130,
+    );
+}
+
+/// The two compiles that run when stdin closes go on: Windows has no signal to
+/// stop them with, and on Unix they ignore it.
+#[test]
+fn closing_stdin_saves_what_finished_at_once_and_starts_nothing_more() {
+    // two at a time: two finish, two are stuck, the fifth waits for its turn
+    let sources = ["a.c", "b.c", "c.c", "d.c", "e.c"].map(|name| (name, "// queued stuck\n"));
+    let Some((f, _tools)) = project(&sources) else {
+        return;
+    };
+    let mut forge = Forge::watching_stdin(&f, &["build", "-j", "2"]);
+    let running = forge.wait_for_slow(2);
+    let db = f.root.join("build/debug/forge.db");
+    assert!(!db.exists());
+    forge.close_stdin();
+    // while both compiles still run
+    forge.wait_until("the records to be saved", || db.exists());
+    #[cfg(unix)]
+    forge.wait_until("the signal to reach both compiles", || {
+        running
+            .iter()
+            .all(|source| signalled(&f.root, source) == Some(libc::SIGINT))
+    });
+    f.write("release", "");
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(130), "{out:?}");
+    assert_eq!(stderr_of(&out), kept(4), "{out:?}");
+    for source in &running {
+        assert!(f.root.join(format!("released-{source}")).exists());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rest = compiled(&f.forge(&["build"]));
+    assert_eq!(rest.len(), 1, "{rest:?}");
+    let started = |source| stdout.contains(&format!("Compiling {source}"));
+    assert!(!rest.iter().any(started), "{rest:?} {out:?}");
+}
+
+/// Also shows that the thread which reads stdin does not keep forge running,
+/// and that a compiler gets none of it: the slow one reads its own to the end.
+#[test]
+fn a_build_whose_stdin_stays_open_finishes_normally() {
+    let Some((f, _tools)) = project(&[("a.c", "// slow\n")]) else {
+        return;
+    };
+    let mut forge = Forge::watching_stdin(&f, &["build"]);
+    forge.wait_for_slow(1);
+    // what arrives is not the end
+    let stdin = forge.child.as_mut().unwrap().stdin.as_mut().unwrap();
+    stdin.write_all(b"stop\n\x03\x04").unwrap();
+    forge.assert_stays("input on stdin");
+    f.write("release", "");
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(0), "{out:?}");
+    assert_eq!(compiled(&out), BTreeSet::from(["a.c".to_string()]));
+}
+
+#[test]
+fn closing_stdin_kills_a_running_test() {
+    let Some((f, _tools)) = project(&[("a.c", ""), ("t.c", "")]) else {
+        return;
+    };
+    f.write(
+        "project.toml",
+        "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\n[test.hang]\nsources = [\"t.c\"]\n",
+    );
+    let mut forge = Forge::watching_stdin(&f, &["test"]);
+    forge.wait_for_slow(1);
+    forge.close_stdin();
+    // the test runs until it is released, so forge ends only by killing it
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(130), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Test run interrupted: 0 passed, 0 failed, 1 not run"),
+        "{out:?}"
+    );
+    assert!(!f.root.join("released-test").exists());
+}
+
+/// What an editor runs: each event can be read while the run goes on.
+#[test]
+fn a_json_test_run_says_what_started_while_it_runs() {
+    let Some((f, _tools)) = project(&[("a.c", ""), ("t.c", "")]) else {
+        return;
+    };
+    f.write(
+        "project.toml",
+        "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\n[test.hang]\nsources = [\"t.c\"]\n",
+    );
+    let mut forge = Forge::watching_stdin(&f, &["test", "--message-format", "json"]);
+    let stdout = forge.child.as_mut().unwrap().stdout.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let _ = sender.send(line.unwrap());
+        }
+    });
+    // the test runs until it is released or killed
+    let line = lines.recv_timeout(PATIENCE).expect("no event");
+    assert_eq!(line, r#"{"event":"started","name":"hang"}"#);
+    forge.close_stdin();
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(130), "{out:?}");
+    assert_eq!(
+        lines.iter().collect::<Vec<_>>(),
+        [r#"{"event":"summary","passed":0,"failed":0,"not_run":1}"#]
+    );
+}
+
+#[test]
+fn without_the_flag_a_closed_stdin_changes_nothing() {
+    let Some((f, _tools)) = project(&[("a.c", "// slow\n")]) else {
+        return;
+    };
+    let mut forge = Forge::build_with(&f, |command| {
+        command.stdin(Stdio::piped());
+    });
+    forge.wait_for_slow(1);
+    forge.close_stdin();
+    forge.assert_stays("a closed stdin");
+    f.write("release", "");
+    let status = forge.wait_for_exit();
+    let out = forge.output();
+    assert_eq!(status.code(), Some(0), "{out:?}");
+    assert_eq!(compiled(&out), BTreeSet::from(["a.c".to_string()]));
 }
 
 #[test]

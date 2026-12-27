@@ -1,0 +1,191 @@
+> # Options, a variant feature, lookups, `remove.*` and logical system libraries.
+  |#| comment.line.number-sign.forge-manifest punctuation.definition.comment.forge-manifest
+  |Options, a variant feature, lookups, `remove.*` and logical system libraries.| comment.line.number-sign.forge-manifest
+> # Try: forge --opt level=high build    (the value is cached in build/options.toml)
+  |#| comment.line.number-sign.forge-manifest punctuation.definition.comment.forge-manifest
+  |Try: forge --opt level=high build    (the value is cached in build/options.toml)| comment.line.number-sign.forge-manifest
+>
+> [workspace]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |workspace| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> name           = "features"
+  |name| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |features| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> version        = "0.1.0"
+  |version| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |0.1.0| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> c              = "17"
+  |c| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |17| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> defines.public = ["FEATURES_EXAMPLE", "FEATURES_LEGACY"]
+  |defines| support.type.property-name.forge-manifest
+  |.| punctuation.separator.dot.forge-manifest
+  |public| storage.modifier.visibility.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |FEATURES_EXAMPLE| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |,| meta.array.forge-manifest punctuation.separator.comma.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |FEATURES_LEGACY| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+>
+> [option.level]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |option| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |level| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> type    = "enum"
+  |type| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |enum| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> values  = ["low", "high"]
+  |values| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |low| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |,| meta.array.forge-manifest punctuation.separator.comma.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |high| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+> default = "low"
+  |default| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |low| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+> doc     = "How much work the program pretends to do."
+  |doc| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |How much work the program pretends to do.| string.quoted.double.forge-manifest
+  |"| string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+>
+> # Same name as the option: only the sub-table of the selected value applies.
+  |#| comment.line.number-sign.forge-manifest punctuation.definition.comment.forge-manifest
+  |Same name as the option: only the sub-table of the selected value applies.| comment.line.number-sign.forge-manifest
+> [feature.level.low]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |feature| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |level| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |low| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> defines = ["LEVEL_SCALE=1"]
+  |defines| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |LEVEL_SCALE=1| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+>
+> [feature.level.high]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |feature| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |level| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |high| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> defines = ["LEVEL_SCALE=4"]
+  |defines| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |LEVEL_SCALE=4| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+>
+> [profile.release]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |profile| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |release| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> asserts = false
+  |asserts| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |false| constant.language.boolean.forge-manifest
+>
+> [bin.features]
+  |[| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+  |bin| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |.| meta.table.forge-manifest punctuation.separator.dot.forge-manifest
+  |features| meta.table.forge-manifest entity.name.type.table.forge-manifest
+  |]| meta.table.forge-manifest punctuation.definition.table.forge-manifest
+> sources               = ["src/main.c"]
+  |sources| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |src/main.c| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+> features              = ["level"]
+  |features| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |level| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+> defines               = ["LEVEL_NAME=\"${option.level}\""]
+  |defines| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |LEVEL_NAME=| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |\"| meta.array.forge-manifest string.quoted.double.forge-manifest constant.character.escape.forge-manifest
+  |${| meta.array.forge-manifest string.quoted.double.forge-manifest meta.lookup.forge-manifest punctuation.definition.template-expression.begin.forge-manifest
+  |option.level| meta.array.forge-manifest string.quoted.double.forge-manifest meta.lookup.forge-manifest variable.other.lookup.forge-manifest
+  |}| meta.array.forge-manifest string.quoted.double.forge-manifest meta.lookup.forge-manifest punctuation.definition.template-expression.end.forge-manifest
+  |\"| meta.array.forge-manifest string.quoted.double.forge-manifest constant.character.escape.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+> remove.defines.public = ["FEATURES_LEGACY"]   # added by the workspace above
+  |remove| support.type.property-name.forge-manifest
+  |.| punctuation.separator.dot.forge-manifest
+  |defines| support.type.property-name.forge-manifest
+  |.| punctuation.separator.dot.forge-manifest
+  |public| storage.modifier.visibility.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |FEATURES_LEGACY| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |#| comment.line.number-sign.forge-manifest punctuation.definition.comment.forge-manifest
+  |added by the workspace above| comment.line.number-sign.forge-manifest
+> system                = ["threads", "math"]
+  |system| support.type.property-name.forge-manifest
+  |=| punctuation.separator.key-value.forge-manifest
+  |[| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |threads| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |,| meta.array.forge-manifest punctuation.separator.comma.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |math| meta.array.forge-manifest string.quoted.double.forge-manifest
+  |"| meta.array.forge-manifest string.quoted.double.forge-manifest punctuation.definition.string.forge-manifest
+  |]| meta.array.forge-manifest punctuation.definition.array.forge-manifest
+>

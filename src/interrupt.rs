@@ -9,6 +9,9 @@
 //! changes until [`install`] is called, nor then for a signal that forge was
 //! started with ignored.
 //!
+//! A caller that cannot send forge a signal can have it watch an input
+//! instead ([`set_on_eof`]), whose end stops it as a first `SIGINT` would.
+//!
 //! On Windows the console sends these events to every process that shares it,
 //! so none is passed on. The closing of the console and a shutdown set the flag
 //! as Ctrl-C does, but never end forge at once.
@@ -17,12 +20,13 @@
 //! limited to atomics, `kill` and `_exit`: no allocation, lock or output.
 
 use std::{
-    io,
+    io::{self, Read},
     process::{Command, ExitStatus, Output, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     },
+    thread,
 };
 
 use crate::executor::exit_signal;
@@ -113,6 +117,24 @@ impl State {
         }
     }
 
+    /// The end of a watched input: the first `SIGINT` if no signal has come,
+    /// and else nothing, so that it is never the second press. True if it was
+    /// taken as the first.
+    fn end_of_input(&self) -> bool {
+        // In one step, against a signal that arrives now.
+        let first = self
+            .first
+            .compare_exchange(0, SIGINT, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if first {
+            // Before the flag: whoever sees that may press Ctrl-C at once, and
+            // theirs has to count as the second.
+            self.sigint.store(true, Ordering::SeqCst);
+            self.interrupted.store(true, Ordering::SeqCst);
+        }
+        first
+    }
+
     fn exit_code(&self) -> i32 {
         match self.first.load(Ordering::SeqCst) {
             0 => EXIT_CODE,
@@ -194,6 +216,19 @@ impl Interrupt {
     /// process itself: on [`Press::Second`] that is the caller's job.
     pub fn receive(&self, signal: i32) -> Press {
         self.state().receive(signal)
+    }
+
+    /// What the end of a watched input does ([`set_on_eof`]).
+    fn end_of_input(&self) {
+        let first = self.state().end_of_input();
+        // As the handler does for a first press: to what is recorded by now,
+        // and `Processes::record` sends it to what is recorded later.
+        #[cfg(unix)]
+        if first && matches!(self.0, Source::Process) {
+            PROCESSES.children.for_each(|pid| send(pid, SIGINT));
+        }
+        #[cfg(windows)]
+        let _ = first;
     }
 
     /// The exit code of a forge that this flag stopped: 128 plus the number
@@ -426,6 +461,18 @@ pub fn spawning() -> Spawning {
     #[cfg(unix)]
     PROCESSES.start();
     Spawning {}
+}
+
+/// Stops forge once `input` ends, or cannot be read any more, as a first
+/// `SIGINT` sent to forge alone does; once a signal has come it changes nothing.
+/// What `input` gives until then is read and ignored. The thread that reads it
+/// is never waited for, so it does not keep forge from exiting.
+pub fn set_on_eof(mut input: impl Read + Send + 'static, interrupt: Interrupt) {
+    thread::spawn(move || {
+        // An error is the end too.
+        let _ = io::copy(&mut input, &mut io::sink());
+        interrupt.end_of_input();
+    });
 }
 
 /// Runs `command` as [`Command::output`] does (no input, both outputs
@@ -727,6 +774,12 @@ mod handler {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
     use super::*;
 
     #[test]
@@ -1010,6 +1063,68 @@ mod tests {
         killed.clear();
         TABLE.kill_all(|target, _| killed.push(target));
         assert_eq!(killed, [-300, 100, 200]);
+    }
+
+    /// Gives what is sent to it, and ends when the sender is gone.
+    struct Sent(mpsc::Receiver<io::Result<&'static [u8]>>);
+
+    impl Read for Sent {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Ok(sent) = self.0.recv() else {
+                return Ok(0);
+            };
+            let bytes = sent?;
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn a_watched_input_sets_the_flag_at_its_end_or_an_error_and_not_before() {
+        for fails in [false, true] {
+            // a send returns once a read takes it
+            let (input, reads) = mpsc::sync_channel(0);
+            let interrupt = Interrupt::new();
+            set_on_eof(Sent(reads), interrupt.clone());
+            // the second shows that the reader went on after the first
+            input.send(Ok(b"q\n")).unwrap();
+            input.send(Ok(b"\x03")).unwrap();
+            assert!(!interrupt.is_set(), "{fails}");
+            if fails {
+                input.send(Err(io::Error::other("broken"))).unwrap();
+            } else {
+                drop(input);
+            }
+            let give_up = Instant::now() + Duration::from_secs(60);
+            while !interrupt.is_set() {
+                assert!(Instant::now() < give_up, "not set: {fails}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_watched_input_is_a_first_ctrl_c() {
+        let interrupt = Interrupt::new();
+        interrupt.end_of_input();
+        assert!(interrupt.is_set());
+        // a later signal is not the first one
+        assert_eq!(interrupt.receive(15), Press::Ignored);
+        assert_eq!(interrupt.exit_code(), 130);
+        assert_eq!(interrupt.press(), Press::Second);
+    }
+
+    #[test]
+    fn the_end_of_a_watched_input_after_a_signal_changes_nothing() {
+        for signal in [15, 1] {
+            let interrupt = Interrupt::new();
+            interrupt.receive(signal);
+            interrupt.end_of_input();
+            assert_eq!(interrupt.exit_code(), 128 + signal);
+            // it was no Ctrl-C: it still takes two to end forge
+            assert_eq!(interrupt.press(), Press::Ignored);
+            assert_eq!(interrupt.press(), Press::Second);
+        }
     }
 
     #[test]

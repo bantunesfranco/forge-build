@@ -5,6 +5,7 @@ mod common;
 use std::process::Output;
 
 use common::{Fixture, real_cxx};
+use serde_json::{Value, json};
 
 const MANIFEST: &str = r#"[workspace]
 name = "t"
@@ -225,4 +226,71 @@ fn a_failed_build_exits_1_and_runs_nothing() {
         "{stdout}"
     );
     assert!(stderr.contains("error"), "{stderr}");
+}
+
+/// The stdout of `--message-format json`, which must hold nothing but events.
+fn events(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+#[test]
+fn json_puts_only_events_on_stdout() {
+    let f = fixture_or_skip!();
+    let out = f.forge(&["test", "smoke", "--message-format", "json", "--", "--fail"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    let all = events(&stdout);
+    assert_eq!(all.len(), 3, "{stdout}");
+    assert_eq!(all[0], json!({"event": "started", "name": "smoke"}));
+    assert_eq!(all[1]["reason"], "exit 3", "{stdout}");
+    let output = all[1]["output"].as_str().unwrap();
+    assert!(output.starts_with("smoke args: --fail"), "{output}");
+    assert_eq!(
+        all[2],
+        json!({"event": "summary", "passed": 0, "failed": 1, "not_run": 0})
+    );
+    assert!(stderr.contains("Compiling"), "{stderr}");
+}
+
+#[test]
+fn json_has_no_events_when_nothing_gets_to_run() {
+    let f = fixture_or_skip!();
+    let json = ["--message-format", "json"];
+    let out = f.forge(&[&["test", "nope"][..], &json].concat());
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("no test matches `nope`"), "{stderr}");
+
+    f.write("engine/tests/unit.cpp", "this is not C++\n");
+    let out = f.forge(&[&["test"][..], &json].concat());
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("error"), "{stderr}");
+}
+
+#[test]
+fn list_cannot_be_json() {
+    let f = fixture_or_skip!();
+    let out = f.forge(&["test", "--list", "--message-format", "json"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("`--message-format json` cannot be used with `--list`"),
+        "{stderr}"
+    );
+    assert!(!f.root.join("build").exists(), "it must not build");
+
+    // the default format may be named
+    let out = f.forge(&["test", "--list", "smoke", "--message-format", "text"]);
+    let (stdout, _) = text(&out);
+    assert_eq!(
+        stdout,
+        "smoke  table=smoke  labels=smoke  files=tests/smoke.cpp\n"
+    );
 }
