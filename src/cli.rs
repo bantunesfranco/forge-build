@@ -13,7 +13,9 @@ use std::{
 use crate::{
     build::{BuildError, BuildOptions, Stream, build_logged},
     compdb,
-    config::{self, ConfigError, Diagnostics, Level, find_manifest, flat::Locations},
+    config::{
+        self, ConfigError, Diagnostics, Level, find_manifest, flat::Locations, schema::Manifest,
+    },
     configure::{
         model::{Invocation, UnitKind},
         options::{cache_path, load_cache, parse_cli_opt, save_cache},
@@ -312,6 +314,16 @@ fn load_project(
     exec: &dyn Executor,
     log: Arc<RunLog>,
 ) -> Result<Project, ConfigError> {
+    load_declared_project(manifest, args, exec, log).map(|(_, project)| project)
+}
+
+/// [`load_project`], with the manifest that the project was configured from.
+fn load_declared_project(
+    manifest: &Path,
+    args: &Cli,
+    exec: &dyn Executor,
+    log: Arc<RunLog>,
+) -> Result<(Manifest, Project), ConfigError> {
     let prepare = needs_dependencies(args.command.as_ref());
     let options = args
         .opt
@@ -333,11 +345,7 @@ fn load_project(
         verbose,
         interrupt: args.interrupt.clone(),
     };
-    let project = if prepare {
-        Project::load(manifest, &inv, exec)?
-    } else {
-        Project::load_unprepared(manifest, &inv, exec)?
-    };
+    let (declared, project) = Project::load_declared(manifest, &inv, exec, prepare)?;
     if !inv.options.is_empty() {
         let target = project
             .target_override
@@ -349,7 +357,7 @@ fn load_project(
         cache.retain(|name, _| project.configured.options.contains_key(name));
         save_cache(&path, &cache).map_err(|source| ConfigError::Io { path, source })?;
     }
-    Ok(project)
+    Ok((declared, project))
 }
 
 /// An error from a command that has a run log, with the path of the log that
@@ -699,9 +707,7 @@ fn print_metadata(
     exec: &dyn Executor,
     out: &mut dyn Write,
 ) -> Result<i32, Box<dyn Error>> {
-    let loaded = load_project(manifest, args, exec, Arc::new(RunLog::disabled()))
-        // the project does not keep what the manifest declares
-        .and_then(|project| Ok((config::load(manifest)?, project)));
+    let loaded = load_declared_project(manifest, args, exec, Arc::new(RunLog::disabled()));
     let (metadata, code) = match loaded {
         Ok((declared, project)) => (metadata::success(&declared, &project), 0),
         Err(error) => (metadata::failure(manifest, &error), 1),
@@ -1243,6 +1249,35 @@ mod tests {
         fs::write(root.join("a.c"), "").unwrap();
         fs::write(root.join("project.toml"), MANIFEST).unwrap();
         (t, root)
+    }
+
+    #[test]
+    fn metadata_describes_the_manifest_that_was_configured() {
+        /// A clang, after whose first answer the manifest declares another option.
+        struct Edits(PathBuf);
+        impl Executor for Edits {
+            fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+                let changed = MANIFEST
+                    .replace("[\"low\", \"high\"]", "[\"on\", \"off\"]")
+                    .replace("default = \"low\"", "default = \"on\"");
+                fs::write(&self.0, changed)?;
+                Clang.run(spec)
+            }
+        }
+        let (_t, root) = project_dir();
+        let manifest = root.join("project.toml");
+        let edits = Edits(manifest.clone());
+        // Named so that the compiler is asked, on Windows too.
+        let toolchain = root.join("t.toml");
+        fs::write(&toolchain, "[toolchain]\nc = \"my-cc\"\ncxx = \"my-c++\"\n").unwrap();
+        let args = cli(&["--toolchain", toolchain.to_str().unwrap(), "metadata"]);
+        let mut out = Vec::new();
+        let code = print_metadata(&manifest, &args, &edits, &mut out).unwrap();
+        assert_eq!(code, 0);
+        let said: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let level = &said["project"]["options"][0];
+        assert_eq!(level["value"], "low");
+        assert_eq!(level["values"], serde_json::json!(["low", "high"]));
     }
 
     #[test]
