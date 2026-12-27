@@ -390,11 +390,12 @@ export function affectsProjects(relative: string, kind: 'create' | 'change' | 'd
     return false;
   }
   const name = parts[parts.length - 1];
-  if (name === 'project.toml') {
+  // A folder is reported without the files in it. A deleted one cannot be told
+  // from a file, whatever its name; a new one mostly has no dot.
+  if (name === 'project.toml' || kind === 'delete') {
     return true;
   }
-  // A folder is reported without the files in it, and mostly has no dot.
-  return kind !== 'change' && (SOURCE.test(name) || !name.includes('.'));
+  return kind === 'create' && (SOURCE.test(name) || !name.includes('.'));
 }
 
 /** `run` once, `ms` after the last call. */

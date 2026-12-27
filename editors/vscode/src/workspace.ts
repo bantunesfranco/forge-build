@@ -56,11 +56,7 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
     vscode.window.withProgress({ location: { viewId: VIEW } }, () => store.refresh());
   const later = debounce(() => void refresh(), QUIET_MS);
   const onDisk = (kind: 'create' | 'change' | 'delete') => (uri: vscode.Uri) => {
-    if (
-      affectsProjects(vscode.workspace.asRelativePath(uri, false), kind) ||
-      // A deleted folder, whatever its name, takes its manifests along.
-      (kind === 'delete' && store.manifests.some((m) => m.startsWith(uri.fsPath + path.sep)))
-    ) {
+    if (affectsProjects(vscode.workspace.asRelativePath(uri, false), kind)) {
       later();
     }
   };

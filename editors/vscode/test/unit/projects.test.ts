@@ -564,8 +564,15 @@ describe('projects', () => {
         assert.ok(!affectsProjects('build/debug/gen.cpp', kind));
         assert.ok(!affectsProjects('a/node_modules/x.h', kind));
         assert.ok(!affectsProjects('.git/index', kind));
+      }
+      for (const kind of ['create', 'change'] as const) {
         assert.ok(!affectsProjects('notes.md', kind));
         assert.ok(!affectsProjects('Project.toml', kind));
+      }
+      // What is deleted cannot be asked whether it was a folder, which is
+      // reported without the files in it, and may have a dot.
+      for (const gone of ['notes.md', 'tests/v1.0', 'Project.toml']) {
+        assert.ok(affectsProjects(gone, 'delete'), gone);
       }
       for (const kind of ['create', 'delete'] as const) {
         for (const file of ['a.c', 'a.cc', 'a.cpp', 'a.cxx', 'a.h', 'a.hh', 'a.hpp', 'a.hxx']) {
