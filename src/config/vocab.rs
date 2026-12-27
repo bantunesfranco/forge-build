@@ -34,6 +34,13 @@ macro_rules! vocab_enum {
     };
 }
 
+// The axes of a condition, as `when` and `alias` name them.
+vocab_enum!(Axis, "axis", {
+    Os => "os",
+    Compiler => "compiler",
+    Arch => "arch",
+});
+
 vocab_enum!(Os, "os", {
     Windows => "windows",
     Linux => "linux",

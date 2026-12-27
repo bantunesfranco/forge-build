@@ -2,6 +2,7 @@ use std::path::Path;
 
 use super::*;
 use crate::config::flat::parse_located;
+use crate::lsp::completion::complete;
 
 /// The place at the `|` of `marked`, in a short form: the kind, the table, what
 /// is around the word, and the word with its cursor. What every word must hold
@@ -513,6 +514,14 @@ fn examples() -> Vec<(String, String)> {
 fn ask(text: &str, offset: usize) {
     let doc = Document::new(text.to_owned());
     holds(text, offset, &doc.at(offset));
+    let at = doc.range(offset..offset).start;
+    for item in complete(&doc, at) {
+        let Range { start, end } = item.replace;
+        assert_eq!((start.line, end.line), (at.line, at.line), "{item:?}");
+        // There is no position between a `\r` and its `\n`.
+        assert!(start.character <= at.character, "{item:?} {at:?}");
+        assert!(at.character <= end.character, "{item:?} {at:?}");
+    }
     for table in doc.tables() {
         assert!(table.header.end <= text.len());
         for key in doc.keys(&table.path) {
@@ -593,6 +602,7 @@ fn hostile_input_is_read_in_time_and_without_deep_recursion() {
             doc.keys(&[]);
             doc.value(&[], "a");
             doc.value(&[], "x");
+            complete(&doc, doc.range(text.len()..text.len()).start);
             assert!(
                 started.elapsed().as_secs() < 5,
                 "{start:?} {piece:?}: {:?}",

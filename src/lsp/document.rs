@@ -125,6 +125,10 @@ impl Document {
         }
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// The byte offset of a position; past the end is the end.
     pub fn offset(&self, at: Position) -> usize {
         self.lines.offset(&self.text, at)
@@ -162,6 +166,18 @@ impl Document {
     /// The keys written in `table`, flat as forge reads them, in order.
     pub fn keys(&self, table: &[String]) -> Vec<String> {
         self.entries(table).map(|(key, _)| key.clone()).collect()
+    }
+
+    /// The keys of `table` but that of the line at `offset`, which is being
+    /// written.
+    pub fn other_keys(&self, table: &[String], offset: usize) -> Vec<String> {
+        let at = self.statements.partition_point(|s| s.end <= offset);
+        self.statements
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| i != at && self.path(s.table) == table)
+            .filter_map(|(_, s)| Some(s.entry.as_ref()?.0.clone()))
+            .collect()
     }
 
     /// The value of `key` in `table`, if it is written and can be read alone.

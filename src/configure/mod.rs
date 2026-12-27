@@ -50,8 +50,8 @@ const LIST_KEYS: &[&str] = &[
     "args",
 ];
 
-const C_STANDARDS: &[&str] = &["89", "99", "11", "17", "23"];
-const CXX_STANDARDS: &[&str] = &["11", "14", "17", "20", "23"];
+pub(crate) const C_STANDARDS: &[&str] = &["89", "99", "11", "17", "23"];
+pub(crate) const CXX_STANDARDS: &[&str] = &["11", "14", "17", "20", "23"];
 
 const ABI_FLAG_PREFIXES: &[&str] = &[
     "-m",
@@ -87,7 +87,7 @@ fn builtin_profile(name: &str) -> Option<ProfileScalars> {
     }
 }
 
-const BUILTIN_NAMES: &[&str] = &["debug", "release", "relwithdebinfo"];
+pub(crate) const BUILTIN_NAMES: &[&str] = &["debug", "release", "relwithdebinfo"];
 
 /// The profiles `-p` takes: the built-in ones, then those only the manifest
 /// declares, by name.

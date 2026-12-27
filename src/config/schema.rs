@@ -13,7 +13,7 @@ use std::time::Duration;
 use super::flat::Locations;
 use super::key::{Key, KeyRule, parse_key};
 use super::types::{DepKind, parse_duration};
-use super::vocab::{Arch, CompilerCond, Condition, Os, Platform};
+use super::vocab::{Arch, Axis, CompilerCond, Condition, Os, Platform};
 use super::{ConfigError, keep};
 
 // ---------------------------------------------------------------- types
@@ -246,7 +246,7 @@ const DEP_PLAIN: &[&str] = &[
 ];
 
 /// The key names one table kind accepts, grouped by what suffixes they take.
-struct Rules {
+pub(crate) struct Rules {
     /// Lists with visibility and condition.
     vis_lists: &'static [&'static str],
     /// Lists with a condition only.
@@ -258,7 +258,20 @@ struct Rules {
 }
 
 impl Rules {
-    fn rule(&self, name: &str) -> Option<KeyRule> {
+    /// Every key name, the lists first.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.vis_lists,
+            self.cond_lists,
+            self.cond_scalars,
+            self.plain,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+    }
+
+    pub(crate) fn rule(&self, name: &str) -> Option<KeyRule> {
         let has = |set: &[&str]| set.contains(&name);
         if has(self.vis_lists) {
             Some(KeyRule {
@@ -290,49 +303,49 @@ impl Rules {
     }
 }
 
-const WORKSPACE_RULES: Rules = Rules {
+pub(crate) const WORKSPACE_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: TARGET_LISTS_NOVIS,
     cond_scalars: WORKSPACE_SCALARS,
     plain: WORKSPACE_PLAIN,
 };
-const LIB_RULES: Rules = Rules {
+pub(crate) const LIB_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: TARGET_LISTS_NOVIS,
     cond_scalars: TARGET_SCALARS,
     plain: &["root", "kind"],
 };
-const BIN_RULES: Rules = Rules {
+pub(crate) const BIN_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: TARGET_LISTS_NOVIS,
     cond_scalars: BIN_SCALARS,
     plain: &["root"],
 };
-const TEST_RULES: Rules = Rules {
+pub(crate) const TEST_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: TEST_LISTS_NOVIS,
     cond_scalars: TEST_SCALARS,
     plain: &["root"],
 };
-const PROFILE_RULES: Rules = Rules {
+pub(crate) const PROFILE_RULES: Rules = Rules {
     vis_lists: PROFILE_VIS_LISTS,
     cond_lists: &[],
     cond_scalars: PROFILE_SCALARS,
     plain: &[],
 };
-const FEATURE_RULES: Rules = Rules {
+pub(crate) const FEATURE_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: &[],
     cond_scalars: &[],
     plain: &["when"],
 };
-const DEPENDENCY_RULES: Rules = Rules {
+pub(crate) const DEPENDENCY_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: DEP_LISTS,
     cond_scalars: DEP_SCALARS,
     plain: DEP_PLAIN,
 };
-const OPTION_RULES: Rules = Rules {
+pub(crate) const OPTION_RULES: Rules = Rules {
     vis_lists: &[],
     cond_lists: &[],
     cond_scalars: &["default"],
@@ -340,11 +353,23 @@ const OPTION_RULES: Rules = Rules {
 };
 
 /// Keys whose value is legitimately a table.
-const TABLE_VALUED: &[&str] = &["when", "alias", "expose", "requires", "options"];
+pub(crate) const TABLE_VALUED: &[&str] = &["when", "alias", "expose", "requires", "options"];
+
+/// The keys that the tables `requires` and `expose` take.
+pub(crate) const REQUIRES_KEYS: &[&str] = &["tool"];
+pub(crate) const EXPOSE_KEYS: &[&str] = &["target"];
+
+/// What the `type` of an option takes.
+pub(crate) const OPTION_TYPES: &[(&str, OptionType)] = &[
+    ("bool", OptionType::Bool),
+    ("enum", OptionType::Enum),
+    ("string", OptionType::String),
+    ("int", OptionType::Int),
+];
 
 // ---------------------------------------------------------------- parsing
 
-const TOP_LEVEL: &[&str] = &[
+pub(crate) const TOP_LEVEL: &[&str] = &[
     "workspace",
     "option",
     "feature",
@@ -1085,13 +1110,14 @@ fn parse_workspace(v: Option<&toml::Value>, errors: &mut Vec<ConfigError>) -> Wo
             )),
             Some(table) => {
                 for (k, val) in table {
-                    if k != "tool" {
+                    if !REQUIRES_KEYS.contains(&k.as_str()) {
                         errors.push(ConfigError::at_key(
                             origin,
                             "requires",
                             format!("unknown key `{k}` in `requires` (only `tool` is supported)"),
                         ));
-                    } else if let Some(v) = keep(errors, want_string(origin, "requires.tool", val))
+                    } else if let Some(v) =
+                        keep(errors, want_string(origin, &format!("requires.{k}"), val))
                     {
                         requires.insert(k.clone(), v);
                     }
@@ -1132,22 +1158,19 @@ fn parse_option(
                 let Some(text) = keep(errors, want_string(origin, "type", &e.value)) else {
                     continue;
                 };
-                ty = match text.as_str() {
-                    "bool" => Some(OptionType::Bool),
-                    "enum" => Some(OptionType::Enum),
-                    "string" => Some(OptionType::String),
-                    "int" => Some(OptionType::Int),
-                    other => {
-                        errors.push(ConfigError::at_key(
-                            origin,
-                            &e.raw_key,
-                            format!(
-                                "unknown option type `{other}` (expected bool, enum, string or int)"
-                            ),
-                        ));
-                        None
-                    }
-                };
+                ty = OPTION_TYPES
+                    .iter()
+                    .find(|(name, _)| *name == text)
+                    .map(|&(_, ty)| ty);
+                if ty.is_none() {
+                    errors.push(ConfigError::at_key(
+                        origin,
+                        &e.raw_key,
+                        format!(
+                            "unknown option type `{text}` (expected bool, enum, string or int)"
+                        ),
+                    ));
+                }
             }
             "values" => {
                 let Some(list) = keep(errors, want_string_array(origin, "values", &e.value)) else {
@@ -1338,14 +1361,14 @@ fn parse_when(origin: &str, v: &toml::Value, errors: &mut Vec<ConfigError>) -> W
         let bad = |message: String| {
             ConfigError::at_key(origin, "when", format!("`when.{axis}`: {message}"))
         };
-        match axis.as_str() {
-            "os" => when.os = keep(errors, name.parse().map_err(bad)),
-            "compiler" => when.compiler = keep(errors, name.parse().map_err(bad)),
-            "arch" => when.arch = keep(errors, name.parse().map_err(bad)),
-            other => errors.push(ConfigError::at_key(
+        match axis.parse() {
+            Ok(Axis::Os) => when.os = keep(errors, name.parse().map_err(bad)),
+            Ok(Axis::Compiler) => when.compiler = keep(errors, name.parse().map_err(bad)),
+            Ok(Axis::Arch) => when.arch = keep(errors, name.parse().map_err(bad)),
+            Err(_) => errors.push(ConfigError::at_key(
                 origin,
                 "when",
-                format!("unknown `when` axis `{other}` (expected os, compiler or arch)"),
+                format!("unknown `when` axis `{axis}` (expected os, compiler or arch)"),
             )),
         }
     }
@@ -1470,6 +1493,14 @@ fn parse_dependency(
         }),
         _ => Err(settings),
     }
+}
+
+/// Whether a dependency of `kind` that has these keys can still be right.
+pub(crate) fn source_allows(kind: DepKind, git: bool, rev: bool, path: bool) -> bool {
+    let given = |is: bool| is.then(String::new);
+    // Each of `git` and `rev` needs the other, so one stands for both.
+    let git = git || rev;
+    dependency_source("", kind, given(git), given(git), given(path)).is_ok()
 }
 
 /// Where a dependency of `kind` with these keys comes from.
