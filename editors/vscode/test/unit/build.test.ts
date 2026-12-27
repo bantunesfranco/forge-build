@@ -79,11 +79,13 @@ function forge(code = 0, stderr: (string | Buffer)[] = []) {
 function output() {
   const text: string[] = [];
   const problems: Problem[][] = [];
+  const built: ProjectState[] = [];
   const made: BuildOutput = {
+    built: (state) => built.push(state),
     text: (chunk) => text.push(chunk),
     problems: (all) => problems.push([...all]),
   };
-  return { made, text, problems };
+  return { made, text, problems, built };
 }
 
 describe('building', () => {
@@ -105,6 +107,17 @@ describe('building', () => {
     assert.equal(runs[0].opts.env, env);
     assert.equal(runs[0].opts.token, token);
     assert.equal(runs[0].opts.killOnStop, undefined);
+  });
+
+  it('says as what it builds the project', async () => {
+    const shown = output();
+    const { run } = forge();
+    const answers = { profile: 'release' };
+    await buildProject(host(answers).host, MANIFEST, undefined, shown.made, token, run);
+    assert.deepEqual(
+      shown.built.map(({ profile }) => profile),
+      ['release'],
+    );
   });
 
   it('writes the command line before what forge says', async () => {

@@ -755,6 +755,64 @@ describe('build and run', function () {
     }
   });
 
+  it('asks anew about a run that took the place of the one it asked about', async function () {
+    await compiles(this, api);
+    const run = () => vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+    const started: number[] = [];
+    fs.rmSync(file('pid.txt'), { force: true });
+    fs.writeFileSync(file('main.c'), FOREVER);
+    try {
+      await run();
+      started.push(await programStarted());
+      let questions = 0;
+      api.ui.confirm = async () => {
+        if (++questions > 1) {
+          return false;
+        }
+        const [{ task }] = vscode.tasks.taskExecutions;
+        await endTasks(started);
+        await vscode.tasks.executeTask(task);
+        started.push(await programStarted());
+        return true;
+      };
+      await run();
+      assert.equal(questions, 2);
+      assert.deepEqual(started.map(alive), [false, true]);
+    } finally {
+      await endTasks(started);
+    }
+  });
+
+  it('runs a program in the profile that it was built in', async function () {
+    await compiles(this, api);
+    const { profile } = api.store.state(manifest);
+    const args: string[][] = [];
+    const ended = nextRun();
+    const listening = vscode.tasks.onDidStartTask(({ execution: { task } }) => {
+      if (programOf(task) && task.execution instanceof vscode.ProcessExecution) {
+        args.push(task.execution.args);
+      }
+    });
+    const chosen: Promise<void>[] = [];
+    // Another is chosen as soon as forge builds.
+    api.builds.channel.append = (text) => {
+      if (text.startsWith('$ ')) {
+        chosen.push(api.store.setProfile(manifest, 'release'));
+      }
+    };
+    try {
+      await vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+      await ended;
+      assert.equal(chosen.length, 1);
+      assert.equal(api.store.state(manifest).profile, 'release');
+      assert.deepEqual(args, [['-m', manifest, 'run', 'hello']]);
+    } finally {
+      listening.dispose();
+      await Promise.all(chosen);
+      await api.store.setProfile(manifest, profile);
+    }
+  });
+
   it('says why Visual Studio cannot be loaded, and builds nothing', async function () {
     await compiles(this, api);
     const needed =

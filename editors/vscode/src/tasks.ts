@@ -9,7 +9,7 @@ import type { Place, Problem } from './compilerOutput';
 import { forgePath } from './forge';
 import { Operations, Stopper, unlessStopped, type StopToken } from './operations';
 import { LIMIT_MS, ensureGone, stopTask } from './processes';
-import type { ProjectStore } from './projects';
+import type { ProjectState, ProjectStore } from './projects';
 import { programChoices, programToRun, projectName } from './selection';
 import type { Ui } from './sidebar';
 import { plain } from './text';
@@ -168,12 +168,14 @@ export function showTasks(
     manifest: string,
     target: string | undefined,
     token: StopToken,
+    built: (state: ProjectState) => void,
   ): Promise<number> {
     const log = startLog(labelOf(manifest));
     let code = 1;
     let last: string;
     try {
       const output = {
+        built,
         text: log.write,
         problems: (all: readonly Problem[]) => publish(manifest, all),
       };
@@ -199,8 +201,8 @@ export function showTasks(
   interface Around {
     /** `false` builds nothing. */
     before?: (token: StopToken) => Promise<boolean>;
-    /** After a build that succeeded. */
-    after?: (token: StopToken) => Promise<void>;
+    /** After a build that succeeded, with the project as it was built. */
+    after?: (built: ProjectState, token: StopToken) => Promise<void>;
   }
 
   /**
@@ -226,12 +228,13 @@ export function showTasks(
         }
         const of = target === undefined ? '' : `${target} of `;
         const title = plain(`Building ${of}${nameOf(manifest)}`);
+        let built = store.state(manifest);
         const code = await ui.progress(title, (cancel) => {
           cancel.onCancellationRequested(() => stop.cancel());
-          return logged(manifest, target, token);
+          return logged(manifest, target, token, (state) => (built = state));
         });
         if (code === 0) {
-          await after?.(token);
+          await after?.(built, token);
         }
         return code;
       },
@@ -329,20 +332,22 @@ export function showTasks(
     name: string,
     token: StopToken = new Stopper(),
   ): Promise<boolean> {
-    if (!runOf(manifest, name)) {
+    const execution = runOf(manifest, name);
+    if (!execution) {
       return true;
     }
     if (!(await unlessStopped(confirmStop(manifest)(name), token))) {
       return false;
     }
-    // It may have ended while the question was open.
-    const execution = runOf(manifest, name);
-    if (!execution) {
-      return true;
+    const running = () => vscode.tasks.taskExecutions.includes(execution);
+    // It may have ended while the question was open. The answer is not about a
+    // run that took its place.
+    if (!running()) {
+      return stopRun(manifest, name, token);
     }
     const left = await stopTask(
       {
-        running: () => runOf(manifest, name) !== undefined,
+        running,
         started: () => processes.get(execution),
         terminate: () => execution.terminate(),
         onChange: (listener) =>
@@ -374,9 +379,13 @@ export function showTasks(
     }
   }
 
-  /** Runs a built program in a terminal of its own. */
-  async function startProgram(manifest: string, name: string, token: StopToken): Promise<void> {
-    const state = store.state(manifest);
+  /** Runs a program in a terminal of its own, in the profile that was built. */
+  async function startProgram(
+    state: ProjectState,
+    name: string,
+    token: StopToken,
+  ): Promise<void> {
+    const { manifest } = state;
     const env = await host.environment(state.lastGood?.platform.compiler ?? '');
     if (token.isCancellationRequested) {
       return;
@@ -432,7 +441,7 @@ export function showTasks(
         // It may have been started while this waited for the project.
         before: (token) => stopRun(manifest, program, token),
         // Before the project is free, so that the next build sees it running.
-        after: (token) => startProgram(manifest, program, token),
+        after: (built, token) => startProgram(built, program, token),
       });
     } catch (error) {
       const why = report(error);

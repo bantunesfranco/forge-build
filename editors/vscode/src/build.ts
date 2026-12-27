@@ -63,6 +63,8 @@ export function forgeArgs({ manifest, profile }: ProjectState, ...command: strin
 }
 
 export interface BuildOutput {
+  /** The project as it is built, when forge is about to be run. */
+  built(state: ProjectState): void;
   /** The command line, and then what forge prints, as it comes. */
   text(chunk: string): void;
   /** Every problem of this build so far: at its start, none. */
@@ -112,6 +114,7 @@ export async function buildProject(
     return STOPPED;
   }
   const { state, env } = ready;
+  output.built(state);
   const target = name ?? selection(state).target;
   const args = forgeArgs(
     state,
