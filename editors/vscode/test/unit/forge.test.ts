@@ -131,6 +131,33 @@ describe('forge', function () {
       assert.throws(() => findForge(path.join(dir, exe('nothing'))), /no forge at/);
     });
 
+    it('says where to set it, for a path of another kind of system', () => {
+      // A forge on the PATH is not taken instead: the setting would go unnoticed.
+      plant(path.join(dir, 'bin'));
+      process.env.PATH = path.join(dir, 'bin');
+      const windows = /^forge\.path is a Windows path, but this window runs on Linux\. /;
+      const unix = /^forge\.path is a Linux or macOS path, but this window runs on Windows\. /;
+      for (const [platform, setting, start] of [
+        ['linux', 'C:\\tools\\forge.exe', windows],
+        ['linux', 'c:/tools/forge.exe', windows],
+        ['linux', '\\\\server\\share\\forge.exe', windows],
+        ['darwin', 'C:\\tools\\forge.exe', /^forge\.path is a Windows path, but .* on macOS\. /],
+        ['win32', '/usr/local/bin/forge', unix],
+      ] as const) {
+        assert.throws(
+          () => findForge(setting, platform),
+          (error) => {
+            assert.ok(error instanceof ForgeStartError && error.missing);
+            assert.match(error.message, start);
+            assert.match(error.message, /Remote settings/);
+            assert.match(error.message, /"forge".*PATH/);
+            assert.ok(error.message.endsWith(` It is "${setting}".`), error.message);
+            return true;
+          },
+        );
+      }
+    });
+
     it('takes only an .exe on Windows', function () {
       if (process.platform !== 'win32') {
         this.skip();

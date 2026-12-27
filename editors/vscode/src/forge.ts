@@ -80,8 +80,12 @@ export function useForgeSetting(read: () => string | undefined): void {
  * The absolute path of the forge that `setting` means: a path, which must be
  * absolute, or a name (`forge` if empty) to look up on the PATH.
  */
-export function findForge(setting: string | undefined): string {
-  const windows = process.platform === 'win32';
+export function findForge(
+  setting: string | undefined,
+  /** For tests: the system this window runs on. */
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const windows = platform === 'win32';
   const name = setting?.trim() || 'forge';
   // On Windows a path without a drive depends on the current directory too.
   const absolute = (file: string) =>
@@ -89,6 +93,11 @@ export function findForge(setting: string | undefined): string {
   const missing = (why: string) => new ForgeStartError(why, true);
 
   if (/[\\/]/.test(name)) {
+    // A drive or a share where there are none, or a path from the root of
+    // Linux or macOS on Windows.
+    if (windows ? /^\/(?!\/)/.test(name) : /^([a-z]:[\\/]|\\\\)/i.test(name)) {
+      throw missing(ofAnotherSystem(name, platform));
+    }
     if (!absolute(name)) {
       throw missing(`forge.path must be an absolute path or a name on the PATH, not "${name}"`);
     }
@@ -110,6 +119,24 @@ export function findForge(setting: string | undefined): string {
     }
   }
   throw missing(`"${file}" is not on the PATH`);
+}
+
+/**
+ * For a path that no window of this system can use. VS Code can give a remote
+ * window the user settings of the local one; its Remote settings win over them.
+ * The first words are what the sidebar's row has room for.
+ */
+function ofAnotherSystem(name: string, platform: NodeJS.Platform): string {
+  const why =
+    platform === 'win32'
+      ? 'forge.path is a Linux or macOS path, but this window runs on Windows. ' +
+        'Set it to a Windows path or to "forge" (the one on the PATH): in the user ' +
+        'settings, or in a remote window in its Remote settings.'
+      : 'forge.path is a Windows path, but this window runs on ' +
+        `${platform === 'darwin' ? 'macOS' : 'Linux'}. Set it in this window's Remote ` +
+        'settings ("forge" finds the one on the PATH); VS Code can apply user ' +
+        'settings to remote windows too.';
+  return `${why} It is "${name}".`;
 }
 
 function isExecutable(file: string): boolean {
