@@ -1,6 +1,7 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import {
   ForgeStartError,
   findForge,
@@ -74,6 +75,19 @@ const STAYS = `
   process.stdout.write('ready');
   ${STAY};
 `;
+
+/** Resolves once there is no process `pid`; fails after five seconds. */
+async function gone(pid: number): Promise<void> {
+  for (let tries = 0; ; tries++) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    assert.ok(tries < 100, `process ${pid} still runs`);
+    await setTimeout(50);
+  }
+}
 
 describe('forge', function () {
   this.timeout(30_000);
@@ -355,6 +369,58 @@ describe('forge', function () {
       });
       assert.deepEqual(said, [command, 'out']);
       assert.match(command, /"two words"$/);
+    });
+
+    it('kills what forge started, when it has to kill forge', async () => {
+      for (const killOnStop of [false, true]) {
+        const clock = timers();
+        const token = cancellation();
+        const pid = deferred<number>();
+        const done = runForge([], {
+          cwd: dir,
+          // As a compiler is: on Unix in forge's process group. On Windows
+          // Node.js ends a child with its parent, unless that is detached.
+          command: fake(`
+            const child = require('node:child_process').spawn(process.execPath, ['-e', '${STAY}'],
+              { detached: process.platform === 'win32', windowsHide: true, stdio: 'ignore' });
+            process.stdin.resume();
+            process.stdout.write(String(child.pid));
+            ${STAY};
+          `),
+          onStdout: (text) => pid.resolve(Number(text)),
+          token,
+          schedule: clock.schedule,
+          killOnStop,
+        });
+        const grandchild = await pid.promise;
+        try {
+          token.cancel();
+          if (!killOnStop) {
+            clock.fire(10_000);
+          }
+          assert.notEqual((await done).code, 0);
+          await gone(grandchild);
+        } finally {
+          try {
+            process.kill(grandchild, 'SIGKILL');
+          } catch {
+            // It is gone, as it should be.
+          }
+        }
+      }
+    });
+
+    it('starts nothing once everything was stopped', async () => {
+      await stopAllForge();
+      const started: string[] = [];
+      const { code, stdout } = await run([], {
+        command: fake(`process.stdout.write('ran')`),
+        onStart: (command) => started.push(command),
+      });
+      assert.deepEqual([code, stdout, started], [130, '', []]);
+      // As the extension does when it is activated.
+      useForgeSetting(forgeBin);
+      assert.equal((await run([], { command: fake('') })).code, 0);
     });
 
     it('stops everything that runs', async () => {

@@ -1,6 +1,6 @@
 // Finds forge, runs it and stops it. It is never started through a shell, and
-// never taken from the project folder or the current directory.
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+// never looked for in the project folder or the current directory.
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -35,7 +35,8 @@ export interface RunOptions {
   onStderrBytes?: (chunk: Buffer) => void;
   /**
    * Stopping closes forge's stdin, which `--interrupt-on-stdin-close` takes as
-   * Ctrl-C (the caller passes it), and kills forge if it then does not end.
+   * Ctrl-C (the caller passes it), and kills forge, with what it started, if it
+   * then does not end.
    */
   token?: StopToken;
   /** For a command without that flag: stopping kills it at once. */
@@ -71,11 +72,14 @@ const DRAIN_MS = 2_000;
 
 let readSetting: () => string | undefined = () => undefined;
 let found: { setting: string | undefined; file: string } | undefined;
+/** Everything was stopped: nothing may start any more. */
+let shutDown = false;
 
-/** Where the `forge.path` setting is read from. */
+/** Where the `forge.path` setting is read from; the extension starts with it. */
 export function useForgeSetting(read: () => string | undefined): void {
   readSetting = read;
   found = undefined;
+  shutDown = false;
 }
 
 /**
@@ -164,8 +168,12 @@ export function forgePath(): string {
 
 const running = new Set<{ stop(): void; ended: Promise<void> }>();
 
-/** Stops everything that runs, and waits until it has ended. */
+/**
+ * Stops everything that runs, and waits until it has ended. What is run after
+ * this ends at once, as if it was stopped.
+ */
 export async function stopAllForge(): Promise<void> {
+  shutDown = true;
   const all = [...running];
   all.forEach((one) => one.stop());
   await Promise.all(all.map((one) => one.ended));
@@ -191,6 +199,42 @@ function listen(
 }
 
 /**
+ * Kills forge and what it started: a compiler that went on would write into the
+ * build folder while the next build does. Resolves once it is done.
+ */
+function killTree(child: ChildProcess): Promise<void> {
+  const { pid } = child;
+  // Once it has ended, its id may be another's.
+  if (pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+  if (process.platform !== 'win32') {
+    try {
+      // The group that forge leads, which its compilers are in.
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      child.kill('SIGKILL');
+    }
+    return Promise.resolve();
+  }
+  // Windows ends one process at a time; taskkill follows the tree.
+  const root = process.env.SystemRoot ?? 'C:\\Windows';
+  const taskkill = path.join(root, 'System32', 'taskkill.exe');
+  return new Promise((done) => {
+    const end = (failed: boolean) => {
+      if (failed) {
+        child.kill('SIGKILL');
+      }
+      done();
+    };
+    const args = ['/pid', String(pid), '/t', '/f'];
+    spawn(taskkill, args, { stdio: 'ignore', windowsHide: true })
+      .on('error', () => end(true))
+      .on('exit', (code) => end(code !== 0));
+  });
+}
+
+/**
  * Runs forge with `args`. Its stdin stays open until it ends or is stopped.
  * Any exit code is a result; it rejects with a `ForgeStartError` when forge
  * cannot be started.
@@ -201,7 +245,7 @@ export function runForge(args: string[], opts: RunOptions): Promise<RunResult> {
     const command = [file, ...rest]
       .map((arg) => (/^[^\s"]+$/.test(arg) ? arg : `"${arg}"`))
       .join(' ');
-    if (opts.token?.isCancellationRequested) {
+    if (shutDown || opts.token?.isCancellationRequested) {
       // As forge ends when it is interrupted.
       resolve({ code: 130, command });
       return;
@@ -218,7 +262,13 @@ export function runForge(args: string[], opts: RunOptions): Promise<RunResult> {
     opts.onStart?.(command);
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(file, rest, { cwd: opts.cwd, env: opts.env, windowsHide: true });
+      child = spawn(file, rest, {
+        cwd: opts.cwd,
+        env: opts.env,
+        windowsHide: true,
+        // On Unix a process group of its own, to kill it with its compilers.
+        detached: process.platform !== 'win32',
+      });
     } catch (error) {
       reject(cannotStart(error as NodeJS.ErrnoException));
       return;
@@ -228,7 +278,10 @@ export function runForge(args: string[], opts: RunOptions): Promise<RunResult> {
     let cancelKill: (() => void) | undefined;
     let cancelDrain: (() => void) | undefined;
     let stopped = false;
-    const kill = () => child.kill('SIGKILL');
+    let killed = Promise.resolve();
+    const kill = () => {
+      killed = killTree(child);
+    };
     const stop = () => {
       if (stopped) {
         return;
@@ -273,8 +326,11 @@ export function runForge(args: string[], opts: RunOptions): Promise<RunResult> {
       }, DRAIN_MS);
     });
     child.on('close', (code, signal) => {
-      forget();
-      resolve({ code: code ?? 128 + (signal ? os.constants.signals[signal] : 0), command });
+      // Not before what was killed with it has been.
+      void killed.then(() => {
+        forget();
+        resolve({ code: code ?? 128 + (signal ? os.constants.signals[signal] : 0), command });
+      });
     });
   });
 }
