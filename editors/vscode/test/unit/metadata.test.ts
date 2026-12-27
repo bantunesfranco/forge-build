@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runForge, useForgeSetting, type RunForge } from '../../src/forge';
 import { MetadataError, parseMetadata, readMetadata } from '../../src/metadata';
+import { ProjectStore } from '../../src/projects';
 import { forgeBin, remove, tempDir } from './support';
 
 const GOOD = `[workspace]
@@ -131,6 +132,78 @@ describe('metadata', function () {
       assert.equal(silent.kind, 'old');
       const crashed = await problem(answers(101, ''));
       assert.match(crashed.message, /101/);
+    });
+  });
+
+  // What the store concludes from forge's answers holds for the real one.
+  describe('with a real forge', () => {
+    const OPTIONS = `
+[option.text]
+type = "string"
+default = "x"
+
+[option.n]
+type = "int"
+default = 1
+`;
+
+    /** A store with the manifest of this test, and the profile chosen. */
+    async function store(profile?: string) {
+      const saved = new Map<string, unknown>([
+        ['forge.profiles', profile === undefined ? {} : { [manifest]: profile }],
+      ]);
+      const made = new ProjectStore({
+        find: () => Promise.resolve([manifest]),
+        exists: () => true,
+        trusted: () => true,
+        load: (file, chosen, option) => readMetadata(file, { profile: chosen, option }),
+        memento: {
+          get: <T>(key: string) => saved.get(key) as T | undefined,
+          update: (key, value) => Promise.resolve(void saved.set(key, value)),
+        },
+        report: () => {},
+      });
+      await made.refresh();
+      return made;
+    }
+
+    const values = (of: ProjectStore) =>
+      of.lastGood?.options.map(({ name, value, source }) => [name, value, source]);
+
+    beforeEach(() => fs.appendFileSync(manifest, OPTIONS));
+
+    it('saves an option value, the empty one too', async () => {
+      const s = await store();
+      for (const value of ['a b"c=d', '']) {
+        assert.equal(await s.setOption(manifest, { name: 'text', value }), undefined);
+        assert.deepEqual(values(s)?.[0], ['text', value, 'cli']);
+        await s.load(manifest);
+        assert.deepEqual(values(s)?.[0], ['text', value, 'cache']);
+      }
+    });
+
+    it('keeps everything when forge refuses a value', async () => {
+      const s = await store();
+      const before = s.state(manifest);
+      const refusal = await s.setOption(manifest, { name: 'n', value: '99999999999999999999' });
+      assert.match(refusal ?? '', /must be an integer/);
+      assert.deepEqual(s.state(manifest), before);
+      await s.load(manifest);
+      assert.deepEqual(values(s)?.[1], ['n', '1', 'default']);
+    });
+
+    it('forgets a chosen profile that the manifest does not declare', async () => {
+      const s = await store('gone');
+      assert.equal(s.current?.profile, undefined);
+      assert.equal(s.lastGood?.profile, 'debug');
+      assert.deepEqual(s.current?.diagnostics, []);
+    });
+
+    it('keeps a chosen profile while the manifest is broken', async () => {
+      fs.appendFileSync(manifest, '[nope]\n');
+      const s = await store('release');
+      assert.equal(s.current?.profile, 'release');
+      assert.equal(s.current?.diagnostics[0].severity, 'error');
     });
   });
 });

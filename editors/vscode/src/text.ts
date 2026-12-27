@@ -1,0 +1,17 @@
+// Text from a manifest is shown as it is written. Tree labels, string tooltips
+// and placeholders do that by themselves; the status bar, quick pick entries,
+// input box prompts and notifications do not.
+
+/** A zero-width space. */
+const BREAK = '\u200B';
+
+/** `text` with nothing that VS Code would draw as an icon or make a link of. */
+export function plain(text: string): string {
+  // `$(name)` is an icon, `[label](command:x)` a link in a notification.
+  return text.replace(/\$\(/g, `$${BREAK}(`).replace(/\]\(/g, `]${BREAK}(`);
+}
+
+/** For a label, which is one line. */
+export function oneLine(text: string): string {
+  return text.replace(/\s*[\r\n]+\s*/g, ' ');
+}

@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { Diagnostic, LoadResult, Project } from '../../src/metadata';
+import { ProjectStore, type Host } from '../../src/projects';
 
 // This runs from out/unit/ (and, for the VS Code tests, out/vscode/).
 export const root = path.resolve(__dirname, '..', '..');
@@ -41,4 +43,62 @@ export function deferred<T = void>(): Deferred<T> {
     resolve = done;
   });
   return { promise, resolve };
+}
+
+export const project = (name: string, more: Partial<Project> = {}): Project => ({
+  name,
+  version: '0.1.0',
+  profile: 'debug',
+  profiles: ['debug', 'release', 'relwithdebinfo'],
+  platform: { os: 'linux', arch: 'x86_64', compiler: 'gcc' },
+  options: [],
+  targets: [],
+  tests: [],
+  ...more,
+});
+
+export function loaded(
+  answered: Project | null,
+  diagnostics: Diagnostic[] = [],
+): LoadResult {
+  return {
+    metadata: {
+      format: 1,
+      forge: '0.5.0',
+      manifest: '',
+      root: '',
+      project: answered,
+      diagnostics,
+    },
+  };
+}
+
+export const error = (message: string, line: number | null = null): Diagnostic => ({
+  severity: 'error',
+  message,
+  file: null,
+  line,
+});
+
+/**
+ * A store whose forge answers at once, with what `answers` says now for each
+ * manifest.
+ */
+export async function storeOf(answers: Record<string, LoadResult>) {
+  const saved = new Map<string, unknown>();
+  const workspace = { trusted: true };
+  const host: Host = {
+    find: () => Promise.resolve(Object.keys(answers)),
+    exists: (manifest) => manifest in answers,
+    load: (manifest) => Promise.resolve(answers[manifest]),
+    trusted: () => workspace.trusted,
+    memento: {
+      get: <T>(key: string) => saved.get(key) as T | undefined,
+      update: (key, value) => Promise.resolve(void saved.set(key, value)),
+    },
+    report: () => {},
+  };
+  const store = new ProjectStore(host);
+  await store.refresh();
+  return { store, host, workspace };
 }

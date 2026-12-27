@@ -111,16 +111,36 @@ export function parseMetadata(text: string): Metadata {
   return value as unknown as Metadata;
 }
 
-/** Asks forge about the manifest at `manifest`, in `profile` if one is chosen. */
+/** A value for an option, as `--opt NAME=VALUE` takes it. */
+export interface OptionSetting {
+  name: string;
+  value: string;
+}
+
+/**
+ * Asks forge about the manifest at `manifest`, in `profile` if one is chosen.
+ * With `option`, forge saves that value first, or answers why it cannot.
+ */
 export async function readMetadata(
   manifest: string,
-  { profile, run = runForge }: { profile?: string; run?: RunForge } = {},
+  {
+    profile,
+    option,
+    run = runForge,
+  }: { profile?: string; option?: OptionSetting; run?: RunForge } = {},
 ): Promise<LoadResult> {
   let stdout = '';
   let stderr = '';
   let result;
   try {
-    result = await run(['-m', manifest, ...(profile ? ['-p', profile] : []), 'metadata'], {
+    const args = [
+      '-m',
+      manifest,
+      ...(profile ? ['-p', profile] : []),
+      ...(option ? ['--opt', `${option.name}=${option.value}`] : []),
+      'metadata',
+    ];
+    result = await run(args, {
       cwd: path.dirname(manifest),
       killOnStop: true,
       onStdout: (text) => (stdout += text),

@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
-import type { LoadResult, Metadata, Project } from '../../src/metadata';
+import type { LoadResult, Metadata, OptionSetting, Project } from '../../src/metadata';
 import {
   ProjectStore,
   affectsProjects,
@@ -10,19 +10,19 @@ import {
 } from '../../src/projects';
 import { deferred, type Deferred } from './support';
 
-const project = (name: string): Project => ({
+const project = (name: string, profiles = ['debug']): Project => ({
   name,
   version: '0.1.0',
   profile: 'debug',
-  profiles: ['debug'],
+  profiles,
   platform: { os: 'linux', arch: 'x86_64', compiler: 'gcc' },
   options: [],
   targets: [],
   tests: [],
 });
 
-function answer(name: string | null, message?: string): LoadResult {
-  const metadata: Metadata = {
+function metadataOf(name: string | null, message?: string): Metadata {
+  return {
     format: 1,
     forge: '0.5.0',
     manifest: '',
@@ -30,12 +30,16 @@ function answer(name: string | null, message?: string): LoadResult {
     project: name === null ? null : project(name),
     diagnostics: message ? [{ severity: 'error', message, file: null, line: null }] : [],
   };
-  return { metadata };
 }
+
+const answer = (name: string | null, message?: string): LoadResult => ({
+  metadata: metadataOf(name, message),
+});
 
 interface Run extends Deferred<LoadResult> {
   manifest: string;
   profile: string | undefined;
+  option: OptionSetting | undefined;
 }
 
 /** A host whose runs of forge end when a test says so. */
@@ -47,8 +51,8 @@ function fixture(...found: string[]) {
   const host: Host = {
     find: () => Promise.resolve([...workspace.found]),
     exists: (manifest) => !workspace.gone.has(manifest),
-    load: (manifest, profile) => {
-      const run = { ...deferred<LoadResult>(), manifest, profile };
+    load: (manifest, profile, option) => {
+      const run = { ...deferred<LoadResult>(), manifest, profile, option };
       runs.push(run);
       return run.promise;
     },
@@ -279,6 +283,188 @@ describe('projects', () => {
       await f.store.load('/a');
       assert.equal(f.runs.length, 1);
       assert.deepEqual(f.reported, []);
+    });
+  });
+
+  describe('the chosen target', () => {
+    it('is remembered for each project', async () => {
+      const f = await loaded('/a', '/b');
+      let changes = 0;
+      f.store.onDidChange(() => changes++);
+      await f.store.setTarget('/a', 'core');
+      assert.equal(changes, 1);
+      assert.equal(f.store.state('/a').target, 'core');
+      assert.equal(f.store.state('/b').target, undefined);
+      assert.equal(new ProjectStore(f.host).state('/a').target, 'core');
+      await f.store.setTarget('/a', null);
+      assert.equal(f.store.state('/a').target, undefined);
+      // It is not passed to `metadata`, so nothing is asked.
+      assert.deepEqual(f.started(), []);
+    });
+  });
+
+  describe('a profile that the manifest no longer declares', () => {
+    /** A store that has chosen `gone` and is asking forge with it. */
+    async function chosen() {
+      const f = await loaded('/a');
+      const done = f.store.setProfile('/a', 'gone');
+      await settle();
+      return { ...f, done };
+    }
+
+    it('is forgotten, once forge answers without it', async () => {
+      const f = await chosen();
+      f.runs[0].resolve(answer(null, 'unknown profile'));
+      await settle();
+      assert.equal(f.runs[1].profile, undefined);
+      f.runs[1].resolve(answer('second'));
+      await f.done;
+      assert.equal(f.store.state('/a').profile, undefined);
+      assert.equal(f.store.lastGood?.name, 'second');
+      assert.deepEqual(f.store.current?.diagnostics, []);
+      assert.deepEqual(f.reported, [['/a', []]]);
+    });
+
+    it('is kept while the manifest is broken, which shows the first answer', async () => {
+      for (const second of [
+        answer(null, 'other'),
+        { problem: { kind: 'missing', message: 'no forge' } } satisfies LoadResult,
+        // Declared after all: it is that profile which is broken.
+        { metadata: { ...metadataOf('second'), project: project('second', ['debug', 'gone']) } },
+      ]) {
+        const f = await chosen();
+        f.runs[0].resolve(answer(null, 'bad'));
+        await settle();
+        f.runs[1].resolve(second);
+        await f.done;
+        assert.equal(f.store.state('/a').profile, 'gone');
+        assert.equal(f.store.lastGood?.name, 'first');
+        assert.deepEqual(f.reported, [['/a', ['bad']]]);
+      }
+    });
+
+    it('does not undo a profile chosen while forge was asked again', async () => {
+      const f = await chosen();
+      f.runs[0].resolve(answer(null, 'unknown profile'));
+      await settle();
+      const newer = f.store.setProfile('/a', 'release');
+      await settle();
+      f.runs[1].resolve(answer('second'));
+      await settle();
+      assert.equal(f.store.state('/a').profile, 'release');
+      assert.equal(f.runs[2].profile, 'release');
+      f.runs[2].resolve(answer('third'));
+      await Promise.all([f.done, newer]);
+      assert.equal(f.store.lastGood?.name, 'third');
+    });
+
+    it('nor one that is stored and not yet loaded with', async () => {
+      const f = await chosen();
+      f.runs[0].resolve(answer(null, 'unknown profile'));
+      await settle();
+      // VS Code has a new value before it has stored it, and loads only then.
+      const stored = deferred();
+      const update = f.host.memento.update.bind(f.host.memento);
+      f.host.memento.update = (key, value) => update(key, value).then(() => stored.promise);
+      void f.store.setProfile('/a', 'release');
+      f.runs[1].resolve(answer('second'));
+      await settle();
+      assert.equal(f.store.state('/a').profile, 'release');
+      stored.resolve();
+      await settle();
+      assert.equal(f.runs[2].profile, 'release');
+    });
+
+    it('asks only once when no profile is chosen', async () => {
+      const f = await loaded('/a');
+      const done = f.store.load('/a');
+      await settle();
+      f.runs[0].resolve(answer(null, 'bad'));
+      await done;
+      assert.equal(f.runs.length, 1);
+    });
+  });
+
+  describe('setting an option', () => {
+    const setting = { name: 'n', value: '2' };
+
+    it('asks forge with the option and profile, and takes what it answers', async () => {
+      const f = await loaded('/a');
+      void f.store.setProfile('/a', 'release');
+      await settle();
+      f.runs[0].resolve(answer('first'));
+      await settle();
+      let changes = 0;
+      f.store.onDidChange(() => changes++);
+      const done = f.store.setOption('/a', setting);
+      await settle();
+      assert.equal(f.runs[1].profile, 'release');
+      assert.deepEqual(f.runs[1].option, setting);
+      f.runs[1].resolve(answer('set'));
+      assert.equal(await done, undefined);
+      assert.equal(f.store.lastGood?.name, 'set');
+      assert.equal(changes, 1);
+    });
+
+    it('says why forge refuses, and keeps the state as it was', async () => {
+      for (const [result, message] of [
+        [answer(null, 'not a whole number'), 'not a whole number'],
+        [{ problem: { kind: 'missing', message: 'no forge' } } satisfies LoadResult, 'no forge'],
+      ] as const) {
+        const f = await loaded('/a');
+        const before = f.store.state('/a');
+        let changes = 0;
+        f.store.onDidChange(() => changes++);
+        const done = f.store.setOption('/a', setting);
+        await settle();
+        f.runs[0].resolve(result);
+        assert.equal(await done, message);
+        assert.deepEqual(f.store.state('/a'), before);
+        assert.deepEqual(f.reported, []);
+        assert.equal(changes, 0);
+      }
+    });
+
+    it('takes its turn between the loads of a manifest', async () => {
+      const f = await loaded('/a');
+      void f.store.load('/a');
+      await settle();
+      const set = f.store.setOption('/a', setting);
+      await settle();
+      assert.equal(f.runs.length, 1);
+      f.runs[0].resolve(answer('loaded'));
+      await settle();
+      assert.equal(f.runs.length, 2);
+      assert.deepEqual(f.runs[1].option, setting);
+
+      const after = f.store.load('/a');
+      await settle();
+      assert.equal(f.runs.length, 2);
+      f.runs[1].resolve(answer('set'));
+      await set;
+      await settle();
+      assert.equal(f.runs[2].option, undefined);
+      f.runs[2].resolve(answer('newest'));
+      await after;
+      assert.equal(f.store.lastGood?.name, 'newest');
+    });
+
+    it('does not lose its turn to a load that throws', async () => {
+      const f = await loaded('/a');
+      const load = f.host.load.bind(f.host);
+      f.host.load = () => Promise.reject(new Error('boom'));
+      assert.equal(await f.store.setOption('/a', setting), 'boom');
+      f.host.load = load;
+      void f.store.load('/a');
+      await settle();
+      assert.equal(f.runs.length, 1);
+    });
+
+    it('starts nothing in an untrusted workspace', async () => {
+      const f = await loaded('/a');
+      f.workspace.trusted = false;
+      assert.equal(await f.store.setOption('/a', setting), undefined);
+      assert.deepEqual(f.started(), []);
     });
   });
 

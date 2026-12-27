@@ -1,7 +1,7 @@
 {
   "name": "forge-build",
   "displayName": "Forge",
-  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml and forge's errors in it.",
+  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml, forge's errors in it, and a sidebar for the project's profile, targets and options.",
   "version": "0.1.0",
   "publisher": "bantunesfranco",
   "private": true,
@@ -29,6 +29,102 @@
     }
   },
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "forge",
+          "title": "Forge",
+          "icon": "media/forge.svg"
+        }
+      ]
+    },
+    "views": {
+      "forge": [
+        {
+          "id": "forge.sidebar",
+          "name": "Forge"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "forge.sidebar",
+        "contents": "A forge project needs a project.toml, and this workspace has none.\nTo start one, run forge init in a terminal.\n[Refresh](command:forge.refresh)",
+        "when": "isWorkspaceTrusted && forge.noProject"
+      },
+      {
+        "view": "forge.sidebar",
+        "contents": "Forge runs only in trusted workspaces, because it runs compilers and CMake.\n[Manage Workspace Trust](command:workbench.trust.manage)",
+        "when": "!isWorkspaceTrusted"
+      }
+    ],
+    "commands": [
+      {
+        "command": "forge.refresh",
+        "title": "Refresh",
+        "category": "Forge",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "forge.selectProfile",
+        "title": "Select Profile",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.selectTarget",
+        "title": "Select Target",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.selectProject",
+        "title": "Select Project",
+        "category": "Forge"
+      },
+      {
+        "command": "forge.editOption",
+        "title": "Edit Option",
+        "category": "Forge",
+        "icon": "$(edit)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "forge.refresh",
+          "when": "isWorkspaceTrusted"
+        },
+        {
+          "command": "forge.selectProfile",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.selectTarget",
+          "when": "forge.canSelect"
+        },
+        {
+          "command": "forge.selectProject",
+          "when": "forge.severalProjects"
+        },
+        {
+          "command": "forge.editOption",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "forge.refresh",
+          "when": "view == forge.sidebar && isWorkspaceTrusted",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "forge.editOption",
+          "when": "view == forge.sidebar && viewItem == option",
+          "group": "inline"
+        }
+      ]
+    },
     "configuration": {
       "title": "Forge",
       "properties": {

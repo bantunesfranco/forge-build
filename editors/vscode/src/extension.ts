@@ -3,18 +3,29 @@
 import type * as vscode from 'vscode';
 import { stopAllForge } from './forge';
 import type { ProjectStore } from './projects';
+import { showSidebar, windowUi, type Ui } from './sidebar';
+import { showStatusBar, type StatusBar } from './statusBar';
+import type { Node } from './tree';
 import { watchProjects } from './workspace';
 
 /** What `activate` returns, for the tests. */
 export interface Api {
   store: ProjectStore;
+  sidebar: vscode.TreeDataProvider<Node>;
+  statusBar: StatusBar;
+  /** What the commands ask the user; a test may replace its methods. */
+  ui: Ui;
 }
 
 let projects: ProjectStore | undefined;
 
 export function activate(context: vscode.ExtensionContext): Api {
-  projects = watchProjects(context);
-  return { store: projects };
+  const { store, refresh, output } = watchProjects(context);
+  projects = store;
+  const ui = windowUi();
+  const sidebar = showSidebar(context, { store, refresh, output, ui });
+  const statusBar = showStatusBar(context, store);
+  return { store, sidebar, statusBar, ui };
 }
 
 export function deactivate(): Promise<void> {

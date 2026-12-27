@@ -2,13 +2,15 @@
 // what forge last said about each. It runs forge through its host, and needs
 // nothing of VS Code itself.
 import { timeout, type Schedule } from './forge';
-import type { Diagnostic, LoadResult, Problem, Project } from './metadata';
+import type { Diagnostic, LoadResult, OptionSetting, Problem, Project } from './metadata';
 
 export interface ProjectState {
   /** The path VS Code gave, which is what `-m` gets. */
   readonly manifest: string;
   /** Passed as `-p`; without one, forge's default. */
   readonly profile: string | undefined;
+  /** The chosen library or program, which may be gone; without one, all. */
+  readonly target: string | undefined;
   /** What forge last made of the manifest; stays while it is broken. */
   readonly lastGood: Project | undefined;
   readonly diagnostics: readonly Diagnostic[];
@@ -19,7 +21,12 @@ export interface Host {
   /** The manifests of the workspace. */
   find(): PromiseLike<string[]>;
   exists(manifest: string): boolean;
-  load(manifest: string, profile: string | undefined): Promise<LoadResult>;
+  /** With `option`, forge saves that value if it accepts it. */
+  load(
+    manifest: string,
+    profile: string | undefined,
+    option?: OptionSetting,
+  ): Promise<LoadResult>;
   /** Forge runs compilers, so in an untrusted workspace it is not started. */
   trusted(): boolean;
   /** `ExtensionContext.workspaceState`. */
@@ -31,10 +38,11 @@ export interface Host {
   report(manifest: string, diagnostics: readonly Diagnostic[]): void;
 }
 
-type Loaded = Omit<ProjectState, 'manifest' | 'profile'>;
+type Loaded = Omit<ProjectState, 'manifest' | 'profile' | 'target'>;
 
 const CHOSEN = 'forge.project';
 const PROFILES = 'forge.profiles';
+const TARGETS = 'forge.targets';
 
 /**
  * Runs `task` one at a time. Calls during a run share one more run after it;
@@ -68,6 +76,9 @@ export class ProjectStore {
   private readonly loaded = new Map<string, Loaded>();
   private readonly runs = new Map<string, () => Promise<void>>();
   private readonly listeners = new Set<() => void>();
+  /** The end of each manifest's line of runs. */
+  private readonly turns = new Map<string, Promise<unknown>>();
+  private hasSearched = false;
   private loading: Promise<unknown> = Promise.resolve();
   private disposed = false;
 
@@ -76,6 +87,15 @@ export class ProjectStore {
   /** The manifests of the workspace, by path. */
   get manifests(): readonly string[] {
     return this.found;
+  }
+
+  /** Whether the first search has ended, so that no manifests means none. */
+  get searched(): boolean {
+    return this.hasSearched;
+  }
+
+  get trusted(): boolean {
+    return this.host.trusted();
   }
 
   /** The chosen project, else the first. */
@@ -91,11 +111,13 @@ export class ProjectStore {
   }
 
   state(manifest: string): ProjectState {
-    const profile = this.host.memento.get<Record<string, string>>(PROFILES)?.[manifest];
+    const profile = this.chosen(PROFILES, manifest);
+    const target = this.chosen(TARGETS, manifest);
     const loaded = this.loaded.get(manifest);
     return {
       manifest,
       profile,
+      target,
       lastGood: loaded?.lastGood,
       diagnostics: loaded?.diagnostics ?? [],
       problem: loaded?.problem,
@@ -121,6 +143,7 @@ export class ProjectStore {
       return;
     }
     this.found = [...new Set(found)].sort();
+    this.hasSearched = true;
     for (const manifest of [...this.loaded.keys()]) {
       if (!this.host.exists(manifest)) {
         this.loaded.delete(manifest);
@@ -139,15 +162,74 @@ export class ProjectStore {
     if (this.disposed) {
       return Promise.resolve();
     }
-    if (!this.loaded.has(manifest)) {
-      this.loaded.set(manifest, { lastGood: undefined, diagnostics: [], problem: undefined });
-    }
+    this.entry(manifest);
     let run = this.runs.get(manifest);
     if (!run) {
-      run = coalesce((outdated) => this.loadOnce(manifest, outdated));
+      run = coalesce((outdated) =>
+        this.inTurn(manifest, () => this.loadOnce(manifest, outdated)),
+      );
       this.runs.set(manifest, run);
     }
     return run();
+  }
+
+  /**
+   * Has forge save an option value. If it refuses, or cannot be asked, nothing
+   * changes and the result says why.
+   */
+  setOption(manifest: string, option: OptionSetting): Promise<string | undefined> {
+    return this.inTurn(manifest, async () => {
+      if (this.disposed || !this.host.trusted()) {
+        return undefined;
+      }
+      const entry = this.entry(manifest);
+      const result = await this.ask(manifest, this.state(manifest).profile, option);
+      if (this.disposed || this.loaded.get(manifest) !== entry) {
+        return undefined;
+      }
+      if ('problem' in result) {
+        return result.problem.message;
+      }
+      const { project, diagnostics } = result.metadata;
+      if (!project) {
+        const error = diagnostics.find(({ severity }) => severity === 'error');
+        return error?.message ?? 'forge did not take the value';
+      }
+      this.apply(manifest, entry, result);
+      return undefined;
+    });
+  }
+
+  private entry(manifest: string): Loaded {
+    let entry = this.loaded.get(manifest);
+    if (!entry) {
+      entry = { lastGood: undefined, diagnostics: [], problem: undefined };
+      this.loaded.set(manifest, entry);
+    }
+    return entry;
+  }
+
+  /** Runs `task` after what was asked for `manifest` before. */
+  private inTurn<T>(manifest: string, task: () => Promise<T>): Promise<T> {
+    const turn = (this.turns.get(manifest) ?? Promise.resolve()).then(task);
+    this.turns.set(
+      manifest,
+      turn.catch(() => {}),
+    );
+    return turn;
+  }
+
+  private async ask(
+    manifest: string,
+    profile: string | undefined,
+    option?: OptionSetting,
+  ): Promise<LoadResult> {
+    try {
+      return await this.host.load(manifest, profile, option);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { problem: { kind: 'failed', message } };
+    }
   }
 
   private async loadOnce(manifest: string, outdated: () => boolean): Promise<void> {
@@ -155,17 +237,30 @@ export class ProjectStore {
     if (!entry || this.disposed || !this.host.trusted()) {
       return;
     }
-    let result: LoadResult;
-    try {
-      result = await this.host.load(manifest, this.state(manifest).profile);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      result = { problem: { kind: 'failed', message } };
-    }
     // Deleted meanwhile, or about to be asked again.
-    if (outdated() || this.disposed || this.loaded.get(manifest) !== entry) {
+    const unwanted = () => outdated() || this.disposed || this.loaded.get(manifest) !== entry;
+    const { profile } = this.state(manifest);
+    let result = await this.ask(manifest, profile);
+    if (unwanted()) {
       return;
     }
+    // The chosen profile may be one that the manifest no longer declares, which
+    // is for forge to say: without it, the project loads and does not list it.
+    if (profile !== undefined && 'metadata' in result && !result.metadata.project) {
+      const without = await this.ask(manifest, undefined);
+      if (unwanted() || this.state(manifest).profile !== profile) {
+        return;
+      }
+      const project = 'metadata' in without ? without.metadata.project : null;
+      if (project && !project.profiles.includes(profile)) {
+        await this.choose(PROFILES, manifest, undefined);
+        result = without;
+      }
+    }
+    this.apply(manifest, entry, result);
+  }
+
+  private apply(manifest: string, entry: Loaded, result: LoadResult): void {
     const answered = 'metadata' in result ? result.metadata : undefined;
     Object.assign(entry, {
       lastGood: answered?.project ?? entry.lastGood,
@@ -188,15 +283,29 @@ export class ProjectStore {
 
   /** `undefined` goes back to forge's default. */
   async setProfile(manifest: string, profile: string | undefined): Promise<void> {
-    const profiles = { ...this.host.memento.get<Record<string, string>>(PROFILES) };
-    if (profile === undefined) {
-      delete profiles[manifest];
-    } else {
-      profiles[manifest] = profile;
-    }
-    await this.host.memento.update(PROFILES, profiles);
+    await this.choose(PROFILES, manifest, profile);
     this.changed();
     await this.load(manifest);
+  }
+
+  /** `null` is all of them. */
+  async setTarget(manifest: string, target: string | null): Promise<void> {
+    await this.choose(TARGETS, manifest, target ?? undefined);
+    this.changed();
+  }
+
+  private chosen(key: string, manifest: string): string | undefined {
+    return this.host.memento.get<Record<string, string>>(key)?.[manifest];
+  }
+
+  private async choose(key: string, manifest: string, value: string | undefined): Promise<void> {
+    const all = { ...this.host.memento.get<Record<string, string>>(key) };
+    if (value === undefined) {
+      delete all[manifest];
+    } else {
+      all[manifest] = value;
+    }
+    await this.host.memento.update(key, all);
   }
 
   dispose(): void {

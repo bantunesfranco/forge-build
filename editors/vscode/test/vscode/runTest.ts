@@ -7,17 +7,54 @@ import { forgeBin, remove, root, tempDir } from '../unit/support';
 
 const BROKEN = '[workspace]\nname = 1\n';
 
+/** An option of each type, with what a picker would read as icons and links. */
+const OPTIONS = `[workspace]
+name = "options"
+version = "0.1.0"
+c = "17"
+
+[profile.tiny]
+opt = "size"
+
+[option.flag]
+type = "bool"
+default = false
+
+[option.mode]
+type = "enum"
+values = ["$(zap)", "plain"]
+default = "plain"
+doc = "Say $(bug) [here](command:x)"
+
+[option.text]
+type = "string"
+default = "x"
+doc = "Say $(bug) [here](command:x)"
+
+[option.count]
+type = "int"
+default = 1
+
+[bin.tool]
+sources = ["main.c"]
+`;
+
 function write(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text);
 }
 
-/** A copy of examples/, which the tests may change, and manifests to pass over. */
+/**
+ * A copy of examples/, which the tests may change, a project of their own, and
+ * manifests to pass over.
+ */
 function examples(dir: string): void {
   fs.cpSync(path.join(root, '..', '..', 'examples'), dir, {
     recursive: true,
     filter: (source) => path.basename(source) !== 'build',
   });
+  write(path.join(dir, 'options', 'project.toml'), OPTIONS);
+  write(path.join(dir, 'options', 'main.c'), 'int main(void) { return 0; }\n');
   write(path.join(dir, 'c-library', 'build', 'project.toml'), BROKEN);
   write(path.join(dir, 'c-library', 'node_modules', 'x', 'project.toml'), BROKEN);
 }

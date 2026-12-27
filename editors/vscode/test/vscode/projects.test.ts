@@ -2,7 +2,7 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as vscode from 'vscode';
 import type { ProjectStore } from '../../src/projects';
-import { activate, workspaceFile } from './support';
+import { activate, until as whenever, workspaceFile } from './support';
 
 describe('projects', () => {
   let store: ProjectStore;
@@ -12,24 +12,7 @@ describe('projects', () => {
   const manifest = (example: string) => workspaceFile(example, 'project.toml').fsPath;
   const problems = (file: string) => vscode.languages.getDiagnostics(vscode.Uri.file(file));
 
-  /** Resolves once `condition` holds; the mocha timeout ends a wait that never does. */
-  function until(condition: () => boolean): Promise<void> {
-    return new Promise((resolve) => {
-      const listening = [
-        store.onDidChange(check),
-        vscode.languages.onDidChangeDiagnostics(check),
-      ];
-      function check(): void {
-        if (condition()) {
-          for (const one of listening) {
-            one.dispose();
-          }
-          resolve();
-        }
-      }
-      check();
-    });
-  }
+  const until = (condition: () => boolean) => whenever(store, condition);
 
   const read = (file: string) => fs.readFileSync(file, 'utf8');
   /** `text` with the key of the line that sets `key` misspelt. */

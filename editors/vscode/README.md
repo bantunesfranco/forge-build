@@ -6,16 +6,39 @@ So far it:
 
 - highlights the manifest, `project.toml`: tables, keys, strings, numbers, visibility words (`public`, `private`), condition names such as `windows` or `gcc_like`, and `${...}` lookups, with comment toggling and bracket matching;
 - shows forge's errors and warnings in the manifest and in the Problems panel, when it is opened, saved or changed on disk. Forge stops at the first error, so one shows at a time. It underlines the whole line.
+- has a **Forge** view in the activity bar with the profile, target, libraries, programs and options of the project.
 
-There is no sidebar, build command or test view yet.
+There are no build or run commands and no test view yet.
+
+## Sidebar
+
+```text
+Profile: debug
+Target: all
+▾ Libraries
+    textkit
+▾ Programs
+    testing
+▾ Options
+    lib_kind = static        ✎
+```
+
+- **Profile** and **Target** open a picker when clicked, as do the two entries for them in the status bar. The target is `all` or one library or program; nothing builds it yet. Both are remembered for each project of the workspace. The profile is the extension's own: forge in a terminal does not see it. A chosen profile that the manifest no longer declares goes back to `debug`.
+- A click on a library, program or option opens the manifest where it is declared. An empty group is hidden. Header-only and shared libraries are marked. Dependencies are not listed.
+- The pencil on an option changes its value: a picker for `bool` and `enum`, an input box for `string` and `int`. Forge saves it in `build/options.toml`, as `--opt` does, so the terminal uses it too. If forge refuses the value, its message is shown and nothing changes. The option's tooltip has its `doc`, its type and where the value comes from.
+- With several `project.toml` files in the workspace, a **Project** row on top picks the one shown.
+- While the manifest is broken, a warning row shows forge's error (click it to go there), over what was read last.
+- The **⟳** button reads the projects again. Saving a manifest, and adding or removing a C or C++ file, does so by itself.
+
+The commands are **Forge: Refresh**, **Select Profile**, **Select Target** and **Select Project**.
 
 ## Forge
 
-The errors need a forge that has `forge metadata`, 0.5.0 or newer, installed on the same machine (in a remote window, on the remote one). Highlighting needs none. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge inside the project folder is never picked up.
+The errors and the sidebar need a forge that has `forge metadata`, 0.5.0 or newer, installed on the same machine (in a remote window, on the remote one). Highlighting needs none. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge inside the project folder is never picked up.
 
-If forge is missing, too old or fails, nothing is underlined; the **Forge** output channel says what was run and why it failed.
+If forge is missing, too old or fails, nothing is underlined. The sidebar says so, with links to the releases page and to `forge.path`, and the **Forge** output channel says what was run and why it failed.
 
-It asks forge about the first `project.toml` of the workspace (by path), and about each one you open or save. `build/` and `node_modules/` are not searched. In an untrusted workspace it never starts forge, so only highlighting works there.
+It asks forge about the project the sidebar shows (at first, the first `project.toml` of the workspace by path), and about each one you open or save. `build/` and `node_modules/` are not searched. In an untrusted workspace it never starts forge, so only highlighting works there.
 
 ## Install
 

@@ -7,6 +7,7 @@ import { useForgeSetting } from './forge';
 import { readMetadata, type Diagnostic, type Problem } from './metadata';
 import { underlines } from './problems';
 import { ProjectStore, affectsProjects, debounce, isProjectManifest } from './projects';
+import { VIEW } from './sidebar';
 
 /** How long the files have to be quiet before forge is asked again. */
 const QUIET_MS = 500;
@@ -17,7 +18,15 @@ const SEVERITY = {
   info: vscode.DiagnosticSeverity.Information,
 };
 
-export function watchProjects(context: vscode.ExtensionContext): ProjectStore {
+export interface Workspace {
+  store: ProjectStore;
+  /** Reads the workspace's projects again, showing that it does. */
+  refresh: () => PromiseLike<void>;
+  /** The `Forge` channel. */
+  output: vscode.OutputChannel;
+}
+
+export function watchProjects(context: vscode.ExtensionContext): Workspace {
   const output = vscode.window.createOutputChannel('Forge');
   const problems = vscode.languages.createDiagnosticCollection('forge');
   useForgeSetting(() => vscode.workspace.getConfiguration('forge').get<string>('path'));
@@ -27,8 +36,8 @@ export function watchProjects(context: vscode.ExtensionContext): ProjectStore {
     exists: fs.existsSync,
     trusted: () => vscode.workspace.isTrusted,
     memento: context.workspaceState,
-    load: async (manifest, profile) => {
-      const result = await readMetadata(manifest, { profile });
+    load: async (manifest, profile, option) => {
+      const result = await readMetadata(manifest, { profile, option });
       if ('problem' in result) {
         log(output, result.problem);
       }
@@ -37,8 +46,9 @@ export function watchProjects(context: vscode.ExtensionContext): ProjectStore {
     report: (manifest, diagnostics) => report(problems, manifest, diagnostics),
   });
 
-  const refresh = () => void store.refresh();
-  const later = debounce(refresh, QUIET_MS);
+  const refresh = () =>
+    vscode.window.withProgress({ location: { viewId: VIEW } }, () => store.refresh());
+  const later = debounce(() => void refresh(), QUIET_MS);
   const onDisk = (kind: 'create' | 'change' | 'delete') => (uri: vscode.Uri) => {
     if (
       affectsProjects(vscode.workspace.asRelativePath(uri, false), kind) ||
@@ -74,9 +84,9 @@ export function watchProjects(context: vscode.ExtensionContext): ProjectStore {
     vscode.workspace.onDidChangeWorkspaceFolders(refresh),
     vscode.workspace.onDidGrantWorkspaceTrust(refresh),
   );
-  refresh();
+  void refresh();
   vscode.workspace.textDocuments.forEach(loadManifest);
-  return store;
+  return { store, refresh, output };
 }
 
 async function findManifests(): Promise<string[]> {
