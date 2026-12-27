@@ -132,7 +132,7 @@ It asks forge about the project the sidebar shows (at first, the first `project.
 
 ## Install
 
-The extension is not on the Marketplace. Build the `.vsix` as below, or download it from the `forge-vscode-vsix` artifact of a [CI run](https://github.com/bantunesfranco/forge-build/actions/workflows/ci.yml). Then run **Extensions: Install from VSIX...** in VS Code, or:
+The extension is not on the Marketplace. Build the `.vsix` as below, or download it from the `forge-vscode-vsix` artifact of a [CI run on `main`](https://github.com/bantunesfranco/forge-build/actions/workflows/ci.yml?query=branch%3Amain). The `-unreviewed` ones are of pull requests: they are for tests. Then run **Extensions: Install from VSIX...** in VS Code, or:
 
 ```text
 code --install-extension forge-build-0.1.0.vsix
