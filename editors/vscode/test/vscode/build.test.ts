@@ -13,6 +13,12 @@ import {
   workspaceFile,
 } from './support';
 
+/** FOREVER, and the end of its terminal does not end it. */
+const DEAF = FOREVER.replace(
+  'int main(void) {\n',
+  '#include <signal.h>\nint main(void) {\n  signal(SIGHUP, SIG_IGN);\n',
+);
+
 describe('build and run', function () {
   // A real compiler, and Visual Studio's scripts where they are needed.
   this.timeout(180_000);
@@ -71,6 +77,14 @@ describe('build and run', function () {
         }
       });
     });
+  }
+
+  /** The process of the program that was just started, as FOREVER says it. */
+  async function programStarted(): Promise<number> {
+    await eventually(() => fs.existsSync(file('pid.txt')));
+    const pid = Number(fs.readFileSync(file('pid.txt'), 'utf8'));
+    fs.rmSync(file('pid.txt'));
+    return pid;
   }
 
   /** The programs that start running from now on. */
@@ -231,9 +245,7 @@ describe('build and run', function () {
     const started: number[] = [];
     /** The process of the run that was just started. */
     const running = async () => {
-      await eventually(() => fs.existsSync(file('pid.txt')));
-      const pid = Number(fs.readFileSync(file('pid.txt'), 'utf8'));
-      fs.rmSync(file('pid.txt'));
+      const pid = await programStarted();
       started.push(pid);
       return pid;
     };
@@ -305,6 +317,46 @@ describe('build and run', function () {
         process.kill(pid);
       }
       await eventually(() => !started.some(alive));
+    }
+  });
+
+  it('kills a program that ignores SIGHUP, and then runs it again', async function () {
+    // Windows has no such signal.
+    if (process.platform === 'win32') {
+      this.skip();
+    }
+    await compiles(this, api);
+    const limit = api.builds.stopLimit;
+    const started: number[] = [];
+    const errors: string[] = [];
+    const run = async () => {
+      await vscode.commands.executeCommand('forge.run', { manifest, name: 'hello' });
+    };
+    try {
+      await eventually(() => vscode.tasks.taskExecutions.length === 0);
+      fs.rmSync(file('pid.txt'), { force: true });
+      assert.notEqual(DEAF, FOREVER);
+      fs.writeFileSync(file('main.c'), DEAF);
+      // How long it has to go by itself before it is killed.
+      api.builds.stopLimit = 3_000;
+      await run();
+      started.push(await programStarted());
+      api.ui.confirm = () => Promise.resolve(true);
+      api.ui.error = (message) => Promise.resolve(void errors.push(message));
+      await run();
+      assert.deepEqual(errors, []);
+      started.push(await programStarted());
+      assert.deepEqual(started.map(alive), [false, true]);
+    } finally {
+      api.builds.stopLimit = limit;
+      for (const execution of vscode.tasks.taskExecutions) {
+        execution.terminate();
+      }
+      for (const pid of started.filter(alive)) {
+        process.kill(pid, 'SIGKILL');
+      }
+      await eventually(() => !started.some(alive));
+      fs.rmSync(file('pid.txt'), { force: true });
     }
   });
 

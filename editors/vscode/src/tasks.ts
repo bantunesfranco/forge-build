@@ -6,7 +6,7 @@ import { buildProject, forgeArgs, type BuildHost } from './build';
 import type { Place, Problem } from './compilerOutput';
 import { forgePath } from './forge';
 import { Operations, Stopper, type StopToken } from './operations';
-import { ensureGone } from './processes';
+import { LIMIT_MS, ensureGone, stopTask } from './processes';
 import type { ProjectStore } from './projects';
 import { programChoices, programToRun, projectName } from './selection';
 import type { Ui } from './sidebar';
@@ -52,6 +52,8 @@ export interface Builds {
   run(target?: BuildTarget): Promise<void>;
   /** `ensureGone`, for the process of a run that was stopped. */
   processGone: (pid: number) => Promise<boolean>;
+  /** How long stopping a run waits, each time it waits. */
+  stopLimit: number;
 }
 
 export interface Tasks {
@@ -226,8 +228,11 @@ export function showTasks(
   const taskName = (manifest: string, what: string) =>
     plain(store.manifests.length > 1 ? `${what} (${nameOf(manifest)})` : what);
 
-  /** The process of each run task: forge, or what became of it. */
-  const processes = new WeakMap<vscode.TaskExecution, number>();
+  /**
+   * What VS Code said of the process of each run task: forge, or what became of
+   * it. It may have no id to say.
+   */
+  const processes = new WeakMap<vscode.TaskExecution, { processId: number | undefined }>();
 
   /** The task that still runs the program `name` of the project. */
   const runOf = (manifest: string, name: string) =>
@@ -257,32 +262,26 @@ export function showTasks(
     if (!execution) {
       return true;
     }
-    // Of a task that still runs, so this is the process that it started.
-    const pid = processes.get(execution);
-    let listening!: vscode.Disposable;
-    const ended = new Promise<void>((resolve) => {
-      const check = () => {
-        if (!runOf(manifest, name)) {
-          resolve();
-        }
-      };
-      listening = vscode.tasks.onDidEndTask(check);
-      execution.terminate();
-      check();
-    });
-    try {
-      // VS Code may say that a task has ended before its processes have, and
-      // where a program ignores SIGHUP it may not say it at all.
-      if (pid !== undefined && !(await builds.processGone(pid))) {
-        const why = `${name} of ${nameOf(manifest)} did not stop (process ${pid})`;
-        void ui.error(plain(`${why}, so it was not built.`));
-        return false;
-      }
-      await ended;
-      return true;
-    } finally {
-      listening.dispose();
+    const left = await stopTask(
+      {
+        running: () => runOf(manifest, name) !== undefined,
+        started: () => processes.get(execution),
+        terminate: () => execution.terminate(),
+        onChange: (listener) =>
+          vscode.Disposable.from(
+            vscode.tasks.onDidStartTaskProcess(listener),
+            vscode.tasks.onDidEndTask(listener),
+          ),
+      },
+      { limit: builds.stopLimit, processGone: (pid) => builds.processGone(pid) },
+    );
+    if (left) {
+      const process = left.pid === undefined ? '' : ` (process ${left.pid})`;
+      const why = `${name} of ${nameOf(manifest)} did not stop${process}`;
+      void ui.error(plain(`${why}, so it was not built.`));
+      return false;
     }
+    return true;
   }
 
   let requests = 0;
@@ -398,7 +397,7 @@ export function showTasks(
     vscode.tasks.onDidStartTaskProcess(({ execution, processId }) => {
       const { type, program } = execution.task.definition as Definition;
       if (type === TYPE && program !== undefined) {
-        processes.set(execution, processId);
+        processes.set(execution, { processId });
       }
     }),
     vscode.tasks.registerTaskProvider(TYPE, {
@@ -442,7 +441,8 @@ export function showTasks(
     publish,
     build,
     run,
-    processGone: ensureGone,
+    processGone: (pid) => ensureGone(pid, { limit: builds.stopLimit }),
+    stopLimit: LIMIT_MS,
   };
   return builds;
 }

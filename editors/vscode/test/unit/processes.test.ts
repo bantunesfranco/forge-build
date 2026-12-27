@@ -1,7 +1,7 @@
 import * as assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { ensureGone, type Waiting } from '../../src/processes';
+import { ensureGone, stopTask, type RunTask, type Waiting } from '../../src/processes';
 
 /**
  * A process and a timer that only count: `dies` says after how many
@@ -94,5 +94,133 @@ describe('a process that was asked to end', () => {
     } finally {
       child.kill('SIGKILL');
     }
+  });
+});
+
+/** A run task and the timers of the wait for it, which pass only when told to. */
+function running(processId?: number) {
+  const listeners = new Set<() => void>();
+  const timers = new Set<() => void>();
+  const seen = { terminated: 0, asked: [] as number[] };
+  let ended = false;
+  let started = processId === undefined ? undefined : { processId: processId as number | undefined };
+  const changed = () => [...listeners].forEach((listener) => listener());
+  const task: RunTask = {
+    running: () => !ended,
+    started: () => started,
+    terminate: () => void seen.terminated++,
+    onChange: (listener) => {
+      listeners.add(listener);
+      return { dispose: () => void listeners.delete(listener) };
+    },
+  };
+  return {
+    seen,
+    stop: (processGone = true) =>
+      stopTask(task, {
+        limit: 10_000,
+        processGone: (pid) => {
+          seen.asked.push(pid);
+          return Promise.resolve(processGone);
+        },
+        schedule: (run) => {
+          timers.add(run);
+          return () => timers.delete(run);
+        },
+      }),
+    /** VS Code says which process the task started. */
+    start(pid: number | undefined) {
+      started = { processId: pid };
+      changed();
+    },
+    end() {
+      ended = true;
+      changed();
+    },
+    /** As if the limit of every wait that is on had passed. */
+    pass: () => [...timers].forEach((run) => run()),
+    left: () => [listeners.size, timers.size],
+  };
+}
+
+/** Lets what waits for an answered promise go on. */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+describe('stopping a run task', () => {
+  it('ends the task, and waits for its process and for VS Code to say so', async () => {
+    const run = running(7);
+    let result: unknown = 'waiting';
+    const stopped = run.stop().then((one) => (result = one));
+    await settle();
+    assert.deepEqual(run.seen, { terminated: 1, asked: [7] });
+    assert.equal(result, 'waiting');
+    run.end();
+    await stopped;
+    assert.equal(result, undefined);
+    assert.deepEqual(run.left(), [0, 0]);
+  });
+
+  it('waits to be told the process before it ends the task', async () => {
+    const run = running();
+    const stopped = run.stop();
+    await settle();
+    // VS Code would never say it after this.
+    assert.equal(run.seen.terminated, 0);
+    run.start(7);
+    await settle();
+    assert.deepEqual(run.seen, { terminated: 1, asked: [7] });
+    run.end();
+    assert.equal(await stopped, undefined);
+    assert.deepEqual(run.left(), [0, 0]);
+  });
+
+  it('leaves alone a run that ends by itself meanwhile', async () => {
+    const run = running();
+    const stopped = run.stop();
+    await settle();
+    run.start(7);
+    run.end();
+    assert.equal(await stopped, undefined);
+    assert.deepEqual(run.seen, { terminated: 0, asked: [] });
+    assert.deepEqual(run.left(), [0, 0]);
+  });
+
+  it('names the process that did not stop', async () => {
+    const run = running(7);
+    assert.deepEqual(await run.stop(false), { pid: 7 });
+    assert.deepEqual(run.left(), [0, 0]);
+  });
+
+  for (const [what, told] of [
+    ['is told no process', true],
+    ['is told nothing', false],
+  ] as const) {
+    it(`does not wait for ever where it ${what}`, async () => {
+      const run = running();
+      let result: unknown = 'waiting';
+      const stopped = run.stop().then((one) => (result = one));
+      await settle();
+      if (told) {
+        run.start(undefined);
+      } else {
+        run.pass();
+      }
+      await settle();
+      assert.equal(run.seen.terminated, 1);
+      assert.equal(result, 'waiting');
+      run.pass();
+      await stopped;
+      assert.deepEqual(result, { pid: undefined });
+      assert.deepEqual(run.seen.asked, []);
+      assert.deepEqual(run.left(), [0, 0]);
+    });
+  }
+
+  it('does not wait for ever for the end of a task whose process is gone', async () => {
+    const run = running(7);
+    const stopped = run.stop();
+    await settle();
+    run.pass();
+    assert.deepEqual(await stopped, { pid: undefined });
   });
 });
