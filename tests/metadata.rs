@@ -172,13 +172,13 @@ fn options_of_every_type_with_where_their_value_came_from() {
         let [fast, kind, name, depth] = values;
         json!([
             { "name": "fast", "type": "bool", "values": [], "value": fast.0,
-              "source": fast.1, "doc": null, "line": 5 },
+              "default": "true", "source": fast.1, "doc": null, "line": 5 },
             { "name": "kind", "type": "enum", "values": ["static", "shared"], "value": kind.0,
-              "source": kind.1, "doc": "How to link", "line": 8 },
+              "default": "static", "source": kind.1, "doc": "How to link", "line": 8 },
             { "name": "name", "type": "string", "values": [], "value": name.0,
-              "source": name.1, "doc": null, "line": 13 },
+              "default": "x", "source": name.1, "doc": null, "line": 13 },
             { "name": "depth", "type": "int", "values": [], "value": depth.0,
-              "source": depth.1, "doc": null, "line": 16 },
+              "default": "4", "source": depth.1, "doc": null, "line": 16 },
         ])
     };
     assert_eq!(
@@ -190,12 +190,20 @@ fn options_of_every_type_with_where_their_value_came_from() {
             ("4", "default"),
         ])
     );
-    let set = ["--opt", "fast=false", "--opt", "depth=-2"];
+    // `kind` is set to what the manifest gives anyway
+    let set = [
+        "--opt",
+        "fast=false",
+        "--opt",
+        "kind=static",
+        "--opt",
+        "depth=-2",
+    ];
     assert_eq!(
         ok(&f, &set)["project"]["options"],
         options([
             ("false", "cli"),
-            ("static", "default"),
+            ("static", "cli"),
             ("x", "default"),
             ("-2", "cli"),
         ])
@@ -205,10 +213,33 @@ fn options_of_every_type_with_where_their_value_came_from() {
         ok(&f, &[])["project"]["options"],
         options([
             ("false", "cache"),
-            ("static", "default"),
+            ("static", "cache"),
             ("x", "default"),
             ("-2", "cache"),
         ])
+    );
+}
+
+/// The platform is Windows, whatever the host.
+#[test]
+fn the_default_of_an_option_is_the_one_for_the_platform_and_null_without_one() {
+    let f = fixture(concat!(
+        "[option.crt]\ntype = \"string\"\ndefault = \"any\"\ndefault.windows = \"ucrt\"\n",
+        "[option.depth]\ntype = \"int\"\ndefault.linux = 8\n",
+        "[bin.a]\nsources = [\"a.c\"]\n",
+    ));
+    let v = ok(&f, &["--opt", "depth=8"]);
+    let options = v["project"]["options"].as_array().unwrap();
+    let got: Vec<_> = options
+        .iter()
+        .map(|o| (&o["value"], &o["default"]))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (&json!("ucrt"), &json!("ucrt")),
+            (&json!("8"), &Value::Null)
+        ]
     );
 }
 

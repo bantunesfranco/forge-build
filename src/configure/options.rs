@@ -137,6 +137,13 @@ fn select_default<'a>(decl: &'a OptionDecl, platform: &Platform) -> Option<&'a t
     matching.last().map(|(_, v)| v)
 }
 
+/// What the option is on `platform` when nothing sets it, if the manifest
+/// has a default there.
+pub fn default_value(name: &str, decl: &OptionDecl, platform: &Platform) -> Option<OptionValue> {
+    // `resolve_options` has refused every default that does not parse
+    select_default(decl, platform).and_then(|v| parse_default(name, decl, None, v).ok())
+}
+
 pub fn resolve_options(
     decls: &BTreeMap<String, OptionDecl>,
     cli: &[(String, String)],

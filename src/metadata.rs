@@ -13,7 +13,7 @@ use crate::{
     },
     configure::{
         model::{TestUnit, UnitKind},
-        options::OptionSource,
+        options::{OptionSource, default_value},
         profile_names,
     },
     project::Project,
@@ -62,6 +62,9 @@ struct OptionInfo {
     values: Vec<String>,
     /// In the form `--opt` takes.
     value: String,
+    /// The manifest's, in the same form; `None` without one on this platform.
+    /// `source` cannot say this: a saved value may equal it.
+    default: Option<String>,
     source: &'static str,
     doc: Option<String>,
     line: Option<usize>,
@@ -199,6 +202,7 @@ fn options(manifest: &Manifest, project: &Project) -> Vec<OptionInfo> {
                 },
                 values: declared.values.clone(),
                 value: resolved.value.to_string(),
+                default: default_value(name, declared, &project.platform).map(|v| v.to_string()),
                 source: match resolved.source {
                     OptionSource::Cli => "cli",
                     OptionSource::Cache => "cache",
