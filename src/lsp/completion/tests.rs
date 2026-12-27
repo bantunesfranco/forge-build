@@ -265,13 +265,15 @@ fn a_key_is_not_offered_twice() {
     check(&[
         (
             "[lib.a]\nsources = []\ndefines.public = []\n|\nkind = \"static\"\n",
-            &format!("{VISIBLE} features warnings warnings_as_errors opt output root remove."),
+            &format!(
+                "{VISIBLE} sources. features warnings warnings_as_errors opt output root remove."
+            ),
         ),
         // The key at the cursor is not one of those written.
         (
             "[profile.p]\nopt| = \"max\"\nlto = true\n",
             "include defines flags link_flags system warnings warnings_as_errors opt debug_info \
-             asserts remove.",
+             asserts lto. remove.",
         ),
         (
             "[option.o]\nty|pe = \"enum\"\nvalues = []\n",
@@ -281,6 +283,66 @@ fn a_key_is_not_offered_twice() {
         (
             "[feature.f]\n|\n[feature.f.when]\nos = \"linux\"\n",
             &format!("{VISIBLE} remove."),
+        ),
+    ]);
+}
+
+#[test]
+fn a_written_key_leads_on_to_its_suffixes() {
+    let has = |marked: &str, label: &str| labels(marked).iter().any(|found| found == label);
+    for (marked, label) in [
+        ("[lib.a]\ndefines = []\ndef|", "defines."),
+        ("[lib.a]\ndefines = []\ndefines.public = []\n|", "defines."),
+        ("[lib.a]\nopt = \"max\"\n|", "opt."),
+        ("[lib.a]\ndefines.public = []\ndefines.|", "public."),
+        ("[lib.a]\nremove.sources = []\nremove.|", "sources."),
+        (
+            "[lib.a]\nremove.defines.public = []\nremove.defines.|",
+            "public.",
+        ),
+        ("[dependency.d]\noptions = {}\n|", "options."),
+        ("[option.o]\ndefault = 1\n|", "default."),
+    ] {
+        assert!(has(marked, label), "{label} at {marked:?}");
+        let plain = label.trim_end_matches('.');
+        assert!(!has(marked, plain), "{plain} at {marked:?}");
+    }
+    // No suffix is left, none is taken, or there is no room for one.
+    let full: String = CONDITIONS
+        .split_whitespace()
+        .map(|c| format!("sources.{c} = []\n"))
+        .collect();
+    for (marked, name) in [
+        (&*format!("[lib.a]\nsources = []\n{full}|"), "sources"),
+        ("[lib.a]\nkind = \"static\"\n|", "kind"),
+        ("[lib.a]\ndefines = []\n\"def|\"", "defines"),
+        ("[lib.a]\ndefines.public = []\ndefines.\"|\"", "public"),
+    ] {
+        let found = labels(marked);
+        let offered = |label: &String| label.trim_end_matches('.') == name;
+        assert!(!found.iter().any(offered), "{found:?} at {marked:?}");
+    }
+    // With every condition written the visibility still leads on.
+    let marked = format!(
+        "[lib.a]\ndefines = []\n{}|",
+        full.replace("sources", "defines")
+    );
+    assert!(has(&marked, "defines."));
+    chosen(&[
+        (
+            "[lib.a]\ndefines = []\ndef|",
+            "defines.",
+            "[lib.a]\ndefines = []\ndefines.|",
+        ),
+        (
+            "[lib.a]\ndefines = []\ndef|.windows = []",
+            "defines.",
+            "[lib.a]\ndefines = []\ndefines|.windows = []",
+        ),
+        (
+            "[lib.a]\ndefines.public = []\ndefines.|",
+            "public.",
+            "[lib.a]\ndefines.public = []\ndefines.public.|",
         ),
     ]);
 }
@@ -335,13 +397,13 @@ fn suffixes_after_a_key() {
         ("[lib.a]\nremove.opt.|", ""),
         (
             "[lib.a]\nremove.defines = []\nremove.|",
-            "include flags link_flags system deps sources features",
+            "include defines. flags link_flags system deps sources features",
         ),
         // What is written with a suffix is not offered again.
         (
             "[lib.a]\ndefines.public = []\ndefines.windows = []\ndefines.|",
-            "private linux macos bsd msvc gcc clang apple_clang clang_cl gcc_like msvc_like \
-             x86_64 x86 arm64 arm",
+            "public. private linux macos bsd msvc gcc clang apple_clang clang_cl gcc_like \
+             msvc_like x86_64 x86 arm64 arm",
         ),
     ]);
 }
@@ -501,6 +563,46 @@ fn names_in_deps() {
             "[lib.a]\n[bin.b]\ndeps = |",
             "a",
             "[lib.a]\n[bin.b]\ndeps = [\"a\"]|",
+        ),
+    ]);
+}
+
+#[test]
+fn what_is_in_the_list_is_not_offered_again() {
+    let libs = |rest: &str| format!("[lib.a]\n[lib.b]\n[bin.c]\n{rest}");
+    check(&[
+        (&libs("deps = [\"a\", |]"), "b"),
+        (&libs("deps = [\"a\", \"|\"]"), "b"),
+        (&libs("deps = [|, \"a\"]"), "b"),
+        (&libs("deps = ['a', |, \"b\"]"), ""),
+        (&libs("deps.public = [\"a\", |]"), "b"),
+        (&libs("remove.deps = [\"a\", |]"), "b"),
+        // The entry at the cursor can still be completed.
+        (&libs("deps = [\"a|\"]"), "a b"),
+        (&libs("deps = [a|, \"b\"]"), "a"),
+        (&libs("deps = [\"a\", \"a|\"]"), "b"),
+        // A list that is not finished, also above another table.
+        (&libs("deps = [\"a\", |"), "b"),
+        (&libs("deps = [\"a\", \"|"), "b"),
+        (&libs("deps = [\n  \"a\",\n  \"|"), "b"),
+        (&libs("deps = [\"a\", \"|\n[lib.d]\n"), "b d"),
+        (&libs("deps = [\"|, \"a\"]"), "b"),
+        (&libs("deps = [\n  \"|,\n  \"a\",\n]\n"), "b"),
+        // Comments are not in the list, and other keys have lists of their own.
+        (&libs("deps = [\n  # \"a\",\n  |\n]\n"), "a b"),
+        (&libs("deps = [\"a\"]\ndeps.public = [|]"), "a b"),
+        (&libs("deps = [\"a\"]\ndeps.public = [|"), "a b"),
+        (
+            "[feature.f]\n[feature.g]\n[lib.a]\nfeatures = [\"f\", |]",
+            "g",
+        ),
+        (
+            "[lib.a]\nsystem = [\"dl\", \"math\", |]",
+            "opengl threads sockets window",
+        ),
+        (
+            "[profile.p]\nremove.system = [\"opengl\", \"|",
+            "threads dl sockets math window",
         ),
     ]);
 }
@@ -716,6 +818,22 @@ const PARTLY: &[&str] = &[
     "[option.partly]\nvalues = [\"a\"]",
 ];
 
+/// Tables with keys written that can still take a suffix.
+const WRITTEN: &[&str] = &[
+    "[lib.written]\nsources = [\"w.c\"]\ndefines = [\"A\"]\ndefines.public = [\"B\"]\n\
+     opt = \"max\"\nremove.flags = []",
+    "[dependency.written]\nkind = \"sources\"\npath = \"p\"\noptions = {}",
+    "[option.written]\ntype = \"bool\"\ndefault = true",
+];
+
+/// A list that has an entry, the cursor, and that entry.
+const LISTS: &[(&str, &str)] = &[
+    ("deps = [\"engine\", |]", "engine"),
+    ("deps.public = [\"glm\", \"|\"]", "glm"),
+    ("features = [|, \"extra\"]", "extra"),
+    ("system.public = [\"math\", |]", "math"),
+];
+
 /// Tables written for keys that take a table.
 const INLINE: &[&str] = &[
     "[feature.extra.when]",
@@ -889,6 +1007,27 @@ fn forge_accepts_what_is_offered() {
     }
     for table in ["[dependency.new]", "[option.new]"] {
         ask_table(format!("{MANIFEST}{table}\n|\n"), true);
+    }
+    for table in WRITTEN {
+        let text = format!("{MANIFEST}{table}\n|\n");
+        let dotted = |label: &String| label != "remove." && label.ends_with('.');
+        assert!(labels(&text).iter().any(dotted), "{table}");
+        // Every suffix of these too, with what is written ruling some out.
+        accepts.before = errors(&text.replacen('|', "", 1));
+        accepts.incomplete = false;
+        accepts.suffixes = true;
+        accepts.keys(&text, "");
+    }
+    for (list, listed) in LISTS {
+        let text = format!("{MANIFEST}[lib.listed]\nsources = [\"l.c\"]\n{list}\n");
+        let (doc, found) = items(&text);
+        assert!(!found.is_empty(), "{list}");
+        accepts.before = BTreeSet::new();
+        accepts.incomplete = false;
+        for item in &found {
+            assert_ne!(item.label, *listed, "{list}");
+            accepts.ask(&put(&doc, &text.replacen('|', "", 1), item));
+        }
     }
     for table in INLINE {
         accepts.before = errors(&format!("{MANIFEST}{table}\n"));

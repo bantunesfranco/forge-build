@@ -8,7 +8,8 @@ use super::schema::{self, NameKind, TableKind, Values};
 use super::text::{Position, Range};
 use crate::config::key::{Visibility, parse_key};
 use crate::config::schema::{
-    EXPOSE_KEYS, OPTION_TYPES, OptionType, REQUIRES_KEYS, TABLE_VALUED, TOP_LEVEL, source_allows,
+    EXPOSE_KEYS, OPTION_TYPES, OptionType, REQUIRES_KEYS, Rules, TABLE_VALUED, TOP_LEVEL,
+    source_allows,
 };
 use crate::config::types::DepKind;
 use crate::config::vocab::{Arch, Axis, Compiler, CompilerCond, Os};
@@ -60,7 +61,14 @@ pub fn complete(doc: &Document, at: Position) -> Vec<Item> {
             inside,
             in_array,
             ..
-        } => cursor.value(table, key, inside, *in_array),
+        } => {
+            let mut offers = cursor.value(table, key, inside, *in_array);
+            if *in_array {
+                let listed: BTreeSet<String> = doc.listed(word).into_iter().collect();
+                offers.retain(|offer| !listed.contains(&offer.label));
+            }
+            offers
+        }
         Place::InlineKey {
             table,
             key,
@@ -327,26 +335,36 @@ impl<'a> Cursor<'a> {
         let prefix: String = before.iter().map(|s| format!("{s}.")).collect();
         let mut offers: Vec<Offer> = candidates
             .into_iter()
-            .filter(|&(segment, ..)| {
+            .filter_map(|(segment, item, detail)| {
                 let key = format!("{prefix}{segment}");
-                parses(&key)
-                    && !written.contains(&key)
-                    && !self.ruled_out(table, kind, &key, &written)
+                if !parses(&key) || self.ruled_out(table, kind, &key, &written) {
+                    None
+                } else if !written.contains(&key) {
+                    Some(self.key(segment, item, detail))
+                } else {
+                    // Within quotes the key ends with them.
+                    (!self.word.quoted && leads_on(rules, &key, &written))
+                        .then(|| self.dotted(segment, item, detail))
+                }
             })
-            .map(|(segment, kind, detail)| self.key(segment, kind, detail))
             .collect();
         if before.is_empty() && rules.names().any(|name| parses(&format!("remove.{name}"))) {
-            let dot = if self.after().starts_with('.') {
-                ""
-            } else {
-                "."
-            };
-            offers.push(Offer {
-                insert: format!("remove{dot}"),
-                ..Offer::new("remove.", ItemKind::Key, "removes inherited values")
-            });
+            offers.push(self.dotted("remove", ItemKind::Key, "removes inherited values"));
         }
         offers
+    }
+
+    /// `name.`, which more of the key follows.
+    fn dotted(&self, name: &str, kind: ItemKind, detail: &'static str) -> Offer {
+        let dot = if self.after().starts_with('.') {
+            ""
+        } else {
+            "."
+        };
+        Offer {
+            insert: format!("{name}{dot}"),
+            ..Offer::new(format!("{name}."), kind, detail)
+        }
     }
 
     /// Whether forge would refuse the key `name` beside those that are written.
@@ -594,6 +612,15 @@ fn within(above: &[String], key: &str, inside: &[String]) -> Vec<String> {
         .chain(key)
         .chain(inside.iter().cloned())
         .collect()
+}
+
+/// Whether forge takes a key that begins with `key` and is not written.
+fn leads_on(rules: &Rules, key: &str, written: &BTreeSet<String>) -> bool {
+    suffixes().iter().any(|(suffix, ..)| {
+        let key = format!("{key}.{suffix}");
+        parse_key(&key, |name| rules.rule(name)).is_ok()
+            && (!written.contains(&key) || leads_on(rules, &key, written))
+    })
 }
 
 /// What goes after a key: its visibility, then its condition.

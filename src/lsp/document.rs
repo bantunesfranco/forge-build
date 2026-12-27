@@ -180,6 +180,36 @@ impl Document {
             .collect()
     }
 
+    /// The other strings of the list that `word` is an entry of, also of one
+    /// that is not finished.
+    pub fn listed(&self, word: &Word) -> Vec<String> {
+        let index = self
+            .statements
+            .partition_point(|s| s.end <= word.bytes.start);
+        let start = index.checked_sub(1).map_or(0, |i| self.statements[i].end);
+        let end = self
+            .statements
+            .get(index)
+            .map_or(self.text.len(), |s| s.end.min(self.text.len()));
+        let from = word.bytes.start - usize::from(word.quoted);
+        let mut to = word.bytes.end;
+        // Its closing quote goes with it.
+        to += usize::from(match self.text[to..].chars().next() {
+            Some(quote @ ('"' | '\'')) if word.quoted => self.text[from..].starts_with(quote),
+            Some('"' | '\'') => !word.text.is_empty(),
+            _ => false,
+        });
+        // The entry as a string of its own, so that a quote that is not
+        // closed takes nothing with it.
+        let text = [
+            &self.text[start..from],
+            " \"\" ",
+            &self.text[to..end.max(to)],
+        ]
+        .concat();
+        strings_beside(&text, from - start + 1)
+    }
+
     /// The value of `key` in `table`, if it is written and can be read alone.
     pub fn value(&self, table: &[String], key: &str) -> Option<toml::Value> {
         let (_, value) = self.entries(table).find(|(found, _)| found == key)?;
@@ -199,6 +229,43 @@ impl Document {
     fn path(&self, table: Option<usize>) -> &[String] {
         table.map_or(&[], |i| &self.symbols[i].path)
     }
+}
+
+/// The strings of the array of `text` that has the one at `entry`, but for that
+/// one; `text` is a statement, which may not be finished.
+fn strings_beside(text: &str, entry: usize) -> Vec<String> {
+    use EventKind::*;
+    let tokens = Source::new(text).lex().into_vec();
+    let mut events: Vec<Event> = Vec::new();
+    let mut receiver = |event: Event| events.push(event);
+    let mut guard = RecursionGuard::new(&mut receiver, DEPTH);
+    parse_document(&tokens, &mut guard, &mut ());
+    // Of each array and inline table that is open, the innermost last.
+    let mut open: Vec<Vec<String>> = Vec::new();
+    let mut found = None;
+    for event in events {
+        match event.kind() {
+            ArrayOpen | InlineTableOpen => open.push(Vec::new()),
+            ArrayClose | InlineTableClose => {
+                let closed = open.pop();
+                if found == Some(open.len()) {
+                    return closed.unwrap_or_default();
+                }
+            }
+            Scalar if event.span().start() == entry => found = open.len().checked_sub(1),
+            Scalar => {
+                let value = text[range(event.span())].parse::<toml::Value>();
+                if let (Some(strings), Ok(toml::Value::String(string))) = (open.last_mut(), value) {
+                    strings.push(string);
+                }
+            }
+            _ => {}
+        }
+    }
+    // It goes on to the end.
+    found
+        .and_then(|depth| open.into_iter().nth(depth))
+        .unwrap_or_default()
 }
 
 /// The tokens of `text`, without the end of file. A multi-line string that is
