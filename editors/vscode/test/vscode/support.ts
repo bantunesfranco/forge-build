@@ -3,7 +3,6 @@ import { setTimeout } from 'node:timers/promises';
 import * as vscode from 'vscode';
 import type { Api } from '../../src/extension';
 import type { ProjectStore } from '../../src/projects';
-import { VisualStudioError } from '../../src/visualStudio';
 
 export async function activate(): Promise<Api> {
   const extension = vscode.extensions.getExtension<Api>('bantunesfranco.forge-build');
@@ -27,7 +26,8 @@ export async function compiles(test: Mocha.Context, api: Api): Promise<void> {
   try {
     await api.builds.host.environment(compiler);
   } catch (error) {
-    if (!(error instanceof VisualStudioError && /No Visual Studio/.test(error.message))) {
+    // By its message: the extension's bundle has error classes of its own.
+    if (!(error instanceof Error && /No Visual Studio/.test(error.message))) {
       throw error;
     }
     noCompiler = error.message;
