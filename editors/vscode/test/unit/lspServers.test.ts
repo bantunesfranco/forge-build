@@ -310,7 +310,8 @@ describe('the process of a language server', function () {
   it('says why it cannot be started', async () => {
     await assert.rejects(spawnServer(path.join(dir, exe('nothing')), () => {}), /ENOENT/);
     const text = path.join(dir, exe('text'));
-    fs.writeFileSync(text, 'no program', { mode: 0o755 });
+    // Not executable: Linux and macOS would give one that is to a shell.
+    fs.writeFileSync(text, 'no program', { mode: 0o644 });
     await assert.rejects(spawnServer(text, () => {}));
   });
 });

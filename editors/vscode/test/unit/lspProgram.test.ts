@@ -189,7 +189,10 @@ describe('the forge-lsp program', function () {
       const copy = await runnable(program, storage(), 'win32');
       assert.equal(copy, path.join(storage(), 'lsp', hash(program), 'forge-lsp.exe'));
       assert.deepEqual(fs.readFileSync(copy), fs.readFileSync(program));
-      assert.match(version(copy), /^forge-lsp \d/);
+      // Only Windows runs the copy, which needs no permission there.
+      if (windows) {
+        assert.match(version(copy), /^forge-lsp \d/);
+      }
       assert.deepEqual(fs.readdirSync(path.dirname(copy)), ['forge-lsp.exe']);
     });
 
