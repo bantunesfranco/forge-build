@@ -12,7 +12,7 @@ It:
 - shows the project's tests in the **Testing** view and runs them;
 - says why a C or C++ file is rebuilt, sets up code completion and cleans.
 
-It needs a forge newer than 0.4.0 (see [Forge](#forge)). Nothing is published yet: [build and install it](#install) from this folder.
+It needs forge 0.5.0 or newer (see [Forge](#forge)). The extension is not published yet: [build and install it](#install) from this folder.
 
 ## Commands
 
@@ -140,7 +140,7 @@ With one install there is nothing to do. With several it asks once, and saves th
 
 ## Forge
 
-Everything but highlighting needs a forge newer than 0.4.0 (one that has `forge metadata`), installed on the same machine (in a remote window, on the remote one). Until it is released, build it from this repository. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge in the project folder is not looked for, unless your PATH has that folder. VS Code can apply your user settings to a remote window too (WSL, SSH, a container), where a path of your own system means nothing: set `forge.path` in that window's Remote settings, which win over the user ones (`forge` finds the one on the PATH).
+Everything but highlighting needs forge 0.5.0 or newer, installed on the same machine (in a remote window, on the remote one). The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge in the project folder is not looked for, unless your PATH has that folder. VS Code can apply your user settings to a remote window too (WSL, SSH, a container), where a path of your own system means nothing: set `forge.path` in that window's Remote settings, which win over the user ones (`forge` finds the one on the PATH).
 
 If forge is missing, too old or fails, it underlines nothing. The sidebar says so, with links to the releases page and to `forge.path`, and the **Forge** output channel says what was run and why it failed.
 

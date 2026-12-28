@@ -208,8 +208,8 @@ updates none of the programs.
 
 The extension in `editors/vscode` highlights `project.toml` and shows forge's errors
 in it, has a sidebar for the profile, target, libraries, programs and options, builds,
-runs and tests the project, and says why a file rebuilds. It needs a forge newer than
-0.4.0. Nothing is published yet, so build it from `editors/vscode`; its
+runs and tests the project, and says why a file rebuilds. It needs forge 0.5.0 or
+newer. The extension is not published yet, so build it from `editors/vscode`; its
 [README](editors/vscode/README.md) says how, and what it does.
 
 ## Configuration

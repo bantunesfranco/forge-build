@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
+
+Fifth test release. Adds `forge-lsp`, a language server for `project.toml`, and what editors need from `forge`: `forge metadata` and JSON test results. `forge` now reports every mistake in a manifest at once, and works with a `clang` that targets MinGW. Manifests written for 0.4.0 keep working, except that `opt` in `[workspace]`, which never had an effect, is now an error (see Changed).
 
 ### Added
 
