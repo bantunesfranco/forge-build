@@ -294,6 +294,37 @@ fn the_target_is_that_of_the_program_that_links() {
             Version(if mingw { MINGW_CLANG } else { CLANG }).run(spec)
         }
     }
+    // One project: C++ elsewhere in it does not count for what C links.
+    let f = Fixture::new(concat!(
+        "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\ncxx = \"17\"\n",
+        "[lib.c_only]\nkind = \"shared\"\nsources = [\"c_only.c\"]\n",
+        "[lib.core]\nsources = [\"core.cpp\"]\n",
+        "[lib.mixed]\nkind = \"shared\"\nsources = [\"mixed.c\"]\ndeps = [\"core\"]\n",
+    ));
+    for source in ["c_only.c", "core.cpp", "mixed.c"] {
+        f.touch(source);
+    }
+    let project = f.load_with(&f.invocation(), &ByProgram).unwrap();
+    let graph = Graph::from_project(&project).unwrap();
+    for (object, program, wanted) in [
+        ("c_only", "clang", ["-Wl,/Brepro", "-Wl,/IMPLIB:"]),
+        (
+            "mixed",
+            "clang++",
+            ["-Wl,--no-insert-timestamp", "-Wl,--out-implib,"],
+        ),
+    ] {
+        let task = graph
+            .tasks
+            .iter()
+            .find(|t| t.kind == TaskKind::Link && t.inputs[0].to_string_lossy().contains(object));
+        let link = command_for(task.unwrap(), &project);
+        assert_eq!(link.program, program);
+        for option in wanted {
+            assert!(link.args.iter().any(|a| a.starts_with(option)), "{link:?}");
+        }
+    }
+
     for (source, wanted) in [
         ("main.c", "-Wl,/Brepro"),
         ("main.cpp", "-Wl,--no-insert-timestamp"),

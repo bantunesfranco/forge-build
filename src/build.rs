@@ -185,7 +185,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 ));
                 args.extend([format!("/Fo{out}"), source]);
             } else {
-                if project.configured.clang_msvc(&args) {
+                if project.configured.clang_msvc(task.lang, &args) {
                     args.push("-mno-incremental-linker-compatible".to_string());
                 }
                 args.extend([
@@ -236,9 +236,9 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 args.push(format!("/OUT:{out}"));
             } else {
                 args.extend(link.iter().cloned());
-                if project.configured.clang_msvc(link) {
+                if project.configured.clang_msvc(task.lang, link) {
                     args.push("-Wl,/Brepro".to_string());
-                } else if project.configured.mingw(link) {
+                } else if project.configured.mingw(task.lang, link) {
                     args.push("-Wl,--no-insert-timestamp".to_string());
                 }
                 args.push("-o".to_string());
@@ -887,8 +887,8 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
     // Not added to the specs: the tools inherit these variables anyway, and the
     // printed commands stay as they are.
     let platform = project.platform;
-    let watched_os = |spec: &CommandSpec| {
-        if platform.compiler == Compiler::Clang && project.configured.mingw(&spec.args) {
+    let watched_os = |lang: Lang, spec: &CommandSpec| {
+        if platform.compiler == Compiler::Clang && project.configured.mingw(lang, &spec.args) {
             // It reads what clang reads elsewhere, not the MSVC variables.
             Os::Linux
         } else {
@@ -902,7 +902,7 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
         .map(|(t, spec)| {
             let mut vars = project.watched_env.for_task(
                 platform.compiler,
-                watched_os(spec),
+                watched_os(t.lang, spec),
                 t.kind,
                 &project.toolchains.env,
             );

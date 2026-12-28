@@ -13,7 +13,7 @@ use crate::config::{
 use crate::configure::{
     model::{
         Configured, ProfileScalars, RawArgs, Settings, TestEffective, TestUnit, Unit, UnitKind,
-        effective, linked_into_shared,
+        effective, link_lang, linked_into_shared,
     },
     system_libs::SystemLib,
 };
@@ -339,13 +339,14 @@ pub fn link_args(
         external: external_libs,
         // `lib/` is one level up from `bin/`.
         run_depth: 1,
+        lang: link_lang(c, &u.sources, &eff.link_units),
     };
     let mut args = link_args_for(c, Some(unit), &inputs, artifact);
     if c.platform.os == Os::Windows
         && u.kind == UnitKind::Bin
         && u.subsystem == Some(Subsystem::Windows)
     {
-        args.extend(subsystem_args(c, inputs.flags));
+        args.extend(subsystem_args(c, &inputs));
     }
     args
 }
@@ -354,7 +355,8 @@ pub fn link_args(
 /// files. `depth` is the number of components of the program's name, which is
 /// how many directories its file is below `build/<profile>/` (`scenes` is in
 /// `test/`, `engine/unit/pool` in `test/engine/unit/`), so the run paths find
-/// `lib/` from there.
+/// `lib/` from there. `lang` is the language whose program
+/// links it.
 pub fn test_link_args(
     c: &Configured,
     eff: &TestEffective,
@@ -362,6 +364,7 @@ pub fn test_link_args(
     artifact: &dyn Fn(usize) -> PathBuf,
     external_libs: &[PathBuf],
     depth: usize,
+    lang: Lang,
 ) -> Vec<String> {
     let inputs = LinkInputs {
         units: &eff.link_units,
@@ -369,11 +372,12 @@ pub fn test_link_args(
         flags: &eff.link_flags,
         external: external_libs,
         run_depth: depth,
+        lang,
     };
     let mut args = link_args_for(c, None, &inputs, artifact);
     // A test is configured like a bin, so its `subsystem` applies like a bin's.
     if c.platform.os == Os::Windows && subsystem == Some(Subsystem::Windows) {
-        args.extend(subsystem_args(c, inputs.flags));
+        args.extend(subsystem_args(c, &inputs));
     }
     args
 }
@@ -387,6 +391,8 @@ struct LinkInputs<'a> {
     /// How many directories the program's directory is below the one that
     /// holds `lib/`.
     run_depth: usize,
+    /// The language whose program links.
+    lang: Lang,
 }
 
 /// `shared` is the unit whose link makes a shared library, if it is one.
@@ -407,7 +413,7 @@ fn link_args_for(
     }
 
     if let Some(unit) = shared {
-        args.extend(shared_link_args(c, unit, inputs.flags, artifact));
+        args.extend(shared_link_args(c, unit, inputs, artifact));
     }
 
     for lib in inputs.units {
@@ -461,10 +467,10 @@ fn link_args_for(
 }
 
 /// The Windows GUI subsystem of a `bin` with `subsystem = "windows"`.
-fn subsystem_args(c: &Configured, link_flags: &[String]) -> Vec<String> {
+fn subsystem_args(c: &Configured, inputs: &LinkInputs) -> Vec<String> {
     let args: &[&str] = if msvc_like(c.platform.compiler) {
         &["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]
-    } else if c.clang_msvc(link_flags) {
+    } else if c.clang_msvc(inputs.lang, inputs.flags) {
         // clang targeting windows-msvc ignores `-mwindows`.
         &["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/ENTRY:mainCRTStartup"]
     } else {
@@ -474,12 +480,11 @@ fn subsystem_args(c: &Configured, link_flags: &[String]) -> Vec<String> {
 }
 
 /// What makes the link produce a shared library: the library switch, its
-/// identity inside the file, and on Windows the import library. `flags` are
-/// the link flags of the manifest, which can name clang's target.
+/// identity inside the file, and on Windows the import library.
 fn shared_link_args(
     c: &Configured,
     unit: usize,
-    flags: &[String],
+    inputs: &LinkInputs,
     artifact: &dyn Fn(usize) -> PathBuf,
 ) -> Vec<String> {
     let u = &c.units[unit];
@@ -493,7 +498,7 @@ fn shared_link_args(
             let implib = path_arg(&artifact(unit));
             if msvc_like(compiler) {
                 vec!["/DLL".to_string(), format!("/IMPLIB:{implib}")]
-            } else if c.clang_msvc(flags) {
+            } else if c.clang_msvc(inputs.lang, inputs.flags) {
                 // The linker is link.exe or lld-link.
                 vec!["-shared".to_string(), format!("-Wl,/IMPLIB:{implib}")]
             } else {
@@ -1358,7 +1363,15 @@ sources = [\"m.c\"]
             let c = build(&src(extra), &["t.c"], platform, None);
             let t = &c.tests[0];
             let eff = crate::configure::model::test_effective(&c, t);
-            test_link_args(&c, &eff, t.unit.subsystem, &artifact_of(&c), &[], 1)
+            test_link_args(
+                &c,
+                &eff,
+                t.unit.subsystem,
+                &artifact_of(&c),
+                &[],
+                1,
+                Lang::Cxx,
+            )
         };
         let gui = "subsystem = \"windows\"\n";
         let a = args(windows(Compiler::Msvc), gui);

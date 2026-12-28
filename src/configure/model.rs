@@ -20,6 +20,7 @@ use crate::configure::{
     lookup::Alias, merge::Merged, options::ResolvedOption, system_libs::SystemLib,
 };
 use crate::interrupt::Interrupt;
+use crate::lang::Lang;
 use crate::platform::args_name_mingw;
 use crate::run_log::RunLog;
 
@@ -201,9 +202,9 @@ pub struct Configured {
     /// The LLVM triple of the target platform, set only when `--target` names
     /// a platform other than the host's.
     pub cross_triple: Option<String>,
-    /// The compiler is a clang that targets MinGW by default. Set by the
-    /// project, which can ask the compiler.
-    pub clang_mingw: bool,
+    /// The languages whose program is a clang that targets MinGW by default.
+    /// Set by the project, which can ask the programs.
+    pub clang_mingw: Vec<Lang>,
     /// The toolchain file's `sysroot`, given to gcc, clang and Apple clang as
     /// `--sysroot=`. Set by the project, which knows the toolchain.
     pub sysroot: Option<PathBuf>,
@@ -230,25 +231,42 @@ pub struct Configured {
 }
 
 impl Configured {
-    /// Whether a command with `args` is for MinGW, whose linker takes GNU
+    /// Whether a command of the `lang` program with `args` is for MinGW, whose linker takes GNU
     /// options: always with gcc on Windows, and with a clang that targets it,
     /// by default or because `args` say so.
-    pub fn mingw(&self, args: &[String]) -> bool {
+    pub fn mingw(&self, lang: Lang, args: &[String]) -> bool {
         self.platform.os == Os::Windows
             && match self.platform.compiler {
                 Compiler::Gcc => true,
-                Compiler::Clang => args_name_mingw(args).unwrap_or(self.clang_mingw),
+                Compiler::Clang => {
+                    args_name_mingw(args).unwrap_or_else(|| self.clang_mingw.contains(&lang))
+                }
                 _ => false,
             }
     }
 
-    /// Whether a command with `args` is one of `clang` for the MSVC ABI, whose
+    /// Whether such a command is one of `clang` for the MSVC ABI, whose
     /// linker takes the MSVC linker's options after `-Wl,`.
-    pub fn clang_msvc(&self, args: &[String]) -> bool {
+    pub fn clang_msvc(&self, lang: Lang, args: &[String]) -> bool {
         self.platform.os == Os::Windows
             && self.platform.compiler == Compiler::Clang
-            && !self.mingw(args)
+            && !self.mingw(lang, args)
     }
+}
+
+/// The language whose program links objects of `sources` with the libraries
+/// `link_units`: C++ if any of it is, as for the link tasks of the graph.
+pub fn link_lang<'a>(
+    c: &'a Configured,
+    sources: impl IntoIterator<Item = &'a PathBuf>,
+    link_units: &'a [usize],
+) -> Lang {
+    let libs = link_units.iter().flat_map(|&u| &c.units[u].sources);
+    let any_cxx = sources
+        .into_iter()
+        .chain(libs)
+        .any(|s| Lang::from_path(s) == Some(Lang::Cxx));
+    if any_cxx { Lang::Cxx } else { Lang::C }
 }
 
 /// One program of a test table.
