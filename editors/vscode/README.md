@@ -51,6 +51,13 @@ These come from `forge-lsp`, a language server that is installed along with forg
 
 It only reads the text of the file: whether files exist or a dependency can be fetched is for forge to say, when you save.
 
+forge and `forge-lsp` find many of the same mistakes, and each shows once:
+
+- While the server has the manifest, its errors are the ones shown, and forge's of the same line and words are left out.
+- forge reads the file, not the editor: once the text differs from what it read, its errors and warnings are hidden until you save and it has read the file again.
+- forge's warnings, and errors that only it can find (such as `sources` that match nothing), show beside the server's.
+- Without the server, forge's show as they are, also while you type.
+
 The extension starts it when you first open a manifest in a trusted workspace. It takes the one `forge.lspPath` names, else the one next to forge (where a link leads), else the one on the PATH, and says so once if there is none. An update is picked up by itself, with no need to reload the window. On Windows a copy runs, kept in the extension's own storage, so that forge can be updated while VS Code is open. A server that ends is started again, up to 4 times in 3 minutes; what it says goes to the **Forge** output channel. If its version is not forge's, you are warned once.
 
 ## Sidebar
@@ -135,7 +142,7 @@ With one install there is nothing to do. With several it asks once, and saves th
 
 Everything but highlighting needs a forge newer than 0.4.0 (one that has `forge metadata`), installed on the same machine (in a remote window, on the remote one). Until it is released, build it from this repository. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge in the project folder is not looked for, unless your PATH has that folder. VS Code can apply your user settings to a remote window too (WSL, SSH, a container), where a path of your own system means nothing: set `forge.path` in that window's Remote settings, which win over the user ones (`forge` finds the one on the PATH).
 
-If forge is missing, too old or fails, nothing is underlined. The sidebar says so, with links to the releases page and to `forge.path`, and the **Forge** output channel says what was run and why it failed.
+If forge is missing, too old or fails, it underlines nothing. The sidebar says so, with links to the releases page and to `forge.path`, and the **Forge** output channel says what was run and why it failed.
 
 It asks forge about the project the sidebar shows (at first, the first `project.toml` of the workspace by path), and about each one you open or save. `build/` and `node_modules/` are not searched. In an untrusted workspace it never starts forge, so only highlighting works there.
 
@@ -158,7 +165,7 @@ It needs VS Code 1.100 or newer.
 
 ## Julia's Project.toml
 
-VS Code matches file names without regard to case, so Julia's `Project.toml` is highlighted as a forge manifest too. To undo that in a Julia project, add this to its `.vscode/settings.json`:
+VS Code matches file names without regard to case, so Julia's `Project.toml` is highlighted as a forge manifest too. Nothing else is done with it: `forge-lsp` is given files named exactly `project.toml`. To undo that in a Julia project, add this to its `.vscode/settings.json`:
 
 ```json
 {

@@ -32,7 +32,7 @@ let projects: ProjectStore | undefined;
 let server: LanguageServer | undefined;
 
 export function activate(context: vscode.ExtensionContext): Api {
-  const { store, refresh, output, forge } = watchProjects(context);
+  const { store, refresh, output, forge, problems } = watchProjects(context);
   projects = store;
   const ui = windowUi();
   const { provider: sidebar, switchOptions } = showSidebar(context, {
@@ -45,7 +45,7 @@ export function activate(context: vscode.ExtensionContext): Api {
   const builds = showTasks(context, { store, output, ui });
   const testing = showTesting(context, { store, builds });
   showCommands(context, { store, builds, output, ui });
-  const languageServer = showLanguageServer(context, { output, ui, forge });
+  const languageServer = showLanguageServer(context, { output, ui, forge, store, problems });
   server = languageServer;
   return { store, sidebar, switchOptions, statusBar, builds, testing, ui, languageServer };
 }

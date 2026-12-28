@@ -5,8 +5,8 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { forgePath, useForgeSetting } from './forge';
 import { stampOf, type ForgeAnswer } from './lspProgram';
-import { readMetadata, type Diagnostic, type Problem } from './metadata';
-import { underlines } from './problems';
+import { readMetadata, type Problem } from './metadata';
+import { ManifestProblems, isServed, type Underline } from './problems';
 import {
   ProjectStore,
   affectsProjects,
@@ -38,11 +38,23 @@ export interface Workspace {
   /** The `Forge` channel. */
   output: vscode.OutputChannel;
   forge: ForgeAnswers;
+  /** Forge's problems of the manifests, which forge-lsp also has a say in. */
+  problems: ManifestProblems;
 }
 
 export function watchProjects(context: vscode.ExtensionContext): Workspace {
   const output = vscode.window.createOutputChannel('Forge');
-  const problems = vscode.languages.createDiagnosticCollection('forge');
+  const collection = vscode.languages.createDiagnosticCollection('forge');
+  const problems = new ManifestProblems({
+    document: (manifest) => {
+      const document = servedDocument(manifest);
+      return document && { text: document.getText(), dirty: document.isDirty };
+    },
+    file: readText,
+    show: (manifest, underlines) => show(collection, manifest, underlines),
+  });
+  /** The text of each manifest that forge was last asked about. */
+  const asked = new Map<string, string>();
   useForgeSetting(() => vscode.workspace.getConfiguration('forge').get<string>('path'));
   const answered = new vscode.EventEmitter<ForgeAnswer>();
   let last: ForgeAnswer | undefined;
@@ -54,14 +66,16 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
     memento: context.workspaceState,
     load: async (manifest, profile, option) => {
       // Looked at before it runs: what replaces it meanwhile has not answered.
-      const asked = forgeNow();
+      const ran = forgeNow();
+      // Gone since: the errors go on the first line.
+      asked.set(manifest, readText(manifest) ?? '');
       const result = await readMetadata(manifest, { profile, option });
       if ('problem' in result) {
         log(output, result.problem);
       }
-      if (asked) {
+      if (ran) {
         last = {
-          ...asked,
+          ...ran,
           ...('metadata' in result
             ? { version: result.metadata.forge }
             : { problem: result.problem.kind }),
@@ -70,8 +84,14 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
       }
       return result;
     },
-    report: (manifest, diagnostics) => report(problems, manifest, diagnostics),
+    report: (manifest, diagnostics) =>
+      problems.report(manifest, diagnostics, asked.get(manifest) ?? ''),
   });
+  const update = ({ uri }: vscode.TextDocument) => {
+    if (uri.scheme === 'file') {
+      problems.update(uri.fsPath);
+    }
+  };
 
   const refresh = () =>
     vscode.window.withProgress({ location: { viewId: VIEW } }, () => store.refresh());
@@ -91,7 +111,9 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
   context.subscriptions.push(
     output,
     answered,
+    // Before what it sets.
     problems,
+    collection,
     store,
     later,
     watcher,
@@ -109,6 +131,10 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
     }),
     vscode.workspace.onDidOpenTextDocument(loadManifest),
     vscode.workspace.onDidSaveTextDocument(loadManifest),
+    vscode.workspace.onDidOpenTextDocument(update),
+    vscode.workspace.onDidCloseTextDocument(update),
+    // Also when it is saved, as it then has no changes.
+    vscode.workspace.onDidChangeTextDocument(({ document }) => update(document)),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('forge.path')) {
         refresh();
@@ -128,7 +154,7 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
     },
     onDidAnswer: answered.event,
   };
-  return { store, refresh, output, forge };
+  return { store, refresh, output, forge, problems };
 }
 
 /** The forge that would run now, and its stamp. */
@@ -167,7 +193,7 @@ function closeOutside(store: ProjectStore, closed: readonly vscode.Tab[]): void 
 }
 
 /** The manifests that these tabs have. */
-function manifestsOf(tabs: readonly vscode.Tab[]): string[] {
+export function manifestsOf(tabs: readonly vscode.Tab[]): string[] {
   return tabs.flatMap(({ input }) =>
     input instanceof vscode.TabInputText &&
     input.uri.scheme === 'file' &&
@@ -177,8 +203,16 @@ function manifestsOf(tabs: readonly vscode.Tab[]): string[] {
   );
 }
 
+/** The document of the manifest that forge-lsp is given, if there is one. */
+export function servedDocument(manifest: string): vscode.TextDocument | undefined {
+  return vscode.workspace.textDocuments.find(
+    (document) =>
+      !document.isClosed && isServed(document) && document.uri.fsPath === manifest,
+  );
+}
+
 /** Whether an editor has the file, in a tab that may be hidden. */
-function isOpen(file: string): boolean {
+export function isOpen(file: string): boolean {
   return vscode.window.tabGroups.all.some(({ tabs }) =>
     tabs.some(
       ({ input }) => input instanceof vscode.TabInputText && input.uri.fsPath === file,
@@ -200,25 +234,27 @@ async function findManifests(): Promise<string[]> {
     .map((uri) => uri.fsPath);
 }
 
-function report(
+function readText(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function show(
   problems: vscode.DiagnosticCollection,
   manifest: string,
-  diagnostics: readonly Diagnostic[],
+  underlines: readonly Underline[],
 ): void {
   const uri = vscode.Uri.file(manifest);
-  if (diagnostics.length === 0) {
+  if (underlines.length === 0) {
     problems.delete(uri);
     return;
   }
-  let text = '';
-  try {
-    text = fs.readFileSync(manifest, 'utf8');
-  } catch {
-    // Gone since forge read it: the errors go on the first line.
-  }
   problems.set(
     uri,
-    underlines(text, diagnostics).map(({ line, start, end, severity, message }) => {
+    underlines.map(({ line, start, end, severity, message }) => {
       const range = new vscode.Range(line, start, line, end);
       const diagnostic = new vscode.Diagnostic(range, message, SEVERITY[severity]);
       diagnostic.source = 'forge';

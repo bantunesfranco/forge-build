@@ -4,7 +4,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runTests } from '@vscode/test-electron';
-import { exe, forgeBin, remove, root, tempDir } from '../unit/support';
+import { forgeBin, lspBin, remove, root, tempDir } from '../unit/support';
 
 const BROKEN = '[workspace]\nname = 1\n';
 
@@ -192,17 +192,15 @@ async function main(): Promise<void> {
     engines: { vscode: string };
   };
   const forge = forgeBin();
+  // Which the extension finds beside forge, and the tests use.
+  lspBin();
   const temp = tempDir();
 
-  /**
-   * `open` is a file of the workspace to open instead of its folder. With
-   * `lsp`, forge-lsp is looked for as usual; else there is none, so that the
-   * problems of a manifest are those of `forge metadata` alone.
-   */
+  /** `open` is a file of the workspace to open instead of its folder. */
   async function suite(
     name: string,
     fill: (workspace: string) => void,
-    { trust = false, open = '', lsp = false } = {},
+    { trust = false, open = '' } = {},
   ) {
     const workspace = path.join(temp, name, 'workspace');
     const userData = path.join(temp, name, 'user-data');
@@ -211,7 +209,6 @@ async function main(): Promise<void> {
       path.join(userData, 'User', 'settings.json'),
       JSON.stringify({
         'forge.path': forge,
-        ...(lsp ? {} : { 'forge.lspPath': path.join(temp, exe('no-forge-lsp')) }),
         'security.workspace.trust.startupPrompt': 'never',
         'telemetry.telemetryLevel': 'off',
         // So that the tests see the extension save.
@@ -242,8 +239,7 @@ async function main(): Promise<void> {
     await suite(
       'untrusted',
       (workspace) => write(path.join(workspace, 'project.toml'), BROKEN),
-      // One would be found, so that none running says something.
-      { trust: true, lsp: true },
+      { trust: true },
     );
   } finally {
     remove(temp);

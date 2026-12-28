@@ -1,9 +1,11 @@
 // Runs forge-lsp for the manifests that are open, and says when it cannot. The
 // client of the protocol is Microsoft's, which is loaded only once one is run.
+// What the server says of a manifest also decides what of forge's shows there.
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import type { LanguageClient } from 'vscode-languageclient/node';
+import type { HandleDiagnosticsSignature, LanguageClient } from 'vscode-languageclient/node';
 import { ForgeStartError, findForge } from './forge';
 import {
   LspMissing,
@@ -15,9 +17,10 @@ import {
   type ForgeAnswer,
 } from './lspProgram';
 import { RESTARTS, Servers, endProcess, spawnServer, type Server } from './lspServers';
-import { debounce } from './projects';
+import { isServed, type ManifestProblems } from './problems';
+import { debounce, type ProjectStore } from './projects';
 import type { Ui } from './sidebar';
-import type { ForgeAnswers } from './workspace';
+import { isOpen, manifestsOf, servedDocument, type ForgeAnswers } from './workspace';
 
 type Library = typeof import('vscode-languageclient/node');
 
@@ -48,11 +51,21 @@ interface Host {
   output: vscode.OutputChannel;
   ui: Ui;
   forge: ForgeAnswers;
+  store: ProjectStore;
+  problems: ManifestProblems;
+}
+
+/** What the connection to a server hears of manifests. */
+interface Listener {
+  /** What the server says of a manifest now; returns what of that to show. */
+  said(uri: vscode.Uri, diagnostics: vscode.Diagnostic[]): vscode.Diagnostic[];
+  /** It has ended, and what it said with it. */
+  gone(): void;
 }
 
 export function showLanguageServer(
   context: vscode.ExtensionContext,
-  { output, ui, forge: answers }: Host,
+  { output, ui, forge: answers, store, problems }: Host,
 ): LanguageServer {
   const storage = context.globalStorageUri.fsPath;
   const config = () => vscode.workspace.getConfiguration('forge');
@@ -75,6 +88,25 @@ export function showLanguageServer(
     if (!disposed) {
       watchers = [...new Set(files)].map((file) => watchProgram(file, () => void restart()));
     }
+  };
+
+  /** As with forge's own: with no tab, only for a manifest of the workspace. */
+  const ofInterest = (uri: vscode.Uri) =>
+    isOpen(uri.fsPath) ||
+    (fs.existsSync(uri.fsPath) && vscode.workspace.getWorkspaceFolder(uri) !== undefined);
+
+  const listener: Listener = {
+    said: (uri, diagnostics) => {
+      const shown = ofInterest(uri) ? diagnostics : [];
+      problems.serverSaid(
+        uri.fsPath,
+        // Of one that it has closed, forge's are all there is.
+        servedDocument(uri.fsPath) &&
+          shown.map(({ range, message }) => ({ line: range.start.line, message })),
+      );
+      return shown;
+    },
+    gone: () => problems.serverGone(),
   };
 
   const servers = new Servers<Connection>(
@@ -103,7 +135,7 @@ export function showLanguageServer(
       // Before it is copied, so that no update goes unseen.
       watch(forge, program);
       const command = await runnable(program, storage);
-      return new Connection(program, command, forge, closed, output);
+      return new Connection(program, command, forge, closed, output, listener);
     },
     {
       started: (server) => {
@@ -218,13 +250,20 @@ export function showLanguageServer(
     }
   }
 
+  /**
+   * The server keeps a document for minutes after its tab is closed. Once the
+   * manifest is deleted or has left the workspace, what it says of it goes.
+   */
+  const drop = (manifest: string) => {
+    const uri = vscode.Uri.file(manifest);
+    if (!ofInterest(uri)) {
+      servers.running?.drop(uri);
+      problems.serverSaid(manifest, undefined);
+    }
+  };
+
   const open = (document: vscode.TextDocument) => {
-    if (
-      vscode.workspace.isTrusted &&
-      document.languageId === 'forge-manifest' &&
-      document.uri.scheme === 'file' &&
-      path.basename(document.uri.fsPath) === 'project.toml'
-    ) {
+    if (vscode.workspace.isTrusted && isServed(document)) {
       wanted = true;
       void servers.start();
     }
@@ -239,6 +278,9 @@ export function showLanguageServer(
   context.subscriptions.push(
     settled,
     answers.onDidAnswer(compare),
+    store.onDidDrop(drop),
+    // A deleted manifest is dropped while its tab may still be open.
+    vscode.window.tabGroups.onDidChangeTabs(({ closed }) => manifestsOf(closed).forEach(drop)),
     vscode.workspace.onDidOpenTextDocument(open),
     vscode.workspace.onDidGrantWorkspaceTrust(openAll),
     vscode.workspace.onDidChangeConfiguration((event) => {
@@ -296,6 +338,7 @@ class Connection implements Server {
     readonly forge: string,
     private readonly closed: () => void,
     private readonly output: vscode.OutputChannel,
+    private readonly listener: Listener,
   ) {}
 
   get pid(): number | undefined {
@@ -310,13 +353,25 @@ class Connection implements Server {
       await endProcess(child, 0);
       throw new Error('it was stopped');
     }
-    this.client = newClient(this.library, child, this.output);
+    this.client = newClient(this.library, child, this.output, (uri, diagnostics) =>
+      // Not what was on the way when it ended.
+      this.stopped ? undefined : this.listener.said(uri, diagnostics),
+    );
     await this.client.start();
     this.version = this.client.initializeResult?.serverInfo?.version;
   }
 
+  /** Takes back what it says of a manifest. */
+  drop(uri: vscode.Uri): void {
+    this.client?.diagnostics?.delete(uri);
+  }
+
   async stop(): Promise<void> {
-    this.stopped = true;
+    if (!this.stopped) {
+      this.stopped = true;
+      // The client takes its own problems back; this brings forge's.
+      this.listener.gone();
+    }
     const { client, child, library } = this;
     // The library cannot stop a client that is still starting, or has failed.
     const answered = client !== undefined && client.state === library?.State.Running;
@@ -333,6 +388,8 @@ function newClient(
   { LanguageClient, CloseAction, ErrorAction, RevealOutputChannelOn }: Library,
   child: ChildProcessWithoutNullStreams,
   output: vscode.OutputChannel,
+  /** What of the server's diagnostics to show; `undefined` for none of it. */
+  heard: (uri: vscode.Uri, diagnostics: vscode.Diagnostic[]) => vscode.Diagnostic[] | undefined,
 ): LanguageClient {
   /** What is wrong is said by this extension, once; the library only logs it. */
   class QuietClient extends LanguageClient {
@@ -367,6 +424,15 @@ function newClient(
         },
       },
       middleware: {
+        // The selector takes Julia's Project.toml too, on a system that VS Code
+        // ignores case on. The server ignores all else of what it never opened.
+        didOpen: (document, next) => (isServed(document) ? next(document) : Promise.resolve()),
+        handleDiagnostics: (uri, diagnostics, next: HandleDiagnosticsSignature) => {
+          const shown = heard(uri, diagnostics);
+          if (shown) {
+            next(uri, shown);
+          }
+        },
         provideCompletionItem: async (document, position, context, token, next) => {
           const result = await next(document, position, context, token);
           (Array.isArray(result) ? result : (result?.items ?? [])).forEach(suggestAfterDot);
