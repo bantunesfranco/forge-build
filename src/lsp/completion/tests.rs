@@ -229,7 +229,7 @@ fn keys_of_each_table() {
          subsystem timeout root remove."
     );
     let workspace = format!(
-        "{VISIBLE} sources features warnings warnings_as_errors opt name version c cxx requires \
+        "{VISIBLE} sources features warnings warnings_as_errors name version c cxx requires \
          remove."
     );
     let profile = "include defines flags link_flags system warnings warnings_as_errors opt \

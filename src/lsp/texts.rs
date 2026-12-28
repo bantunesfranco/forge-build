@@ -141,10 +141,6 @@ pub fn key(kind: TableKind, key: &str) -> std::option::Option<&'static KeyText> 
                 "`false`"
             )
         }
-        (Workspace, "opt") => text!(
-            "Has no effect here: every profile has an `opt` of its own, which wins. Set it in a \
-             `[profile.<name>]` table or in a target."
-        ),
         (Profile, "opt") => text!(
             "How much the compiler optimizes in this profile, dependencies too. A target's own \
              `opt` wins.",

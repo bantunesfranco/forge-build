@@ -220,7 +220,7 @@ const TEST_SCALARS: &[&str] = &[
     "subsystem",
     "timeout",
 ];
-const WORKSPACE_SCALARS: &[&str] = &["warnings", "warnings_as_errors", "opt"];
+const WORKSPACE_SCALARS: &[&str] = &["warnings", "warnings_as_errors"];
 const WORKSPACE_PLAIN: &[&str] = &["name", "version", "c", "cxx", "requires"];
 const PROFILE_VIS_LISTS: &[&str] = &["include", "defines", "flags", "link_flags", "system"];
 const PROFILE_SCALARS: &[&str] = &[
@@ -1092,7 +1092,21 @@ fn parse_workspace(v: Option<&toml::Value>, errors: &mut Vec<ConfigError>) -> Wo
         ));
         return empty();
     };
-    let mut entries = parse_entries(origin, body, &WORKSPACE_RULES, errors);
+    let mut body = body.clone();
+    body.retain(|raw, _| {
+        let is_opt = holder(raw) == "opt";
+        if is_opt {
+            errors.push(ConfigError::at_key(
+                origin,
+                raw,
+                format!(
+                    "`{raw}` has no effect here, because every profile sets its own; put it in `[profile.<name>]` or in a target"
+                ),
+            ));
+        }
+        !is_opt
+    });
+    let mut entries = parse_entries(origin, &body, &WORKSPACE_RULES, errors);
 
     let mut string = |name| keep(errors, take_string(origin, &mut entries, name)).flatten();
     let name = string("name").unwrap_or_default();

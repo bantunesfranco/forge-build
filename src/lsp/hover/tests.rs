@@ -68,12 +68,6 @@ fn keys() {
             "**`opt`** · library",
             "Takes: `none`",
         ),
-        (
-            "[workspace]\nop|t",
-            "opt",
-            "**`opt`** · workspace",
-            "no effect",
-        ),
         ("[profile.p]\nop|t", "opt", "**`opt`** · profile", "speed"),
         ("[lib.a]\nki|nd", "kind", "**`kind`** · library", "`shared`"),
         (

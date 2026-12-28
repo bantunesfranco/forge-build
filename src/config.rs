@@ -668,6 +668,33 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_the_workspace_is_refused() {
+        assert_errors(
+            concat!(
+                "[workspace]\n",
+                "warnings = \"high\"\n",
+                "opt = \"speed\"\n",
+                "opt.windows = 3\n",
+                "[profile.debug]\n",
+                "opt = \"size\"\n",
+                "[lib.a]\n",
+                "sources = [\"a.c\"]\n",
+                "opt.windows = \"max\"\n",
+            ),
+            &[
+                (
+                    3,
+                    "workspace: `opt` has no effect here, because every profile sets its own; put it in `[profile.<name>]` or in a target",
+                ),
+                (
+                    4,
+                    "workspace: `opt.windows` has no effect here, because every profile sets its own; put it in `[profile.<name>]` or in a target",
+                ),
+            ],
+        );
+    }
+
+    #[test]
     fn two_unknown_names_in_one_list_are_two_errors() {
         assert_errors(
             "[bin.a]\ndeps = [\"x\", \"y\", \"x\"]\n",

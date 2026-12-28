@@ -13,6 +13,7 @@
 ### Changed
 
 - forge reports every mistake in a manifest at once, not only the first one: `forge build` and the other commands list them all, and `forge metadata` puts each in `diagnostics`. While the file is not valid TOML, only syntax errors are reported, and some of those only show once a broken line before them is right.
+- `opt` in `[workspace]` is an error. It never had an effect, because every profile sets its own. Remove it, or put it in a `[profile.<name>]` table or in a target.
 - `forge --help` is easier to read: every command has a description of one line, `build`, `clean` and `graph` too, which had none, and `-m` has one. The longer texts are in `forge COMMAND --help`. The commands are listed in a new order, the everyday ones first.
 
 ### Fixed
