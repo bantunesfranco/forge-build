@@ -26,16 +26,16 @@ pub fn definition(doc: &Document, at: Position) -> std::option::Option<Range> {
     };
     let name = match lookup {
         Some((lookup, _)) => Name::Option(lookup.strip_prefix("option.")?.to_owned()),
-        None => name_at(&place)?,
+        None => name_at(doc, &place)?,
     };
     Some(doc.range(declaration(doc, &name)?.header.clone()))
 }
 
 /// The name that a list entry or a feature header at `place` is.
-pub(super) fn name_at(place: &Place) -> std::option::Option<Name> {
+pub(super) fn name_at(doc: &Document, place: &Place) -> std::option::Option<Name> {
     match place {
         Place::Header { before, word } if before.len() == 1 && before[0] == "feature" => {
-            Some(Name::Option(word.text.clone()))
+            Some(Name::Option(doc.decoded(word)))
         }
         Place::Value {
             table,
@@ -48,8 +48,8 @@ pub(super) fn name_at(place: &Place) -> std::option::Option<Name> {
             let rules = kind.rules();
             let parsed = parse_key(key, |name| rules.rule(name)).ok()?;
             match schema::values(kind, &parsed.name) {
-                Values::Names(NameKind::Dependencies) => Some(Name::Dependency(word.text.clone())),
-                Values::Names(NameKind::Features) => Some(Name::Feature(word.text.clone())),
+                Values::Names(NameKind::Dependencies) => Some(Name::Dependency(doc.decoded(word))),
+                Values::Names(NameKind::Features) => Some(Name::Feature(doc.decoded(word))),
                 _ => None,
             }
         }

@@ -610,6 +610,26 @@ mod tests {
     }
 
     #[test]
+    fn a_dependency_that_cannot_be_read_still_has_its_lookups_checked() {
+        let src = "[dependency.d]\nkind = 3\npath = \"${bogus}\"\nfind = \"${nope}\"\n";
+        let found = errors(src);
+        let lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, [2, 3, 4], "{found:?}");
+        assert!(found[1].1.contains("bogus"), "{found:?}");
+        // As for one that can be read.
+        let readable = errors("[dependency.d]\nkind = \"sources\"\npath = \"${bogus}\"\n");
+        assert_eq!(readable, found[1..2]);
+    }
+
+    #[test]
+    fn a_broken_test_of_a_library_still_counts_as_declared() {
+        let found = errors("[lib.a.test]\nu = 1\n[bin.b]\ndeps = [\"a/u\"]\n");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[1].1.contains("test"), "{found:?}");
+        assert!(!found[1].1.contains("unknown dependency"), "{found:?}");
+    }
+
+    #[test]
     fn a_broken_feature_still_counts_as_declared() {
         assert_errors(
             "[feature.f]\nbogus = 1\n[bin.game]\nfeatures = [\"f\"]\n",

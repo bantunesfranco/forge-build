@@ -218,9 +218,27 @@ describe('the forge-lsp program', function () {
       assert.deepEqual(fs.readdirSync(path.dirname(copies[0])), ['forge-lsp.exe']);
     });
 
+    /** As if it had last been asked for long ago. */
+    const age = (copy: string) => {
+      const old = new Date(2000, 0, 1);
+      fs.utimesSync(path.dirname(copy), old, old);
+    };
+
+    it('leaves a copy that another window may be about to run', async () => {
+      const program = install(at('bin'));
+      const bytes = fs.readFileSync(program);
+      const first = await runnable(program, storage(), 'win32');
+      age(first);
+      // Asked for again, so that it is not old any more.
+      await runnable(program, storage(), 'win32');
+      update(program);
+      await runnable(program, storage(), 'win32');
+      assert.deepEqual(fs.readFileSync(first), bytes);
+    });
+
     it('removes the copies of other versions', async () => {
       const program = install(at('bin'));
-      await runnable(program, storage(), 'win32');
+      age(await runnable(program, storage(), 'win32'));
       update(program);
       const copy = await runnable(program, storage(), 'win32');
       assert.deepEqual(folders(), [hash(program)]);
@@ -235,6 +253,7 @@ describe('the forge-lsp program', function () {
       const first = await runnable(program, storage());
       const server = await running(first);
       update(program);
+      age(first);
       try {
         const second = await runnable(program, storage());
         assert.equal(folders().length, 2);

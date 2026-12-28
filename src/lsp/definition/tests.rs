@@ -42,6 +42,12 @@ fn from_a_name_to_the_table_that_declares_it() {
             "0 [option.simd]",
         ),
         ("[feature.si|md.neon]", "0 [option.simd]"),
+        // Written with an escape.
+        ("[bin.a]\ndeps = [\"\\u0065ng|ine\"]", "9 [lib.engine]"),
+        (
+            "[bin.a]\nfeatures = [\"\\u0065xt|ra\"]",
+            "4 [feature.extra]",
+        ),
     ] {
         let text = format!("{DECLARED}{rest}");
         assert_eq!(found(&text).as_deref(), Some(expected), "{rest}");

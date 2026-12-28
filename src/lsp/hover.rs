@@ -28,15 +28,15 @@ fn find(doc: &Document, offset: usize) -> Hover {
             table,
             before,
             word,
-        } => match inline_table(table) {
+        } => match inline_table(doc, table) {
             Some((base, key, rest)) => {
                 let kind = TableKind::of(base)?;
                 let below = [rest, before].concat();
-                (inner_key(kind, key, &below, &word.text)?, word)
+                (inner_key(kind, key, &below, &doc.decoded(word))?, word)
             }
             None => {
                 let kind = TableKind::of(table)?;
-                (key(kind, before, &word.text)?, word)
+                (key(kind, before, &doc.decoded(word))?, word)
             }
         },
         Place::InlineKey {
@@ -46,9 +46,9 @@ fn find(doc: &Document, offset: usize) -> Hover {
             word,
             ..
         } => {
-            let (table, key, below) = in_value(table, key, inside);
+            let (table, key, below) = in_value(doc, table, key, inside);
             (
-                inner_key(TableKind::of(table)?, key, &below, &word.text)?,
+                inner_key(TableKind::of(table)?, key, &below, &doc.decoded(word))?,
                 word,
             )
         }
@@ -62,9 +62,9 @@ fn find(doc: &Document, offset: usize) -> Hover {
             if let Some((name, bytes)) = lookup_at(word, offset) {
                 return Some((lookup(doc, name)?, bytes));
             }
-            match name_at(&place) {
+            match name_at(doc, &place) {
                 Some(name) => (declared(doc, &name)?, word),
-                None => (value(table, key, inside, &word.text)?, word),
+                None => (value(doc, table, key, inside, &doc.decoded(word))?, word),
             }
         }
         Place::Nothing => return None,
@@ -75,11 +75,12 @@ fn find(doc: &Document, offset: usize) -> Hover {
 /// The table of the key that the place is below, that key, and what leads on
 /// from it: a table written for a key is part of it.
 fn in_value<'a>(
+    doc: &Document,
     table: &'a [String],
     key: &'a str,
     inside: &[String],
 ) -> (&'a [String], &'a str, Vec<String>) {
-    match inline_table(table) {
+    match inline_table(doc, table) {
         Some((base, outer, rest)) => (base, outer, within(rest, key, inside)),
         None => (table, key, inside.to_vec()),
     }
@@ -242,12 +243,13 @@ fn inner_key(
 
 /// The value `word` of `key` in `table`, or an entry of its list.
 fn value(
+    doc: &Document,
     table: &[String],
     key: &str,
     inside: &[String],
     word: &str,
 ) -> std::option::Option<String> {
-    let (table, key, below) = in_value(table, key, inside);
+    let (table, key, below) = in_value(doc, table, key, inside);
     let kind = TableKind::of(table)?;
     let rules = kind.rules();
     let parsed = parse_key(key, |name| rules.rule(name)).ok()?;
@@ -376,7 +378,7 @@ fn header(doc: &Document, at: usize, word: &Word) -> std::option::Option<String>
     let path = &symbol.path;
     let name = path.get(at)?;
     // `[dependency.d.alias]` is the key `alias` written as a table.
-    let table = match inline_table(path) {
+    let table = match inline_table(doc, path) {
         Some((base, outer, _)) if at >= base.len() => {
             let kind = TableKind::of(base)?;
             return match at - base.len() {

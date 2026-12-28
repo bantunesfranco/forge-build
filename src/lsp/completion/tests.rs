@@ -740,6 +740,60 @@ fn replace_is_what_is_typed() {
 
 /// LSP also ends a line at a `\r` alone, which a word here can have in it.
 #[test]
+fn what_follows_the_word_stays_and_fits() {
+    let declared = |rest: &str| format!("[lib.engine]\n[lib.other]\n{rest}");
+    // The rest of a header is not written twice.
+    for (rest, label, expected) in [
+        (
+            "[lib.eng|ine.test.unit]",
+            "engine.test.",
+            "[lib.engine|.test.unit]",
+        ),
+        (
+            "[li|b.engine.test.unit]",
+            "lib.engine.test.",
+            "[lib|.engine.test.unit]",
+        ),
+        ("[lib.eng|.unit]", "engine.test.", "[lib.engine.test|.unit]"),
+    ] {
+        assert_eq!(choose(&declared(rest), label), declared(expected), "{rest}");
+    }
+    let found = labels(&declared("[li|b.engine.test.unit]"));
+    assert!(!found.contains(&"lib.other.test.".to_owned()), "{found:?}");
+
+    // The rest of a key has to go with what is put before it.
+    let found = labels("[lib.a]\ndefines.|public.windows = []");
+    assert_eq!(found, ["public", "private"]);
+    let found = labels("[lib.a]\n|defines.public = []");
+    assert!(found.contains(&"flags".to_owned()), "{found:?}");
+    assert!(!found.contains(&"sources".to_owned()), "{found:?}");
+    assert!(!found.contains(&"remove.".to_owned()), "{found:?}");
+    // One that fits nothing rules nothing out.
+    let found = labels("[lib.a]\n|defines.windws = []");
+    assert!(found.contains(&"sources".to_owned()), "{found:?}");
+}
+
+#[test]
+fn a_quote_that_cannot_hold_the_value_is_not_opened() {
+    let option = |values: &str, rest: &str| {
+        format!("[option.o]\ntype = \"enum\"\nvalues = [{values}]\ndefault = {rest}")
+    };
+    assert!(labels(&option("\"can't\"", "ca|'")).is_empty());
+    assert!(labels(&option("'a\"b'", "a|\"")).is_empty());
+    let text = option("\"cant\"", "ca|'");
+    assert_eq!(choose(&text, "cant"), option("\"cant\"", "'cant|'"));
+}
+
+#[test]
+fn an_option_value_may_have_the_name_of_a_key() {
+    let option = "[option.mode]\ntype = \"enum\"\nvalues = [\"when\"]\n";
+    let found = labels(&format!("{option}[feature.mode.when]\n|"));
+    assert!(found.contains(&"defines".to_owned()), "{found:?}");
+    // Of a feature that is no option's it is the guard.
+    assert_eq!(labels("[feature.f.when]\n|"), ["os", "compiler", "arch"]);
+}
+
+#[test]
 fn a_word_over_two_lines_is_not_replaced() {
     check(&[("[\"a\rb|", ""), ("[\"a\r|b\"]", "")]);
 }

@@ -523,7 +523,8 @@ pub(crate) fn read_manifest(t: toml::Table, errors: &mut Vec<ConfigError>) -> (M
             }
             let body = match kind {
                 TargetKind::Lib => {
-                    let (rest, scoped) = split_lib_tests(&origin, name, body, errors);
+                    let (rest, scoped) =
+                        split_lib_tests(&origin, name, body, errors, &mut unread.tests);
                     for (test, test_body) in scoped {
                         let decl = parse_test(
                             format!("{origin}.test.{test}"),
@@ -631,6 +632,7 @@ fn split_lib_tests<'a>(
     lib: &str,
     body: &'a toml::Table,
     errors: &mut Vec<ConfigError>,
+    unread: &mut BTreeSet<String>,
 ) -> (toml::Table, Vec<ScopedTest<'a>>) {
     let mut rest = toml::Table::new();
     let mut scoped = Vec::new();
@@ -656,12 +658,15 @@ fn split_lib_tests<'a>(
             keep(errors, check_test_name(&test_origin, name));
             match test.as_table() {
                 Some(test) => scoped.push((name, test)),
-                None => errors.push(ConfigError::invalid(
-                    format!("{origin}.test"),
-                    format!(
-                        "`{name}` is not a test table: the tests of `{origin}` are written `[lib.{lib}.test.<name>]`"
-                    ),
-                )),
+                None => {
+                    unread.insert(format!("{lib}/{name}"));
+                    errors.push(ConfigError::invalid(
+                        format!("{origin}.test"),
+                        format!(
+                            "`{name}` is not a test table: the tests of `{origin}` are written `[lib.{lib}.test.<name>]`"
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -1399,6 +1404,11 @@ fn parse_dependency(
     errors: &mut Vec<ConfigError>,
 ) -> Result<DependencyDecl, Table> {
     let mut entries = parse_entries(origin, body, &DEPENDENCY_RULES, errors);
+    // Their lookups are checked, also where the dependency cannot be read.
+    let lookups: Vec<Entry> = (entries.iter())
+        .filter(|e| matches!(e.raw_key.as_str(), "path" | "find") && e.value.is_str())
+        .cloned()
+        .collect();
     let mut string = |name, errors: &mut Vec<ConfigError>| {
         keep(errors, take_string(origin, &mut entries, name)).flatten()
     };
@@ -1491,7 +1501,7 @@ fn parse_dependency(
         !bad
     });
 
-    let settings = Table {
+    let mut settings = Table {
         origin: origin.into(),
         entries,
     };
@@ -1505,7 +1515,10 @@ fn parse_dependency(
             expose,
             settings,
         }),
-        _ => Err(settings),
+        _ => {
+            settings.entries.extend(lookups);
+            Err(settings)
+        }
     }
 }
 

@@ -427,6 +427,7 @@ function newClient(
         // The selector takes Julia's Project.toml too, on a system that VS Code
         // ignores case on. The server ignores all else of what it never opened.
         didOpen: (document, next) => (isServed(document) ? next(document) : Promise.resolve()),
+        didChange: (event, next) => (isServed(event.document) ? next(event) : Promise.resolve()),
         handleDiagnostics: (uri, diagnostics, next: HandleDiagnosticsSignature) => {
           const shown = heard(uri, diagnostics);
           if (shown) {

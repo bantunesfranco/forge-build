@@ -19,9 +19,6 @@
 ### Fixed
 
 - A value with hundreds of arrays or inline tables within each other is an error. `forge` crashed on it.
-
-### Fixed
-
 - A file saved within a few milliseconds of the build is recorded, so the next build no longer compiles what uses it again. This happened to scripts that write a file and build at once.
 
 ## 0.4.0

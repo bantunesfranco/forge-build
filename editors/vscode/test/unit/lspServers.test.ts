@@ -249,11 +249,13 @@ function initialize(child: ChildProcessWithoutNullStreams): Promise<unknown> {
   const message = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   child.stdin.write(`Content-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`);
   return new Promise((resolve, reject) => {
-    let out = '';
+    let out = Buffer.alloc(0);
     child.stdout.on('data', (chunk: Buffer) => {
-      out += chunk.toString('utf8');
-      const body = out.slice(out.indexOf('\r\n\r\n') + 4);
-      if (out.includes('\r\n\r\n') && body.endsWith('}')) {
+      out = Buffer.concat([out, chunk]);
+      const start = out.indexOf('\r\n\r\n') + 4;
+      const length = Number(/Content-Length: (\d+)/.exec(out.toString('latin1'))?.[1]);
+      if (start >= 4 && out.length >= start + length) {
+        const body = out.subarray(start, start + length).toString('utf8');
         resolve((JSON.parse(body) as { result: unknown }).result);
       }
     });

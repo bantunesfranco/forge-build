@@ -9,6 +9,8 @@ import type { Problem } from './metadata';
 const LSP = { key: 'forge.lspPath', program: 'forge-lsp' };
 /** How long between two looks at a program. */
 const LOOK_MS = 2_000;
+/** How long a copy is left alone, as another window may be about to run it. */
+const FRESH_MS = 60_000;
 
 /** There is no forge-lsp to run. */
 export class LspMissing extends Error {
@@ -75,7 +77,8 @@ export function findLsp(
 /**
  * What to start for `program`. Windows does not let a running program be
  * replaced, so there it is a copy in a folder of `storage` named after its
- * bytes; the copies of other versions go, unless one is running.
+ * bytes; the copies of other versions go, unless one is running or was asked for
+ * just now.
  */
 export async function runnable(
   program: string,
@@ -109,11 +112,17 @@ export async function runnable(
       }
     }
   }
+  // The time of a folder says when its copy was last asked for.
+  const now = new Date();
+  await fs.promises.utimes(path.dirname(copy), now, now).catch(() => {});
   for (const other of await fs.promises.readdir(folders)) {
-    if (other !== name) {
-      await fs.promises
-        .rm(path.join(folders, other), { recursive: true, force: true })
-        .catch(() => {});
+    const folder = path.join(folders, other);
+    const asked = await fs.promises.stat(folder).then(
+      ({ mtimeMs }) => mtimeMs,
+      () => 0,
+    );
+    if (other !== name && now.getTime() - asked > FRESH_MS) {
+      await fs.promises.rm(folder, { recursive: true, force: true }).catch(() => {});
     }
   }
   return copy;

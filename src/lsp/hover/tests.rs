@@ -35,6 +35,26 @@ fn none(cases: &[&str]) {
 }
 
 #[test]
+fn escapes_are_read_as_forge_reads_them() {
+    check(&[
+        (
+            "[lib.a]\n\"warn\\u0069|ngs\" = \"high\"",
+            "warn\\u0069ngs",
+            "**`warnings`** · library",
+            "",
+        ),
+        (
+            "[lib.a]\nkind = \"sh\\u0061|red\"",
+            "sh\\u0061red",
+            "**`shared`** · `kind`",
+            "",
+        ),
+    ]);
+    // In single quotes there are none.
+    none(&["[lib.a]\n'warn\\u0069|ngs' = \"high\""]);
+}
+
+#[test]
 fn the_layout() {
     let (markdown, _) = hovered("[bin.a]\nwarn|ings = \"high\"").unwrap();
     assert_eq!(

@@ -136,6 +136,17 @@ impl<'a> Cursor<'a> {
         rest.trim_start()
     }
 
+    /// The segments that follow the word in its header or key, as far as they are
+    /// written.
+    fn following(&self) -> Vec<&'a str> {
+        let rest = self.after();
+        let rest = rest.split(['=', ']', '#']).next().unwrap_or_default();
+        (rest.split('.').skip(1))
+            .map(|segment| segment.trim().trim_matches(['"', '\'']))
+            .take_while(|segment| !segment.is_empty())
+            .collect()
+    }
+
     /// The tables, but for the one whose header the cursor is in.
     fn others(&self) -> impl Iterator<Item = &'a [String]> {
         let doc = self.doc;
@@ -195,8 +206,7 @@ impl<'a> Cursor<'a> {
         // A feature that is an option's takes one table per value, and no keys.
         if let [section, name] = table
             && section == "feature"
-            && (self.doc.tables().iter())
-                .any(|s| matches!(&s.path[..], [o, found, ..] if o == "option" && found == name))
+            && self.doc.declares_option(name)
         {
             return None;
         }
@@ -256,6 +266,7 @@ impl<'a> Cursor<'a> {
             _ => Vec::new(),
         };
         let more = self.after().starts_with('.');
+        let following = self.following();
         found
             .into_iter()
             .filter_map(|(names, open)| {
@@ -267,8 +278,19 @@ impl<'a> Cursor<'a> {
                     let [name] = names[..] else { return None };
                     self.string(name)?
                 } else if more {
-                    // What follows has its dot, and needs a name before it.
-                    open.then(|| written.join("."))?
+                    // What follows has its dot, and needs a name before it. What
+                    // of the names is there already is not written again.
+                    let there = (1..names.len())
+                        .find(|&at| following.starts_with(&names[at..]))
+                        .unwrap_or(names.len());
+                    if names.len() > 1 && there == names.len() && !following.is_empty() {
+                        let whole: Vec<String> = (before.iter().map(String::as_str))
+                            .chain(names.iter().chain(&following).copied())
+                            .map(str::to_owned)
+                            .collect();
+                        schema::of_header(&whole)?;
+                    }
+                    open.then(|| written[..there].join("."))?
                 } else {
                     format!("{}{dot}", written.join("."))
                 };
@@ -322,7 +344,7 @@ impl<'a> Cursor<'a> {
                 _ => Vec::new(),
             };
         }
-        if let Some((base, key, rest)) = inline_table(table) {
+        if let Some((base, key, rest)) = inline_table(self.doc, table) {
             let inside = [rest, before].concat();
             return self.inline_keys(base, key, &inside, &self.written(table));
         }
@@ -340,11 +362,19 @@ impl<'a> Cursor<'a> {
             suffixes()
         };
         let prefix: String = before.iter().map(|s| format!("{s}.")).collect();
+        // The rest of the key stays, and has to fit what goes before it, unless
+        // it fits nothing.
+        let following: String = (self.following().iter()).map(|s| format!(".{s}")).collect();
+        let fits = |segment: &str| parses(&format!("{prefix}{segment}{following}"));
+        let any_fits = candidates.iter().any(|(segment, ..)| fits(segment));
         let mut offers: Vec<Offer> = candidates
             .into_iter()
             .filter_map(|(segment, item, detail)| {
                 let key = format!("{prefix}{segment}");
-                if !parses(&key) || self.ruled_out(table, kind, &key, &written) {
+                if !parses(&key)
+                    || (any_fits && !fits(segment))
+                    || self.ruled_out(table, kind, &key, &written)
+                {
                     None
                 } else if !written.contains(&key) {
                     Some(self.key(segment, item, detail))
@@ -355,7 +385,8 @@ impl<'a> Cursor<'a> {
                 }
             })
             .collect();
-        if before.is_empty() && rules.names().any(|name| parses(&format!("remove.{name}"))) {
+        let removes = rules.names().any(|name| parses(&format!("remove.{name}")));
+        if before.is_empty() && removes && (following.is_empty() || !any_fits || fits("remove")) {
             offers.push(self.dotted("remove", ItemKind::Key, texts::REMOVE));
         }
         offers
@@ -406,18 +437,19 @@ impl<'a> Cursor<'a> {
     /// own. `None` if those cannot hold it.
     fn string(&self, value: &str) -> Option<String> {
         let text = self.doc.text();
+        let holds = |quote| match quote {
+            '\'' => !value.contains('\''),
+            _ => !value.contains(['"', '\\']),
+        };
         if self.word.quoted {
-            let holds = match text[..self.word.bytes.start].ends_with('\'') {
-                true => !value.contains('\''),
-                false => !value.contains(['"', '\\']),
-            };
-            return holds.then(|| value.to_owned());
+            let single = text[..self.word.bytes.start].ends_with('\'');
+            return holds(if single { '\'' } else { '"' }).then(|| value.to_owned());
         }
-        Some(match text[self.word.bytes.end..].chars().next() {
+        match text[self.word.bytes.end..].chars().next() {
             // A quote closes what has none to open it.
-            Some(quote @ ('"' | '\'')) => format!("{quote}{value}"),
-            _ => toml::Value::from(value).to_string(),
-        })
+            Some(quote @ ('"' | '\'')) => holds(quote).then(|| format!("{quote}{value}")),
+            _ => Some(toml::Value::from(value).to_string()),
+        }
     }
 
     /// The strings `values`, each with its detail; `list` puts the brackets of
@@ -455,7 +487,7 @@ impl<'a> Cursor<'a> {
 
     /// Where the value of `key` goes, or an entry of it.
     fn value(&self, table: &[String], key: &str, inside: &[String], in_array: bool) -> Vec<Offer> {
-        if let Some((base, outer, rest)) = inline_table(table) {
+        if let Some((base, outer, rest)) = inline_table(self.doc, table) {
             return self.value(base, outer, &within(rest, key, inside), in_array);
         }
         let Some(kind) = self.kind(table) else {
@@ -564,7 +596,7 @@ impl<'a> Cursor<'a> {
         inside: &[String],
         written: &BTreeSet<String>,
     ) -> Vec<Offer> {
-        if let Some((base, outer, rest)) = inline_table(table) {
+        if let Some((base, outer, rest)) = inline_table(self.doc, table) {
             return self.inline_keys(base, outer, &within(rest, key, inside), written);
         }
         let Some(kind) = self.kind(table) else {
@@ -608,8 +640,18 @@ impl<'a> Cursor<'a> {
 
 /// `[dependency.d.alias]` writes the table that is the value of `alias` as one
 /// of its own: the table of the key, the key, and what is within.
-pub(super) fn inline_table(table: &[String]) -> Option<(&[String], &str, &[String])> {
+pub(super) fn inline_table<'a>(
+    doc: &Document,
+    table: &'a [String],
+) -> Option<(&'a [String], &'a str, &'a [String])> {
+    // Below a feature that is an option's are the values of the option, whatever
+    // they are called.
+    let variants = matches!(table, [section, name, ..]
+        if section == "feature" && doc.declares_option(name));
     (1..table.len().min(5)).find_map(|at| {
+        if variants && at == 2 {
+            return None;
+        }
         let kind = TableKind::of(&table[..at])?;
         let key = table[at].as_str();
         (TABLE_VALUED.contains(&key) && kind.rules().rule(key).is_some()).then(|| {

@@ -486,6 +486,13 @@ fn an_unfinished_line_does_not_take_what_is_below() {
 }
 
 #[test]
+fn an_open_string_ends_before_a_header_with_a_quoted_section() {
+    let text = "[option.o]\ndoc = \"\"\"\n[\"lib\".b]\nsources = [\"b.c\"]\n";
+    assert_eq!(keys(text, "option.o"), ["doc"]);
+    assert_eq!(keys(text, "lib.b"), ["sources"]);
+}
+
+#[test]
 fn an_unfinished_header_does_not_take_what_is_below() {
     for typed in ["[", "[li", "[lib.", "[lib.x", "[[", "[lib.x]]", "[\"x"] {
         let text = format!("[lib.a]\n{typed}\nkind = \"static\"\n[lib.b]\ndeps = []\n");

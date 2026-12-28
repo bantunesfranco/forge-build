@@ -155,6 +155,24 @@ impl Document {
         Reader::new(&self.text, self.path(table)).read(events, offset)
     }
 
+    /// The text of `word` as forge reads it, without the escapes of a string.
+    pub fn decoded(&self, word: &Word) -> String {
+        let escaped =
+            word.quoted && word.text.contains('\\') && self.text[..word.bytes.start].ends_with('"');
+        let read = escaped.then(|| format!("\"{}\"", word.text).parse::<toml::Value>());
+        match read {
+            Some(Ok(toml::Value::String(text))) => text,
+            _ => word.text.clone(),
+        }
+    }
+
+    /// Whether a table declares the option `name`, or one below it does.
+    pub fn declares_option(&self, name: &str) -> bool {
+        (self.symbols.iter()).any(
+            |s| matches!(&s.path[..], [section, found, ..] if section == "option" && found == name),
+        )
+    }
+
     /// Every table header, in order, also one that is not finished.
     pub fn tables(&self) -> &[Symbol] {
         &self.symbols
@@ -324,8 +342,9 @@ fn starts_entry(tokens: &[Token]) -> bool {
     let table = kinds.next_if_eq(&LeftSquareBracket).is_some();
     if table {
         kinds.next_if_eq(&LeftSquareBracket);
-        // Quotes in brackets are rather an entry of an array.
-        if kinds.peek() != Some(&Atom) {
+        // A string alone in brackets is rather an entry of an array.
+        let mut ahead = kinds.clone();
+        if ahead.next() != Some(Atom) && ahead.next() != Some(Dot) {
             return false;
         }
     }
