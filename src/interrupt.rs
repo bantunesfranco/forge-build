@@ -21,9 +21,9 @@
 
 use std::{
     io::{self, Read},
-    process::{Command, ExitStatus, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     },
     thread,
@@ -499,7 +499,7 @@ fn output_unless(command: &mut Command, interrupt: &Interrupt) -> io::Result<Out
     if stopping {
         return Err(io::Error::other("interrupted"));
     }
-    let child = command.spawn()?;
+    let child = start(command)?;
     #[cfg(unix)]
     let recorded = PROCESSES.record(&PROCESS, child.id() as i32, send);
     drop(spawning);
@@ -508,6 +508,17 @@ fn output_unless(command: &mut Command, interrupt: &Interrupt) -> io::Result<Out
     #[cfg(unix)]
     drop(recorded);
     out
+}
+
+/// Starts `command`; every process forge captures the output of is started by
+/// this. On macOS one start waits for another: a pipe is created there and only
+/// then kept from other processes, so one started in between would hold it
+/// open, and forge would wait for that process too.
+pub(crate) fn start(command: &mut Command) -> io::Result<Child> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _one = cfg!(target_vendor = "apple")
+        .then(|| STARTING.lock().unwrap_or_else(PoisonError::into_inner));
+    command.spawn()
 }
 
 /// `kill(2)`. Safe to call from the signal handler.
@@ -821,6 +832,40 @@ mod tests {
         ] {
             assert!(!ended_by_ctrl_c(code, signal), "{code:?} {signal:?}");
         }
+    }
+
+    /// A program that has ended is not waited for longer because another one,
+    /// started at the same moment, still runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_ended_does_not_wait_for_one_started_with_it() {
+        const SLOW: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let interrupt = Interrupt::new();
+        let (done, finished) = mpsc::channel();
+        thread::scope(|s| {
+            for i in 0..2 * SLOW {
+                let (dir, interrupt, done) = (dir.path(), &interrupt, done.clone());
+                s.spawn(move || {
+                    if i % 2 == 0 {
+                        let wait = "until [ -e go ]; do sleep 0.05; done";
+                        let mut slow = Command::new("sh");
+                        slow.args(["-c", wait]).current_dir(dir);
+                        output_unless(&mut slow, interrupt).unwrap();
+                    } else {
+                        for _ in 0..20 {
+                            output_unless(&mut Command::new("true"), interrupt).unwrap();
+                        }
+                        done.send(()).unwrap();
+                    }
+                });
+            }
+            let ended = (0..SLOW)
+                .filter(|_| finished.recv_timeout(Duration::from_secs(60)).is_ok())
+                .count();
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            assert_eq!(ended, SLOW);
+        });
     }
 
     /// The loops set the flag when a child reports a Ctrl-C before the handler

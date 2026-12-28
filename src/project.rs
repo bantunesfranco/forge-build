@@ -19,8 +19,8 @@ use crate::{
     configure::{
         configure,
         model::{
-            Configured, Invocation, TestEffective, TestUnit, UnitKind, effective, link_reach,
-            test_effective,
+            Configured, Invocation, TestEffective, TestUnit, UnitKind, effective, link_lang,
+            link_reach, test_effective,
         },
         options::{cache_path, load_cache},
     },
@@ -31,8 +31,8 @@ use crate::{
     interrupt::Interrupt,
     lang::Lang,
     platform::{
-        Toolchains, check_combination, cross_compile_warning, detect_compiler, host_os_arch,
-        load_toolchains, parse_target,
+        Toolchains, check_combination, clang_defaults_to_mingw, cross_compile_warning,
+        detect_compiler, host_os_arch, load_toolchains, parse_target,
     },
     probe_cache::{self, ProbeCache, Surroundings},
     run_log::{RunHeader, RunLog, command_line_from_args},
@@ -364,6 +364,7 @@ impl Project {
             interrupt: inv.interrupt.clone(),
             probes,
         };
+        project.find_clang_targets(exec);
         if prepare {
             project.note_unused_dependencies();
             if let Err(e) = prepare_all(&mut project, Phase::Configure, exec, 1) {
@@ -373,6 +374,8 @@ impl Project {
                 return Err(e);
             }
             project.check_dependency_languages(exec, c_checked, cxx_failure)?;
+            // The sources of the dependencies are known now.
+            project.find_clang_targets(exec);
         }
         project.rebuild_targets()?;
         // Saved for the commands that build nothing. None of those makes the
@@ -454,6 +457,37 @@ impl Project {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Asks the clang of each language in use on Windows whether it targets
+    /// MinGW. A cross build names the target itself (`flags::target_arg`).
+    fn find_clang_targets(&mut self, exec: &dyn Executor) {
+        let c = &self.configured;
+        if c.platform.compiler != Compiler::Clang
+            || c.platform.os != Os::Windows
+            || c.cross_triple.is_some()
+        {
+            return;
+        }
+        let used = |lang| {
+            let units = c.units.iter().flat_map(|u| &u.sources);
+            units
+                .chain(c.tests.iter().flat_map(test_files))
+                .any(|s| Lang::from_path(s) == Some(lang))
+        };
+        let cached = self.probes.through(exec);
+        let programs = [
+            (Lang::C, &self.toolchains.c),
+            (Lang::Cxx, &self.toolchains.cxx),
+        ];
+        let mingw = programs
+            .into_iter()
+            .filter(|(lang, program)| {
+                used(*lang) && clang_defaults_to_mingw(&cached, program, &self.root)
+            })
+            .map(|(lang, _)| lang)
+            .collect();
+        self.configured.clang_mingw = mingw;
     }
 
     /// Builds `targets` again from the configured units and what the
@@ -595,6 +629,8 @@ impl Project {
                     .programs
                     .iter()
                     .map(|p| {
+                        let own = tt.shared_sources.iter().chain(&p.entry);
+                        let lib = eff.link_objects.iter().flat_map(|&u| &c.units[u].sources);
                         flags::test_link_args(
                             c,
                             eff,
@@ -602,6 +638,7 @@ impl Project {
                             &artifact,
                             &external,
                             p.name.split('/').count(),
+                            link_lang(c, own.chain(lib), &eff.link_units),
                         )
                     })
                     .collect(),

@@ -4,3 +4,9 @@
 allowBuilds:
   esbuild: false
   '@vscode/vsce-sign': false
+
+# Versions without the published vulnerabilities, for the development tools
+# (mocha, vsce) that still ask for older ones. Remove a line once they do not.
+overrides:
+  'glob@13': ^14.0.6
+  'minimatch@10': ^11.0.8

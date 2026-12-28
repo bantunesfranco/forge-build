@@ -36,6 +36,8 @@ impl Executor for Version {
 }
 
 const CLANG: &str = "clang version 17.0.0";
+#[cfg(all(windows, target_arch = "x86_64"))]
+const MINGW_CLANG: &str = "clang version 23.1.3\nTarget: x86_64-w64-windows-gnu";
 const APPLE_CLANG: &str = "Apple clang version 15.0.0";
 const GCC: &str = "gcc (GCC) 13.2.0";
 
@@ -216,6 +218,127 @@ fn mingw_gcc_links_without_a_timestamp() {
     assert!(!has(&link, "-Wl,/Brepro"), "{link:?}");
     assert_plain(&c.compile());
     assert_plain(&c.archive());
+}
+
+/// Only without a cross build, where forge names the target itself.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn a_clang_that_targets_mingw_gets_the_options_of_its_linker() {
+    let c = Case::new("clang", MINGW_CLANG, "x86_64-windows", "debug");
+    let link = c.link();
+    assert!(has(&link, "-Wl,--no-insert-timestamp"), "{link:?}");
+    assert!(!has(&link, "-Wl,/Brepro"), "{link:?}");
+    assert_plain(&c.compile());
+    let archive = c.archive();
+    assert_eq!(archive.program, "llvm-ar");
+    assert_plain(&archive);
+
+    let cross = Case::new("clang", MINGW_CLANG, "x86-windows", "debug").link();
+    assert!(has(&cross, "--target=i686-pc-windows-msvc"), "{cross:?}");
+    assert!(has(&cross, "-Wl,/Brepro"), "{cross:?}");
+}
+
+/// The manifest can name another target than clang's own.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn a_target_in_the_flags_decides_over_the_default_of_clang() {
+    for (version, target, wanted, implib) in [
+        (
+            MINGW_CLANG,
+            "x86_64-pc-windows-msvc",
+            "-Wl,/Brepro",
+            "-Wl,/IMPLIB:",
+        ),
+        (
+            CLANG,
+            "x86_64-w64-windows-gnu",
+            "-Wl,--no-insert-timestamp",
+            "-Wl,--out-implib,",
+        ),
+    ] {
+        let flags =
+            format!("flags = [\"--target={target}\"]\nlink_flags = [\"--target={target}\"]\n");
+        let f = Fixture::with_toolchain(
+            &format!(
+                "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\n[lib.core]\nkind = \"shared\"\nsources = [\"core.c\"]\n{flags}"
+            ),
+            "clang",
+            "clang",
+        );
+        f.touch("core.c");
+        let project = f.load_with(&f.invocation(), &Version(version)).unwrap();
+        let graph = Graph::from_project(&project).unwrap();
+        let command = |kind| {
+            let task = graph.tasks.iter().find(|t| t.kind == kind).unwrap();
+            command_for(task, &project)
+        };
+        let link = command(TaskKind::Link);
+        assert!(has(&link, wanted), "{link:?}");
+        assert!(link.args.iter().any(|a| a.starts_with(implib)), "{link:?}");
+        let marked = has(
+            &command(TaskKind::Compile),
+            "-mno-incremental-linker-compatible",
+        );
+        assert_eq!(marked, target.ends_with("msvc"));
+    }
+}
+
+/// `clang` and `clang++` can have different targets; the one that links counts.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn the_target_is_that_of_the_program_that_links() {
+    struct ByProgram;
+    impl Executor for ByProgram {
+        fn run(&self, spec: &CommandSpec) -> io::Result<Outcome> {
+            let mingw = spec.program.contains("++");
+            Version(if mingw { MINGW_CLANG } else { CLANG }).run(spec)
+        }
+    }
+    // One project: C++ elsewhere in it does not count for what C links.
+    let f = Fixture::new(concat!(
+        "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\ncxx = \"17\"\n",
+        "[lib.c_only]\nkind = \"shared\"\nsources = [\"c_only.c\"]\n",
+        "[lib.core]\nsources = [\"core.cpp\"]\n",
+        "[lib.mixed]\nkind = \"shared\"\nsources = [\"mixed.c\"]\ndeps = [\"core\"]\n",
+    ));
+    for source in ["c_only.c", "core.cpp", "mixed.c"] {
+        f.touch(source);
+    }
+    let project = f.load_with(&f.invocation(), &ByProgram).unwrap();
+    let graph = Graph::from_project(&project).unwrap();
+    for (object, program, wanted) in [
+        ("c_only", "clang", ["-Wl,/Brepro", "-Wl,/IMPLIB:"]),
+        (
+            "mixed",
+            "clang++",
+            ["-Wl,--no-insert-timestamp", "-Wl,--out-implib,"],
+        ),
+    ] {
+        let task = graph
+            .tasks
+            .iter()
+            .find(|t| t.kind == TaskKind::Link && t.inputs[0].to_string_lossy().contains(object));
+        let link = command_for(task.unwrap(), &project);
+        assert_eq!(link.program, program);
+        for option in wanted {
+            assert!(link.args.iter().any(|a| a.starts_with(option)), "{link:?}");
+        }
+    }
+
+    for (source, wanted) in [
+        ("main.c", "-Wl,/Brepro"),
+        ("main.cpp", "-Wl,--no-insert-timestamp"),
+    ] {
+        let f = Fixture::new(&format!(
+            "[workspace]\nname = \"t\"\nversion = \"1\"\nc = \"17\"\ncxx = \"17\"\n[bin.app]\nsources = [\"{source}\"]\n"
+        ));
+        f.touch(source);
+        let project = f.load_with(&f.invocation(), &ByProgram).unwrap();
+        let graph = Graph::from_project(&project).unwrap();
+        let task = graph.tasks.iter().find(|t| t.kind == TaskKind::Link);
+        let link = command_for(task.unwrap(), &project);
+        assert!(has(&link, wanted), "{source}: {link:?}");
+    }
 }
 
 #[test]

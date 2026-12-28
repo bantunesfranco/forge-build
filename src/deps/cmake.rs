@@ -830,6 +830,7 @@ fn source_identity(c: &Configured, unit: usize, interrupt: &Interrupt) -> Result
 /// `/MDd`). Clang for Windows is compiled by forge without a runtime flag, so
 /// it has clang's default static runtime; CMake's per-config flags (replaced
 /// by ours) are what select the runtime for its builds, so it must be named.
+/// CMake ignores it for a clang that targets MinGW.
 fn cmake_runtime(compiler: Compiler, os: Os, build_type: &str) -> Option<&'static str> {
     match compiler {
         Compiler::Msvc | Compiler::ClangCl if build_type == "Debug" => {
