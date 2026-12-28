@@ -225,12 +225,13 @@ pub(crate) fn as_stamped(time: i128, stamps: &[i128]) -> i128 {
     }
 }
 
-/// Waits until [`file_time`] has passed now, so that what was written before
-/// counts as older than a probe started after.
-#[cfg(test)]
+/// Waits until [`file_time`] has passed now, a tick at most, so that what was
+/// written before counts as older than what is started after.
 pub(crate) fn settle() {
     let written = crate::deps::cache::nanos_since_epoch(std::time::SystemTime::now());
-    while file_time() <= written {
+    // Longer than any tick: the clock was set back, and may take hours.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    while file_time() <= written && std::time::Instant::now() < give_up {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }

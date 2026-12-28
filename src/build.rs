@@ -21,7 +21,7 @@ use crate::{
     planner::{self, DirtyReason},
     project::Project,
     run_log::{RunLog, TimingKind, TimingResult, TimingRow},
-    tool_cache::{as_stamped, file_time},
+    tool_cache::{as_stamped, file_time, settle},
 };
 
 pub struct BuildPlan {
@@ -549,6 +549,10 @@ pub fn build_logged(
     }
 
     let produced: HashSet<&PathBuf> = graph.tasks.iter().flat_map(|t| t.outputs.iter()).collect();
+
+    // A file saved just before the build could have the time of the first
+    // launches, and what they compile would not be recorded.
+    settle();
 
     // ---- execute ----
     let mut pending: Vec<usize> = (0..n).map(|i| graph.deps(i).len()).collect();

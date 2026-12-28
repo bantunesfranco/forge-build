@@ -20,6 +20,10 @@
 
 - A value with hundreds of arrays or inline tables within each other is an error. `forge` crashed on it.
 
+### Fixed
+
+- A file saved within a few milliseconds of the build is recorded, so the next build no longer compiles what uses it again. This happened to scripts that write a file and build at once.
+
 ## 0.4.0
 
 Fourth test release. Adds watched environment variables, tracking of system and dependency headers, a compiler identity cache, and clean stops on Ctrl-C, `SIGTERM` and `SIGHUP`, with fixes to how flags are merged and removed. Manifests written for 0.3.0 keep working, except that `remove.flags` and `remove.link_flags` without `.private` or `.public` now also remove from the public list (see Changed). The first build after upgrading rebuilds the gcc, clang and `clang-cl` compiles once and probes the dependencies again.
