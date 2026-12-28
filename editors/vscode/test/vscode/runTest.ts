@@ -4,7 +4,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runTests } from '@vscode/test-electron';
-import { forgeBin, remove, root, tempDir } from '../unit/support';
+import { exe, forgeBin, remove, root, tempDir } from '../unit/support';
 
 const BROKEN = '[workspace]\nname = 1\n';
 
@@ -194,11 +194,15 @@ async function main(): Promise<void> {
   const forge = forgeBin();
   const temp = tempDir();
 
-  /** `open` is a file of the workspace to open instead of its folder. */
+  /**
+   * `open` is a file of the workspace to open instead of its folder. With
+   * `lsp`, forge-lsp is looked for as usual; else there is none, so that the
+   * problems of a manifest are those of `forge metadata` alone.
+   */
   async function suite(
     name: string,
     fill: (workspace: string) => void,
-    { trust = false, open = '' } = {},
+    { trust = false, open = '', lsp = false } = {},
   ) {
     const workspace = path.join(temp, name, 'workspace');
     const userData = path.join(temp, name, 'user-data');
@@ -207,6 +211,7 @@ async function main(): Promise<void> {
       path.join(userData, 'User', 'settings.json'),
       JSON.stringify({
         'forge.path': forge,
+        ...(lsp ? {} : { 'forge.lspPath': path.join(temp, exe('no-forge-lsp')) }),
         'security.workspace.trust.startupPrompt': 'never',
         'telemetry.telemetryLevel': 'off',
         // So that the tests see the extension save.
@@ -237,7 +242,8 @@ async function main(): Promise<void> {
     await suite(
       'untrusted',
       (workspace) => write(path.join(workspace, 'project.toml'), BROKEN),
-      { trust: true },
+      // One would be found, so that none running says something.
+      { trust: true, lsp: true },
     );
   } finally {
     remove(temp);

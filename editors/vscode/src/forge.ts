@@ -82,6 +82,14 @@ export function useForgeSetting(read: () => string | undefined): void {
   shutDown = false;
 }
 
+/** A program that a setting names, for `findProgram` and what it says. */
+export interface Wanted {
+  /** The setting, as `forge.path`. */
+  key: string;
+  /** What is looked up on the PATH when the setting is empty. */
+  program: string;
+}
+
 /**
  * The absolute path of the forge that `setting` means: a path, which must be
  * absolute, or a name (`forge` if empty) to look up on the PATH.
@@ -91,8 +99,17 @@ export function findForge(
   /** For tests: the system this window runs on. */
   platform: NodeJS.Platform = process.platform,
 ): string {
+  return findProgram(setting, { key: 'forge.path', program: 'forge' }, platform);
+}
+
+/** As `findForge`, for any program that a setting names. */
+export function findProgram(
+  setting: string | undefined,
+  { key, program }: Wanted,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const windows = platform === 'win32';
-  const name = setting?.trim() || 'forge';
+  const name = setting?.trim() || program;
   // On Windows a path without a drive depends on the current directory too.
   const absolute = (file: string) =>
     windows ? /^([a-z]:[\\/]|[\\/]{2})/i.test(file) : path.isAbsolute(file);
@@ -102,17 +119,17 @@ export function findForge(
     // A drive or a share where there are none, or a path from the root of
     // Linux or macOS on Windows.
     if (windows ? /^\/(?!\/)/.test(name) : /^([a-z]:[\\/]|\\\\)/i.test(name)) {
-      throw missing(ofAnotherSystem(name, platform));
+      throw missing(ofAnotherSystem(name, { key, program }, platform));
     }
     if (!absolute(name)) {
-      throw missing(`forge.path must be an absolute path or a name on the PATH, not "${name}"`);
+      throw missing(`${key} must be an absolute path or a name on the PATH, not "${name}"`);
     }
     // Anything else would need a shell.
     if (windows && !/\.exe$/i.test(name)) {
-      throw missing(`forge.path must name an .exe, not "${name}"`);
+      throw missing(`${key} must name an .exe, not "${name}"`);
     }
     if (!isExecutable(name)) {
-      throw missing(`there is no forge at "${name}"`);
+      throw missing(`there is no ${program} at "${name}"`);
     }
     return name;
   }
@@ -132,20 +149,24 @@ export function findForge(
  * window the user settings of the local one; its Remote settings win over them.
  * The first words are what the sidebar's row has room for.
  */
-function ofAnotherSystem(name: string, platform: NodeJS.Platform): string {
+function ofAnotherSystem(
+  name: string,
+  { key, program }: Wanted,
+  platform: NodeJS.Platform,
+): string {
   const why =
     platform === 'win32'
-      ? 'forge.path is a Linux or macOS path, but this window runs on Windows. ' +
-        'Set it to a Windows path or to "forge" (the one on the PATH): in the user ' +
+      ? `${key} is a Linux or macOS path, but this window runs on Windows. ` +
+        `Set it to a Windows path or to "${program}" (the one on the PATH): in the user ` +
         'settings, or in a remote window in its Remote settings.'
-      : 'forge.path is a Windows path, but this window runs on ' +
+      : `${key} is a Windows path, but this window runs on ` +
         `${platform === 'darwin' ? 'macOS' : 'Linux'}. Set it in this window's Remote ` +
-        'settings ("forge" finds the one on the PATH); VS Code can apply user ' +
+        `settings ("${program}" finds the one on the PATH); VS Code can apply user ` +
         'settings to remote windows too.';
   return `${why} It is "${name}".`;
 }
 
-function isExecutable(file: string): boolean {
+export function isExecutable(file: string): boolean {
   try {
     fs.accessSync(file, fs.constants.X_OK);
     return fs.statSync(file).isFile();

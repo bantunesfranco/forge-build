@@ -3,7 +3,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { useForgeSetting } from './forge';
+import { forgePath, useForgeSetting } from './forge';
+import { stampOf, type ForgeAnswer } from './lspProgram';
 import { readMetadata, type Diagnostic, type Problem } from './metadata';
 import { underlines } from './problems';
 import {
@@ -24,18 +25,27 @@ const SEVERITY = {
   info: vscode.DiagnosticSeverity.Information,
 };
 
+/** What forge says of itself when it is asked about a project. */
+export interface ForgeAnswers {
+  readonly last: ForgeAnswer | undefined;
+  readonly onDidAnswer: vscode.Event<ForgeAnswer>;
+}
+
 export interface Workspace {
   store: ProjectStore;
   /** Reads the workspace's projects again, showing that it does. */
   refresh: () => PromiseLike<void>;
   /** The `Forge` channel. */
   output: vscode.OutputChannel;
+  forge: ForgeAnswers;
 }
 
 export function watchProjects(context: vscode.ExtensionContext): Workspace {
   const output = vscode.window.createOutputChannel('Forge');
   const problems = vscode.languages.createDiagnosticCollection('forge');
   useForgeSetting(() => vscode.workspace.getConfiguration('forge').get<string>('path'));
+  const answered = new vscode.EventEmitter<ForgeAnswer>();
+  let last: ForgeAnswer | undefined;
 
   const store = new ProjectStore({
     find: findManifests,
@@ -43,9 +53,20 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
     trusted: () => vscode.workspace.isTrusted,
     memento: context.workspaceState,
     load: async (manifest, profile, option) => {
+      // Looked at before it runs: what replaces it meanwhile has not answered.
+      const asked = forgeNow();
       const result = await readMetadata(manifest, { profile, option });
       if ('problem' in result) {
         log(output, result.problem);
+      }
+      if (asked) {
+        last = {
+          ...asked,
+          ...('metadata' in result
+            ? { version: result.metadata.forge }
+            : { problem: result.problem.kind }),
+        };
+        answered.fire(last);
       }
       return result;
     },
@@ -69,6 +90,7 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
 
   context.subscriptions.push(
     output,
+    answered,
     problems,
     store,
     later,
@@ -100,7 +122,23 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
   );
   void refresh();
   vscode.workspace.textDocuments.forEach(loadManifest);
-  return { store, refresh, output };
+  const forge: ForgeAnswers = {
+    get last() {
+      return last;
+    },
+    onDidAnswer: answered.event,
+  };
+  return { store, refresh, output, forge };
+}
+
+/** The forge that would run now, and its stamp. */
+function forgeNow(): { file: string; stamp: string | undefined } | undefined {
+  try {
+    const file = forgePath();
+    return { file, stamp: stampOf(file) };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Drops the manifests that the removed folders took out of the workspace. */

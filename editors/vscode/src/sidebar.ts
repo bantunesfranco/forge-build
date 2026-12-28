@@ -20,6 +20,8 @@ export interface Ui {
   input(options: vscode.InputBoxOptions): PromiseLike<string | undefined>;
   /** With buttons, resolves with the one chosen. */
   error(message: string, ...actions: string[]): PromiseLike<unknown>;
+  /** As `error`, for what may go wrong. */
+  warn(message: string): PromiseLike<unknown>;
   /** As `error`, for what is no failure. */
   info(message: string, ...actions: string[]): PromiseLike<unknown>;
   /** Says it in the status bar, for a short while. */
@@ -37,6 +39,7 @@ export const windowUi = (): Ui => ({
   pick: (items, options) => vscode.window.showQuickPick(items, options),
   input: (options) => vscode.window.showInputBox(options),
   error: (message, ...actions) => vscode.window.showErrorMessage(message, ...actions),
+  warn: (message) => vscode.window.showWarningMessage(message),
   info: (message, ...actions) => vscode.window.showInformationMessage(message, ...actions),
   status: (message) => void vscode.window.setStatusBarMessage(message, 5000),
   confirm: async (message, action) =>
