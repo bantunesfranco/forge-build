@@ -717,8 +717,8 @@ and are left to the linker.
 - Only successful tasks are recorded. A failed task never looks up to date.
 - Inputs are hashed before a task launches, so an edit during a compile is seen next time.
 - A source or header modified at or after a task's launch is not recorded, so the task
-  runs again. Files are stamped by a clock that can lag by a few milliseconds, so one
-  written just before the launch can count too.
+  runs again. Files are stamped by a clock that can lag by a few milliseconds, so a build
+  with something to do first waits for its next tick: what was saved before counts as older.
 - A missing, corrupt or wrong-version database means a full rebuild, with a warning
   (a `forge.db` of an earlier version is converted instead).
 - The database is written to a temporary file and renamed, so an interrupted write
