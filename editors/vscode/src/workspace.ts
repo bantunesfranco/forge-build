@@ -3,9 +3,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { useForgeSetting } from './forge';
-import { readMetadata, type Diagnostic, type Problem } from './metadata';
-import { underlines } from './problems';
+import { forgePath, useForgeSetting } from './forge';
+import { stampOf, type ForgeAnswer } from './lspProgram';
+import { readMetadata, type Problem } from './metadata';
+import { ManifestProblems, isServed, type Underline } from './problems';
 import {
   ProjectStore,
   affectsProjects,
@@ -24,18 +25,39 @@ const SEVERITY = {
   info: vscode.DiagnosticSeverity.Information,
 };
 
+/** What forge says of itself when it is asked about a project. */
+export interface ForgeAnswers {
+  readonly last: ForgeAnswer | undefined;
+  readonly onDidAnswer: vscode.Event<ForgeAnswer>;
+}
+
 export interface Workspace {
   store: ProjectStore;
   /** Reads the workspace's projects again, showing that it does. */
   refresh: () => PromiseLike<void>;
   /** The `Forge` channel. */
   output: vscode.OutputChannel;
+  forge: ForgeAnswers;
+  /** Forge's problems of the manifests, which forge-lsp also has a say in. */
+  problems: ManifestProblems;
 }
 
 export function watchProjects(context: vscode.ExtensionContext): Workspace {
   const output = vscode.window.createOutputChannel('Forge');
-  const problems = vscode.languages.createDiagnosticCollection('forge');
+  const collection = vscode.languages.createDiagnosticCollection('forge');
+  const problems = new ManifestProblems({
+    document: (manifest) => {
+      const document = servedDocument(manifest);
+      return document && { text: document.getText(), dirty: document.isDirty };
+    },
+    file: readText,
+    show: (manifest, underlines) => show(collection, manifest, underlines),
+  });
+  /** The text of each manifest that forge was last asked about. */
+  const asked = new Map<string, string>();
   useForgeSetting(() => vscode.workspace.getConfiguration('forge').get<string>('path'));
+  const answered = new vscode.EventEmitter<ForgeAnswer>();
+  let last: ForgeAnswer | undefined;
 
   const store = new ProjectStore({
     find: findManifests,
@@ -43,14 +65,33 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
     trusted: () => vscode.workspace.isTrusted,
     memento: context.workspaceState,
     load: async (manifest, profile, option) => {
+      // Looked at before it runs: what replaces it meanwhile has not answered.
+      const ran = forgeNow();
+      // Gone since: the errors go on the first line.
+      asked.set(manifest, readText(manifest) ?? '');
       const result = await readMetadata(manifest, { profile, option });
       if ('problem' in result) {
         log(output, result.problem);
       }
+      if (ran) {
+        last = {
+          ...ran,
+          ...('metadata' in result
+            ? { version: result.metadata.forge }
+            : { problem: result.problem.kind }),
+        };
+        answered.fire(last);
+      }
       return result;
     },
-    report: (manifest, diagnostics) => report(problems, manifest, diagnostics),
+    report: (manifest, diagnostics) =>
+      problems.report(manifest, diagnostics, asked.get(manifest) ?? ''),
   });
+  const update = ({ uri }: vscode.TextDocument) => {
+    if (uri.scheme === 'file') {
+      problems.update(uri.fsPath);
+    }
+  };
 
   const refresh = () =>
     vscode.window.withProgress({ location: { viewId: VIEW } }, () => store.refresh());
@@ -69,7 +110,10 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
 
   context.subscriptions.push(
     output,
+    answered,
+    // Before what it sets.
     problems,
+    collection,
     store,
     later,
     watcher,
@@ -87,6 +131,10 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
     }),
     vscode.workspace.onDidOpenTextDocument(loadManifest),
     vscode.workspace.onDidSaveTextDocument(loadManifest),
+    vscode.workspace.onDidOpenTextDocument(update),
+    vscode.workspace.onDidCloseTextDocument(update),
+    // Also when it is saved, as it then has no changes.
+    vscode.workspace.onDidChangeTextDocument(({ document }) => update(document)),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('forge.path')) {
         refresh();
@@ -100,7 +148,23 @@ export function watchProjects(context: vscode.ExtensionContext): Workspace {
   );
   void refresh();
   vscode.workspace.textDocuments.forEach(loadManifest);
-  return { store, refresh, output };
+  const forge: ForgeAnswers = {
+    get last() {
+      return last;
+    },
+    onDidAnswer: answered.event,
+  };
+  return { store, refresh, output, forge, problems };
+}
+
+/** The forge that would run now, and its stamp. */
+function forgeNow(): { file: string; stamp: string | undefined } | undefined {
+  try {
+    const file = forgePath();
+    return { file, stamp: stampOf(file) };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Drops the manifests that the removed folders took out of the workspace. */
@@ -129,7 +193,7 @@ function closeOutside(store: ProjectStore, closed: readonly vscode.Tab[]): void 
 }
 
 /** The manifests that these tabs have. */
-function manifestsOf(tabs: readonly vscode.Tab[]): string[] {
+export function manifestsOf(tabs: readonly vscode.Tab[]): string[] {
   return tabs.flatMap(({ input }) =>
     input instanceof vscode.TabInputText &&
     input.uri.scheme === 'file' &&
@@ -139,8 +203,16 @@ function manifestsOf(tabs: readonly vscode.Tab[]): string[] {
   );
 }
 
+/** The document of the manifest that forge-lsp is given, if there is one. */
+export function servedDocument(manifest: string): vscode.TextDocument | undefined {
+  return vscode.workspace.textDocuments.find(
+    (document) =>
+      !document.isClosed && isServed(document) && document.uri.fsPath === manifest,
+  );
+}
+
 /** Whether an editor has the file, in a tab that may be hidden. */
-function isOpen(file: string): boolean {
+export function isOpen(file: string): boolean {
   return vscode.window.tabGroups.all.some(({ tabs }) =>
     tabs.some(
       ({ input }) => input instanceof vscode.TabInputText && input.uri.fsPath === file,
@@ -162,25 +234,27 @@ async function findManifests(): Promise<string[]> {
     .map((uri) => uri.fsPath);
 }
 
-function report(
+function readText(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function show(
   problems: vscode.DiagnosticCollection,
   manifest: string,
-  diagnostics: readonly Diagnostic[],
+  underlines: readonly Underline[],
 ): void {
   const uri = vscode.Uri.file(manifest);
-  if (diagnostics.length === 0) {
+  if (underlines.length === 0) {
     problems.delete(uri);
     return;
   }
-  let text = '';
-  try {
-    text = fs.readFileSync(manifest, 'utf8');
-  } catch {
-    // Gone since forge read it: the errors go on the first line.
-  }
   problems.set(
     uri,
-    underlines(text, diagnostics).map(({ line, start, end, severity, message }) => {
+    underlines.map(({ line, start, end, severity, message }) => {
       const range = new vscode.Range(line, start, line, end);
       const diagnostic = new vscode.Diagnostic(range, message, SEVERITY[severity]);
       diagnostic.source = 'forge';

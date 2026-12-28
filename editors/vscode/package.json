@@ -1,7 +1,7 @@
 {
   "name": "forge-build",
   "displayName": "Forge",
-  "description": "Editor support for forge, an incremental C/C++ build system: highlighting for project.toml, forge's errors in it, a sidebar for the project, build and run with compiler errors in the Problems panel, its tests in the Testing view, why a file rebuilds and code completion.",
+  "description": "Editor support for forge, an incremental C/C++ build system: highlighting, completion and hover for project.toml, forge's errors in it, a sidebar for the project, build and run with compiler errors in the Problems panel, its tests in the Testing view, why a file rebuilds and code completion.",
   "version": "0.1.0",
   "publisher": "bantunesfranco",
   "private": true,
@@ -117,6 +117,11 @@
         "command": "forge.explain",
         "title": "Why Does This Rebuild?",
         "category": "Forge"
+      },
+      {
+        "command": "forge.restartLanguageServer",
+        "title": "Restart Language Server",
+        "category": "Forge"
       }
     ],
     "menus": {
@@ -164,6 +169,10 @@
         {
           "command": "forge.explain",
           "when": "forge.canSelect && resourceScheme == file && resourceExtname =~ /^\\.(c|cc|cpp|cxx)$/"
+        },
+        {
+          "command": "forge.restartLanguageServer",
+          "when": "isWorkspaceTrusted"
         }
       ],
       "editor/context": [
@@ -214,6 +223,12 @@
           "scope": "machine",
           "markdownDescription": "The forge to run: a name to look up on the PATH, or an absolute path. On Windows it must be an `.exe`."
         },
+        "forge.lspPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The language server for `project.toml`: a name to look up on the PATH, or an absolute path. On Windows it must be an `.exe`. Empty: the `forge-lsp` next to forge, else the one on the PATH."
+        },
         "forge.visualStudioPath": {
           "type": "string",
           "default": "",
@@ -263,6 +278,7 @@
   },
   "scripts": {
     "build": "node esbuild.mjs",
+    "notices": "node esbuild.mjs --notices",
     "check": "tsc --noEmit",
     "lint": "eslint .",
     "test:unit": "node esbuild.mjs --tests=unit && mocha \"out/{unit,grammar}/**/*.test.js\"",
@@ -281,6 +297,7 @@
     "mocha": "^12.0.3",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.77.0",
+    "vscode-languageclient": "^12.0.0",
     "vscode-oniguruma": "^2.0.1",
     "vscode-textmate": "^9.4.1"
   }

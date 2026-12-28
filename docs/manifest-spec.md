@@ -253,9 +253,12 @@ Rules:
 
 ## 5. `workspace`
 
-Defaults for every `lib` and `bin`. Any target key may appear here. Values merge
-with each target's own values using the rules in 4.3. Workspace values are not
-applied to `dependency` entries.
+Defaults for every `lib` and `bin`. Any key that both take may appear here,
+except `root`, `output` and `opt`. Values merge with each target's own values
+using the rules in 4.3. Workspace values are not applied to `dependency` entries.
+
+`opt` is an error here: every profile sets its own (section 8), which would
+always win. Set it in a profile or in a target.
 
 ```toml
 [workspace]

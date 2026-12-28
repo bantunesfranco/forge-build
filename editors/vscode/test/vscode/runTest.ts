@@ -4,7 +4,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runTests } from '@vscode/test-electron';
-import { forgeBin, remove, root, tempDir } from '../unit/support';
+import { forgeBin, lspBin, remove, root, tempDir } from '../unit/support';
 
 const BROKEN = '[workspace]\nname = 1\n';
 
@@ -192,6 +192,8 @@ async function main(): Promise<void> {
     engines: { vscode: string };
   };
   const forge = forgeBin();
+  // Which the extension finds beside forge, and the tests use.
+  lspBin();
   const temp = tempDir();
 
   /** `open` is a file of the workspace to open instead of its folder. */

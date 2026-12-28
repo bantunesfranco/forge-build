@@ -128,8 +128,8 @@ describe('projects', () => {
     await until(() => problems(file).length > 0);
     try {
       await set(`${file}.no-forge.exe`);
-      await until(() => store.current?.problem?.kind === 'missing');
-      assert.deepEqual(problems(file), []);
+      // forge-lsp, which needs a forge to be found beside, ends a moment later.
+      await until(() => store.current?.problem?.kind === 'missing' && !problems(file).length);
       assert.equal(store.lastGood?.name, 'testing');
     } finally {
       await set(forge);

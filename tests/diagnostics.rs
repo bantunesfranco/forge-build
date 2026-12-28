@@ -52,6 +52,23 @@ fn a_table_error_in_a_nested_header_points_at_its_header() {
     );
 }
 
+/// The compiler is not looked for: it does not exist here.
+#[test]
+fn a_build_lists_every_mistake_of_the_manifest() {
+    let f = Fixture::with_toolchain(
+        "[workspace]\nname = \"t\"\nversion = \"1\"\n[bin.a]\nsources = [\"a.c\"]\nx = 1\ndeps = [\"zz\"]\n",
+        "forge-no-such-compiler",
+        "forge-no-such-compiler",
+    );
+    let out = f.forge(&["build"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: project.toml:6: bin.a: unknown key `x`\n\
+         error: project.toml:7: bin.a: unknown dependency `zz` (not a lib or dependency in this manifest)\n"
+    );
+}
+
 #[test]
 fn a_syntax_error_keeps_its_line() {
     let f = Fixture::new("[workspace]\nname = \n");

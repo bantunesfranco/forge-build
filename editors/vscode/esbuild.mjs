@@ -1,7 +1,12 @@
-// Bundles the extension into dist/extension.js. With --tests=unit or
-// --tests=vscode, builds that kind of test into out/ instead.
-import { globSync, rmSync } from 'node:fs';
+// Bundles the extension into dist/extension.js, and checks that
+// THIRD-PARTY-NOTICES.txt has the licences of what is in it; --notices writes
+// that file. With --tests=unit or --tests=vscode, builds that kind of test into
+// out/ instead.
+import { globSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { build } from 'esbuild';
+import { notices } from './notices.mjs';
+
+const NOTICES = 'THIRD-PARTY-NOTICES.txt';
 
 const common = {
   bundle: true,
@@ -32,7 +37,7 @@ if (tests) {
   });
 } else {
   const production = process.argv.includes('--production');
-  await build({
+  const { metafile } = await build({
     ...common,
     entryPoints: ['src/extension.ts'],
     outfile: 'dist/extension.js',
@@ -40,5 +45,20 @@ if (tests) {
     external: ['vscode'],
     minify: production,
     sourcemap: !production,
+    metafile: true,
   });
+  const { text, titles } = notices(metafile);
+  if (process.argv.includes('--notices')) {
+    writeFileSync(NOTICES, text);
+  } else {
+    const written = readFileSync(NOTICES, 'utf8').replaceAll('\r\n', '\n');
+    if (written !== text) {
+      const missing = titles.filter((title) => !written.includes(`\n${title} (`));
+      console.error(
+        `${NOTICES} is not that of what the bundle holds` +
+          `${missing.length ? `; it misses ${missing.join('; ')}` : ''}. Run \`pnpm run notices\`.`,
+      );
+      process.exitCode = 1;
+    }
+  }
 }

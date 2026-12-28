@@ -28,13 +28,19 @@ plan without running anything.
 
 ## Install
 
-Download the archive for your platform from the [releases page](https://github.com/bantunesfranco/forge-build/releases), unpack it and put `forge` on your `PATH`. Or build it from source with a Rust toolchain (1.89 or newer):
+Download the archive for your platform from the [releases page](https://github.com/bantunesfranco/forge-build/releases), unpack it and put its programs in a folder on your `PATH`. Or build it from source with a Rust toolchain (1.89 or newer):
 
 ```text
 cargo install --git https://github.com/bantunesfranco/forge-build
 ```
 
-Both install two identical programs, `forge` and `forge-build`. Use `forge-build` if another `forge` (for example Foundry's) is already on your `PATH`. The 0.x releases are test releases: the manifest format may still change. See [CHANGELOG.md](CHANGELOG.md).
+Both install these programs (archives of releases up to 0.4.0 have no `forge-lsp`):
+
+- `forge`, the build system.
+- `forge-build`, the same program under a second name. Use it if another `forge` (for example Foundry's) is already on your `PATH`.
+- `forge-lsp`, the language server for `project.toml`, which editors start (see [Editor support](#editor-support)).
+
+The 0.x releases are test releases: the manifest format may still change. See [CHANGELOG.md](CHANGELOG.md).
 
 ### Verifying a download
 
@@ -93,11 +99,12 @@ variant feature, a `${option.*}` lookup, `remove.*` and logical system libraries
 | `forge install [TARGET...] [--prefix DIR] [--destdir DIR] [-j N] [-v] [--refresh-deps]` | Build the libraries and bins (or the named ones) in the `release` profile and copy them, their public headers and a `pkg-config` file per library to a prefix. See Installing below. |
 | `forge init [DIR] [--name NAME] [--lang c\|cxx]` | Create a project in `DIR` (default: the current directory, created if missing); it needs no existing `project.toml` and ignores any in a parent directory. In an empty directory (or one without C/C++ sources) it writes `project.toml`, `src/main.cpp` (or `src/main.c`) that prints `Hello from <name>`, and adds `build/` to `.gitignore` (created, or appended to without touching other lines); it does not run `git init`. If sources already exist (outside `build/` and hidden directories) it writes only `project.toml`, with `sources` globs for the directories that hold them (`src/**/*.cpp`, or `**/*.cpp` at the top level) and `include` for an existing `include/`, `inc/` or `incs/`, and prints what it found. `--name` defaults to the directory name made valid (`My Game` becomes `My_Game`); `--lang` defaults to what the sources use, else `cxx`. The manifest sets `cxx = "20"` and/or `c = "17"` for the languages present and `warnings = "high"`. A new project also gets `tests/smoke.cpp` (or `.c`), a test with plain asserts, and a `[test.smoke]` table for it; for existing sources it does so only when there is no `tests/` directory and the generated globs would not match the file. It refuses if `project.toml` already exists in `DIR`, and touches nothing then. |
 | `forge compdb` | Write `compile_commands.json` for editors without building anything (see Editor support). |
-| `forge metadata` | Print the project as one line of JSON, for editors: its profiles, options, libraries, bins and tests, and errors and warnings with their manifest line. Fetches and builds nothing. Exits with 1 if the project cannot be loaded, and then the JSON says why. |
+| `forge metadata` | Print the project as one line of JSON, for editors: its profiles, options, libraries, bins and tests, and errors and warnings with their manifest line. Fetches and builds nothing. Exits with 1 if the project cannot be loaded, and then the JSON says why. `forge --help` leaves it out. |
 | `forge explain [NAME\|PATH]` | With a lib, bin or dependency name: its merged configuration and where every value came from (a `removed:` block lists what `remove.*` keys took out), then why its archive or link task would rebuild. With a path: why that file is rebuilt. With nothing: one line per task. |
 | `forge graph [NAME] [--dot]` | Print all tasks or a target's dependency closure; `--dot` emits Graphviz (`... \| dot -Tpng -o graph.png`). |
 | `forge clean [--all]` | Remove the selected profile's build directory, or all of `build/`. |
 | `forge update [DEP]` | Resolve git dependencies again and rewrite `project.lock`. Builds nothing. |
+| `forge --list` | Every command with a short description, those that `forge --help` leaves out too. `forge COMMAND --help` says more about one. Needs no `project.toml`. |
 
 `build`, `run`, `test` and `install` take `--refresh-deps`: probe and build the
 dependencies again instead of reusing the results of the last build (see Dependency
@@ -179,6 +186,23 @@ build, with the commands `forge build` runs (minus the dependency-file options).
 checkout. It uses a CMake dependency that an earlier `forge build` built; one that is
 not built yet contributes only the include directories declared in the manifest (and
 `forge compdb` says so) until you run `forge build` once.
+
+### Language server for project.toml
+
+`forge-lsp` helps with writing a manifest, in any editor that speaks the Language
+Server Protocol. It completes tables, keys, values and names, explains them on
+hover, goes from a name to the table that declares it, and shows the manifest's
+mistakes while you type, in forge's words. It only works on the text that the
+editor sends: it reads and writes no file, runs no program and uses no network. So
+what only a build can know, such as whether the sources are there, is left to forge.
+
+An editor starts it as `forge-lsp`, without arguments (`--stdio` is accepted too),
+and talks to it over its standard input and output. Set it up for files named
+`project.toml` only: it takes any file it is given for a forge manifest.
+
+On Windows a running program cannot be replaced, so close such an editor before
+you update forge. Otherwise `cargo install` fails with "Access is denied" and
+updates none of the programs.
 
 ### VS Code extension
 
@@ -825,6 +849,7 @@ cache); pass `--refresh-deps` to redo them.
 | `watched_env` | The environment variables that are part of a task's fingerprint |
 | `headers`, `depfile` | Depfile parsing and path normalization |
 | `compdb` | The JSON compilation database for editors |
+| `lsp` | `forge-lsp`: the language server for `project.toml` |
 | `init` | `forge init`: a starter project or a manifest for existing sources |
 | `build`, `executor` | The scheduler and the process boundary (a trait, so tests can fake it) |
 | `test_select`, `test_runner` | `forge test`: choosing programs, and running them with timeouts and a report |

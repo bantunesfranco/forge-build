@@ -351,3 +351,22 @@ fn without_a_manifest_it_is_an_ordinary_error() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.starts_with("error: cannot read nowhere"), "{stderr}");
 }
+
+#[test]
+fn every_mistake_of_a_manifest_is_a_diagnostic() {
+    let f = fixture("[bin.a]\nsources = [\"a.c\"]\nx = 1\ndeps = [\"zz\"]\n");
+    let v = json_of(&forge(&f, &[]), 1);
+    assert_eq!(v["project"], Value::Null);
+    let file = shown(&f.manifest());
+    let error = |line, message: &str| json!({ "severity": "error", "message": message, "file": file, "line": line });
+    assert_eq!(
+        v["diagnostics"],
+        json!([
+            error(7, "bin.a: unknown key `x`"),
+            error(
+                8,
+                "bin.a: unknown dependency `zz` (not a lib or dependency in this manifest)"
+            ),
+        ])
+    );
+}

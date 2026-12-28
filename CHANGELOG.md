@@ -4,12 +4,21 @@
 
 ### Added
 
-- `forge metadata` prints the project as one line of JSON, for editors: its profiles, options, libraries, bins and tests, and errors and warnings with their manifest file and line. It fetches and builds no dependency, and a manifest that cannot be loaded is reported in the JSON.
+- `forge metadata` prints the project as one line of JSON, for editors: its profiles, options, libraries, bins and tests, and errors and warnings with their manifest file and line. It fetches and builds no dependency, and a manifest that cannot be loaded is reported in the JSON. As it is for editors, `forge --help` leaves it out; `forge --list` shows it.
+- `forge --list` prints every command with a short description, also those that `forge --help` leaves out. It needs no `project.toml`.
 - `forge test --message-format json` reports the run as one JSON object per line, for editors: an event when a test program starts, one when it finishes, with its result, reason, time and output, and a summary at the end.
-- A VS Code extension in `editors/vscode`, not published yet: `project.toml` highlighting and errors, a sidebar, build, run and tests, and why a file rebuilds.
+- A VS Code extension in `editors/vscode`, not published yet: `project.toml` highlighting and errors, a sidebar, build, run and tests, and why a file rebuilds. With `forge-lsp` it also completes and explains `project.toml`, goes to what a name declares and shows mistakes while you type, each of them once.
+- `forge-lsp`, a language server for `project.toml`, installed with forge: completion, explanations on hover, go to definition, and the manifest's mistakes while you type, in forge's words. See Editor support in the README.
+
+### Changed
+
+- forge reports every mistake in a manifest at once, not only the first one: `forge build` and the other commands list them all, and `forge metadata` puts each in `diagnostics`. While the file is not valid TOML, only syntax errors are reported, and some of those only show once a broken line before them is right.
+- `opt` in `[workspace]` is an error. It never had an effect, because every profile sets its own. Remove it, or put it in a `[profile.<name>]` table or in a target.
+- `forge --help` is easier to read: every command has a description of one line, `build`, `clean` and `graph` too, which had none, and `-m` has one. The longer texts are in `forge COMMAND --help`. The commands are listed in a new order, the everyday ones first.
 
 ### Fixed
 
+- A value with hundreds of arrays or inline tables within each other is an error. `forge` crashed on it.
 - A file saved within a few milliseconds of the build is recorded, so the next build no longer compiles what uses it again. This happened to scripts that write a file and build at once.
 
 ## 0.4.0

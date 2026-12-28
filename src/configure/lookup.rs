@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, str::FromStr};
 
-use crate::config::vocab::{Arch, Compiler, CompilerCond, Os, Platform};
+use crate::config::vocab::{Arch, Axis, Compiler, CompilerCond, Os, Platform};
 
 /// A per-dependency rename of `os`, `arch` and `compiler` lookups.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -23,15 +23,15 @@ impl Alias {
             let map = value.as_table().ok_or_else(|| {
                 format!("`alias.{axis}` must be a table of names to replacement strings")
             })?;
-            match axis.as_str() {
-                "os" => alias.os = parse_axis(axis, map, Os::ALL, Os::as_str)?,
-                "arch" => alias.arch = parse_axis(axis, map, Arch::ALL, Arch::as_str)?,
-                "compiler" => {
+            match axis.parse() {
+                Ok(Axis::Os) => alias.os = parse_axis(axis, map, Os::ALL, Os::as_str)?,
+                Ok(Axis::Arch) => alias.arch = parse_axis(axis, map, Arch::ALL, Arch::as_str)?,
+                Ok(Axis::Compiler) => {
                     alias.compiler = parse_axis(axis, map, Compiler::ALL, Compiler::as_str)?
                 }
-                other => {
+                Err(_) => {
                     return Err(format!(
-                        "unknown `alias` key `{other}`, expected `os`, `arch` or `compiler`"
+                        "unknown `alias` key `{axis}`, expected `os`, `arch` or `compiler`"
                     ));
                 }
             }

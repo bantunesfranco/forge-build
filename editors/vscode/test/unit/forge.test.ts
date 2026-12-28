@@ -9,10 +9,9 @@ import {
   stopAllForge,
   useForgeSetting,
   type RunOptions,
-  type Schedule,
   type StopToken,
 } from '../../src/forge';
-import { deferred, exe, forgeBin, remove, tempDir } from './support';
+import { deferred, exe, forgeBin, remove, tempDir, timers } from './support';
 
 /** A stand-in for forge: a Node.js script, run with this Node.js. */
 const fake = (script: string): string[] => [process.execPath, '-e', script, '--'];
@@ -41,26 +40,6 @@ function cancellation(): StopToken & { cancel(): void } {
     cancel() {
       Object.assign(this, { isCancellationRequested: true });
       listeners.forEach((listener) => listener());
-    },
-  };
-}
-
-/** Timers that fire only when a test says so. */
-function timers() {
-  const pending = new Set<{ run: () => void; ms: number }>();
-  const schedule: Schedule = (run, ms) => {
-    const timer = { run, ms };
-    pending.add(timer);
-    return () => pending.delete(timer);
-  };
-  return {
-    schedule,
-    pending: () => [...pending].map((timer) => timer.ms),
-    fire(ms: number) {
-      const timer = [...pending].find((one) => one.ms === ms);
-      assert.ok(timer, `no timer of ${ms} ms`);
-      pending.delete(timer);
-      timer.run();
     },
   };
 }

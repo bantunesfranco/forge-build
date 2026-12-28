@@ -1,8 +1,9 @@
+import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { prepare, type BuildHost } from '../../src/build';
-import { useForgeSetting } from '../../src/forge';
+import { useForgeSetting, type Schedule } from '../../src/forge';
 import { readMetadata, type Diagnostic, type LoadResult, type Project } from '../../src/metadata';
 import { Stopper } from '../../src/operations';
 import { ProjectStore, type Host } from '../../src/projects';
@@ -22,6 +23,15 @@ export function forgeBin(): string {
     throw new Error(
       `no forge at ${bin}: run \`cargo build --locked\` in the repository root, or set FORGE_BIN`,
     );
+  }
+  return bin;
+}
+
+/** The forge-lsp of the same build, which cargo puts beside forge. */
+export function lspBin(): string {
+  const bin = path.join(path.dirname(forgeBin()), exe('forge-lsp'));
+  if (!fs.existsSync(bin)) {
+    throw new Error(`no forge-lsp at ${bin}: run \`cargo build --locked\` in the repository root`);
   }
   return bin;
 }
@@ -159,4 +169,24 @@ export async function skipWithoutCompiler(
     }
     throw error;
   }
+}
+
+/** Timers that fire only when a test says so. */
+export function timers() {
+  const pending = new Set<{ run: () => void; ms: number }>();
+  const schedule: Schedule = (run, ms) => {
+    const timer = { run, ms };
+    pending.add(timer);
+    return () => pending.delete(timer);
+  };
+  return {
+    schedule,
+    pending: () => [...pending].map((timer) => timer.ms),
+    fire(ms: number) {
+      const timer = [...pending].find((one) => one.ms === ms);
+      assert.ok(timer, `no timer of ${ms} ms`);
+      pending.delete(timer);
+      timer.run();
+    },
+  };
 }

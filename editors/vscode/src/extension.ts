@@ -3,6 +3,7 @@
 import type * as vscode from 'vscode';
 import { showCommands } from './commands';
 import { stopAllForge } from './forge';
+import { showLanguageServer, type LanguageServer } from './lsp';
 import type { ProjectStore } from './projects';
 import { showSidebar, windowUi, type Ui, type Views } from './sidebar';
 import { showStatusBar, type StatusBar } from './statusBar';
@@ -24,12 +25,14 @@ export interface Api {
   testing: Testing;
   /** What the commands ask the user; a test may replace its methods. */
   ui: Ui;
+  languageServer: LanguageServer;
 }
 
 let projects: ProjectStore | undefined;
+let server: LanguageServer | undefined;
 
 export function activate(context: vscode.ExtensionContext): Api {
-  const { store, refresh, output } = watchProjects(context);
+  const { store, refresh, output, forge, problems } = watchProjects(context);
   projects = store;
   const ui = windowUi();
   const { provider: sidebar, switchOptions } = showSidebar(context, {
@@ -42,11 +45,13 @@ export function activate(context: vscode.ExtensionContext): Api {
   const builds = showTasks(context, { store, output, ui });
   const testing = showTesting(context, { store, builds });
   showCommands(context, { store, builds, output, ui });
-  return { store, sidebar, switchOptions, statusBar, builds, testing, ui };
+  const languageServer = showLanguageServer(context, { output, ui, forge, store, problems });
+  server = languageServer;
+  return { store, sidebar, switchOptions, statusBar, builds, testing, ui, languageServer };
 }
 
-export function deactivate(): Promise<void> {
+export async function deactivate(): Promise<void> {
   // First, so that no run starts while the others stop.
   projects?.dispose();
-  return stopAllForge();
+  await Promise.all([server?.dispose(), stopAllForge()]);
 }

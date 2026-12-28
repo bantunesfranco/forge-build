@@ -6,7 +6,7 @@ import { activate, workspaceFile } from './support';
 describe('an untrusted workspace', () => {
   it('starts no forge', async () => {
     assert.equal(vscode.workspace.isTrusted, false);
-    const { store, sidebar, builds, testing } = await activate();
+    const { store, sidebar, builds, testing, languageServer } = await activate();
     const manifest = workspaceFile('project.toml');
     await vscode.workspace.openTextDocument(manifest);
     // A trusted one would have an error here, once this resolves.
@@ -27,6 +27,9 @@ describe('an untrusted workspace', () => {
     const stop = new vscode.CancellationTokenSource();
     await testing.profile.runHandler(new vscode.TestRunRequest(), stop.token);
     assert.deepEqual(vscode.languages.getDiagnostics(manifest), []);
+    // No language server, also when asked for.
+    await vscode.commands.executeCommand('forge.restartLanguageServer');
+    assert.equal(languageServer.running, undefined);
     // Nor do the other commands of forge.
     const source = workspaceFile('main.c');
     await vscode.commands.executeCommand('forge.explain', source);

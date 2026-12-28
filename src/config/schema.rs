@@ -1,19 +1,20 @@
 //! The typed manifest (spec 0.3).
 //!
-//! `parse_manifest` turns the flat-key TOML table into a [`Manifest`] and
-//! rejects every unknown table and key. Setting values stay raw `toml::Value`s
-//! because lookups (`${option.x}`) are expanded later; only structural keys
-//! (`kind`, `git`, `type`, `when`, ...) are validated here.
+//! `read_manifest` turns the flat-key TOML table into a [`Manifest`] and
+//! reports every unknown table and key; `parse_manifest` gives the first.
+//! Setting values stay raw `toml::Value`s because lookups (`${option.x}`) are
+//! expanded later; only structural keys (`kind`, `git`, `type`, `when`, ...)
+//! are validated here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::ConfigError;
 use super::flat::Locations;
 use super::key::{Key, KeyRule, parse_key};
 use super::types::{DepKind, parse_duration};
-use super::vocab::{Arch, CompilerCond, Condition, Os, Platform};
+use super::vocab::{Arch, Axis, CompilerCond, Condition, Os, Platform};
+use super::{ConfigError, keep};
 
 // ---------------------------------------------------------------- types
 
@@ -174,6 +175,23 @@ pub struct Manifest {
     pub locations: Locations,
 }
 
+/// What could not be read into the [`Manifest`]. The names of its tables still
+/// count as declared, so that nothing which names one is called wrong too.
+#[derive(Debug, Default)]
+pub(crate) struct Unread {
+    pub libs: BTreeSet<String>,
+    pub bins: BTreeSet<String>,
+    pub tests: BTreeSet<String>,
+    pub dependencies: BTreeSet<String>,
+    pub features: BTreeSet<String>,
+    pub options: BTreeSet<String>,
+    /// The names under a header forge does not know, which may be a known one
+    /// misspelled.
+    pub misplaced: BTreeSet<String>,
+    /// The settings of the tables left out of the manifest, to check them still.
+    pub tables: Vec<Table>,
+}
+
 // ---------------------------------------------------------------- key rules
 
 const VIS_LISTS: &[&str] = &[
@@ -202,7 +220,7 @@ const TEST_SCALARS: &[&str] = &[
     "subsystem",
     "timeout",
 ];
-const WORKSPACE_SCALARS: &[&str] = &["warnings", "warnings_as_errors", "opt"];
+const WORKSPACE_SCALARS: &[&str] = &["warnings", "warnings_as_errors"];
 const WORKSPACE_PLAIN: &[&str] = &["name", "version", "c", "cxx", "requires"];
 const PROFILE_VIS_LISTS: &[&str] = &["include", "defines", "flags", "link_flags", "system"];
 const PROFILE_SCALARS: &[&str] = &[
@@ -228,7 +246,7 @@ const DEP_PLAIN: &[&str] = &[
 ];
 
 /// The key names one table kind accepts, grouped by what suffixes they take.
-struct Rules {
+pub(crate) struct Rules {
     /// Lists with visibility and condition.
     vis_lists: &'static [&'static str],
     /// Lists with a condition only.
@@ -240,7 +258,20 @@ struct Rules {
 }
 
 impl Rules {
-    fn rule(&self, name: &str) -> Option<KeyRule> {
+    /// Every key name, the lists first.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.vis_lists,
+            self.cond_lists,
+            self.cond_scalars,
+            self.plain,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+    }
+
+    pub(crate) fn rule(&self, name: &str) -> Option<KeyRule> {
         let has = |set: &[&str]| set.contains(&name);
         if has(self.vis_lists) {
             Some(KeyRule {
@@ -272,49 +303,49 @@ impl Rules {
     }
 }
 
-const WORKSPACE_RULES: Rules = Rules {
+pub(crate) const WORKSPACE_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: TARGET_LISTS_NOVIS,
     cond_scalars: WORKSPACE_SCALARS,
     plain: WORKSPACE_PLAIN,
 };
-const LIB_RULES: Rules = Rules {
+pub(crate) const LIB_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: TARGET_LISTS_NOVIS,
     cond_scalars: TARGET_SCALARS,
     plain: &["root", "kind"],
 };
-const BIN_RULES: Rules = Rules {
+pub(crate) const BIN_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: TARGET_LISTS_NOVIS,
     cond_scalars: BIN_SCALARS,
     plain: &["root"],
 };
-const TEST_RULES: Rules = Rules {
+pub(crate) const TEST_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: TEST_LISTS_NOVIS,
     cond_scalars: TEST_SCALARS,
     plain: &["root"],
 };
-const PROFILE_RULES: Rules = Rules {
+pub(crate) const PROFILE_RULES: Rules = Rules {
     vis_lists: PROFILE_VIS_LISTS,
     cond_lists: &[],
     cond_scalars: PROFILE_SCALARS,
     plain: &[],
 };
-const FEATURE_RULES: Rules = Rules {
+pub(crate) const FEATURE_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: &[],
     cond_scalars: &[],
     plain: &["when"],
 };
-const DEPENDENCY_RULES: Rules = Rules {
+pub(crate) const DEPENDENCY_RULES: Rules = Rules {
     vis_lists: VIS_LISTS,
     cond_lists: DEP_LISTS,
     cond_scalars: DEP_SCALARS,
     plain: DEP_PLAIN,
 };
-const OPTION_RULES: Rules = Rules {
+pub(crate) const OPTION_RULES: Rules = Rules {
     vis_lists: &[],
     cond_lists: &[],
     cond_scalars: &["default"],
@@ -322,11 +353,23 @@ const OPTION_RULES: Rules = Rules {
 };
 
 /// Keys whose value is legitimately a table.
-const TABLE_VALUED: &[&str] = &["when", "alias", "expose", "requires", "options"];
+pub(crate) const TABLE_VALUED: &[&str] = &["when", "alias", "expose", "requires", "options"];
+
+/// The keys that the tables `requires` and `expose` take.
+pub(crate) const REQUIRES_KEYS: &[&str] = &["tool"];
+pub(crate) const EXPOSE_KEYS: &[&str] = &["target"];
+
+/// What the `type` of an option takes.
+pub(crate) const OPTION_TYPES: &[(&str, OptionType)] = &[
+    ("bool", OptionType::Bool),
+    ("enum", OptionType::Enum),
+    ("string", OptionType::String),
+    ("int", OptionType::Int),
+];
 
 // ---------------------------------------------------------------- parsing
 
-const TOP_LEVEL: &[&str] = &[
+pub(crate) const TOP_LEVEL: &[&str] = &[
     "workspace",
     "option",
     "feature",
@@ -337,47 +380,79 @@ const TOP_LEVEL: &[&str] = &[
     "test",
 ];
 
+/// The manifest in `t`, or the first mistake in it.
 pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
+    let mut errors = Vec::new();
+    let (manifest, _) = read_manifest(t, &mut errors);
+    match errors.into_iter().next() {
+        Some(error) => Err(error),
+        None => Ok(manifest),
+    }
+}
+
+/// Everything of the manifest in `t` that can be read. Every mistake is added
+/// to `errors`: a bad entry costs that entry, and a table that needs it goes to
+/// [`Unread`].
+pub(crate) fn read_manifest(t: toml::Table, errors: &mut Vec<ConfigError>) -> (Manifest, Unread) {
+    let mut unread = Unread::default();
     for (name, value) in &t {
-        if !TOP_LEVEL.contains(&name.as_str()) {
-            if !value.is_table() {
-                return Err(ConfigError::at(
-                    "manifest",
-                    "",
-                    Some(name.as_str()),
-                    format!(
-                        "`{name}` is a key outside any table; keys go inside a table such as `[workspace]` (tables: {})",
-                        TOP_LEVEL.join(", ")
-                    ),
-                ));
-            }
-            return Err(ConfigError::at(
+        if TOP_LEVEL.contains(&name.as_str()) {
+            continue;
+        }
+        let Some(table) = value.as_table() else {
+            errors.push(ConfigError::at(
                 "manifest",
-                name,
-                None,
+                "",
+                Some(name.as_str()),
                 format!(
-                    "unknown table `{name}` (expected one of: {})",
+                    "`{name}` is a key outside any table; keys go inside a table such as `[workspace]` (tables: {})",
                     TOP_LEVEL.join(", ")
                 ),
             ));
+            continue;
+        };
+        errors.push(ConfigError::at(
+            "manifest",
+            name,
+            None,
+            format!(
+                "unknown table `{name}` (expected one of: {})",
+                TOP_LEVEL.join(", ")
+            ),
+        ));
+        unread.misplaced.insert(name.clone());
+        unread.misplaced.extend(table.keys().cloned());
+    }
+
+    let workspace = parse_workspace(t.get("workspace"), errors);
+
+    let mut options = BTreeMap::new();
+    for (name, body) in section(&t, "option", check_name, errors, &mut unread.options) {
+        match parse_option(&format!("option.{name}"), body, errors) {
+            Some(option) => {
+                options.insert(name.clone(), option);
+            }
+            None => {
+                unread.options.insert(name.clone());
+            }
         }
     }
 
-    let workspace = parse_workspace(t.get("workspace"))?;
-
-    let mut options = BTreeMap::new();
-    for (name, body) in section(&t, "option")? {
-        options.insert(name.clone(), parse_option(&format!("option.{name}"), body)?);
-    }
-
     let mut features = BTreeMap::new();
-    for (name, body) in section(&t, "feature")? {
+    for (name, body) in section(&t, "feature", check_name, errors, &mut unread.features) {
         let origin = format!("feature.{name}");
+        let mut sub_tables = body.iter().filter(|(k, v)| v.is_table() && *k != "when");
+        let option_unread = unread.options.contains(name) || unread.misplaced.contains(name);
         let decl = match options.get(name) {
-            Some(opt) => parse_variants(&origin, name, body, opt)?,
+            Some(opt) => parse_variants(&origin, name, body, Some(opt), errors, &mut unread.tables),
+            // Which values the option has is not known, so none is called wrong.
+            None if option_unread && sub_tables.next().is_some() => {
+                parse_variants(&origin, name, body, None, errors, &mut unread.tables)
+            }
             None => {
-                if let Some((child, _)) = body.iter().find(|(k, v)| v.is_table() && *k != "when") {
-                    return Err(ConfigError::at(
+                let mut own = body.clone();
+                if let Some((child, _)) = sub_tables.next() {
+                    errors.push(ConfigError::at(
                         &origin,
                         format!("{origin}.{child}"),
                         None,
@@ -385,26 +460,46 @@ pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
                             "`{child}` is a sub-table, but there is no option `{name}`, so this is a bundle and takes its keys directly (declare `[option.{name}]` to give it one table per option value)"
                         ),
                     ));
+                    for (child, value) in body {
+                        if let Some(sub) = value.as_table().filter(|_| child != "when") {
+                            let sub_origin = format!("{origin}.{child}");
+                            let sub = parse_feature_body(&sub_origin, sub, errors);
+                            unread.tables.push(sub.settings);
+                            own.remove(child);
+                        }
+                    }
                 }
-                FeatureDecl::Bundle(parse_feature_body(&origin, body)?)
+                FeatureDecl::Bundle(parse_feature_body(&origin, &own, errors))
             }
         };
         features.insert(name.clone(), decl);
     }
 
     let mut profiles = BTreeMap::new();
-    for (name, body) in section(&t, "profile")? {
+    for (name, body) in section(&t, "profile", check_name, errors, &mut BTreeSet::new()) {
         let origin = format!("profile.{name}");
-        let entries = parse_entries(&origin, body, &PROFILE_RULES)?;
+        let entries = parse_entries(&origin, body, &PROFILE_RULES, errors);
         profiles.insert(name.clone(), Table { origin, entries });
     }
 
     let mut dependencies = BTreeMap::new();
-    for (name, body) in section(&t, "dependency")? {
-        dependencies.insert(
-            name.clone(),
-            parse_dependency(&format!("dependency.{name}"), body)?,
-        );
+    let declared = section(
+        &t,
+        "dependency",
+        check_name,
+        errors,
+        &mut unread.dependencies,
+    );
+    for (name, body) in declared {
+        match parse_dependency(&format!("dependency.{name}"), body, errors) {
+            Ok(dependency) => {
+                dependencies.insert(name.clone(), dependency);
+            }
+            Err(settings) => {
+                unread.dependencies.insert(name.clone());
+                unread.tables.push(settings);
+            }
+        }
     }
 
     let mut targets: BTreeMap<String, TargetDecl> = BTreeMap::new();
@@ -413,51 +508,56 @@ pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
         ("lib", TargetKind::Lib, &LIB_RULES),
         ("bin", TargetKind::Bin, &BIN_RULES),
     ] {
-        for (name, body) in section(&t, section_name)? {
+        let not_tables = match kind {
+            TargetKind::Lib => &mut unread.libs,
+            TargetKind::Bin => &mut unread.bins,
+        };
+        for (name, body) in section(&t, section_name, check_name, errors, not_tables) {
             let origin = format!("{section_name}.{name}");
             if let Some(prev) = targets.get(name) {
                 let prev_section = match prev.kind {
                     TargetKind::Lib => "lib",
                     TargetKind::Bin => "bin",
                 };
-                return Err(duplicate(&origin, name, prev_section));
+                errors.push(duplicate(&origin, name, prev_section));
             }
             let body = match kind {
                 TargetKind::Lib => {
-                    let (rest, scoped) = split_lib_tests(&origin, name, body)?;
+                    let (rest, scoped) =
+                        split_lib_tests(&origin, name, body, errors, &mut unread.tests);
                     for (test, test_body) in scoped {
                         let decl = parse_test(
                             format!("{origin}.test.{test}"),
                             format!("{name}/{test}"),
                             TestScope::Lib(name.clone()),
                             test_body,
-                        )?;
+                            errors,
+                        );
                         tests.insert(decl.name.clone(), decl);
                     }
                     rest
                 }
-                TargetKind::Bin => {
-                    reject_bin_tests(&origin, body)?;
-                    body.clone()
-                }
+                TargetKind::Bin => reject_bin_tests(&origin, body, errors),
             };
-            let entries = parse_entries(&origin, &body, rules)?;
-            targets.insert(
-                name.clone(),
-                TargetDecl {
-                    kind,
-                    settings: Table { origin, entries },
-                },
-            );
+            let entries = parse_entries(&origin, &body, rules, errors);
+            let settings = Table { origin, entries };
+            match targets.entry(name.clone()) {
+                btree_map::Entry::Vacant(slot) => {
+                    slot.insert(TargetDecl { kind, settings });
+                }
+                btree_map::Entry::Occupied(_) => unread.tables.push(settings),
+            }
         }
     }
-    for name in dependencies.keys() {
+    let dependency_names: BTreeSet<&String> =
+        dependencies.keys().chain(&unread.dependencies).collect();
+    for name in dependency_names {
         if let Some(prev) = targets.get(name) {
             let prev_section = match prev.kind {
                 TargetKind::Lib => "lib",
                 TargetKind::Bin => "bin",
             };
-            return Err(duplicate(
+            errors.push(duplicate(
                 &format!("dependency.{name}"),
                 name,
                 &format!("{prev_section}.{name}"),
@@ -467,19 +567,16 @@ pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
 
     // Top-level tests. Their names get a message of their own before the
     // general name rule, because `/` and `:` mean something for tests.
-    if let Some(top) = t.get("test").and_then(toml::Value::as_table) {
-        for name in top.keys() {
-            check_test_name(&format!("test.{name}"), name)?;
-        }
-    }
-    for (name, body) in section(&t, "test")? {
+    for (name, body) in section(&t, "test", check_test_name, errors, &mut unread.tests) {
         let decl = parse_test(
             format!("test.{name}"),
             name.clone(),
             TestScope::TopLevel,
             body,
-        )?;
-        tests.insert(decl.name.clone(), decl);
+            errors,
+        );
+        // A scoped test keeps its name against one written with a `/`.
+        tests.entry(decl.name.clone()).or_insert(decl);
     }
 
     let manifest = Manifest {
@@ -492,9 +589,9 @@ pub fn parse_manifest(t: toml::Table) -> Result<Manifest, ConfigError> {
         tests,
         locations: Locations::default(),
     };
-    check_test_names(&manifest)?;
-    check_no_test_deps(&manifest)?;
-    Ok(manifest)
+    check_test_names(&manifest, &unread, errors);
+    check_no_test_deps(&manifest, &unread, errors);
+    (manifest, unread)
 }
 
 // ---------------------------------------------------------------- tests
@@ -534,7 +631,9 @@ fn split_lib_tests<'a>(
     origin: &str,
     lib: &str,
     body: &'a toml::Table,
-) -> Result<(toml::Table, Vec<ScopedTest<'a>>), ConfigError> {
+    errors: &mut Vec<ConfigError>,
+    unread: &mut BTreeSet<String>,
+) -> (toml::Table, Vec<ScopedTest<'a>>) {
     let mut rest = toml::Table::new();
     let mut scoped = Vec::new();
     for (raw, value) in body {
@@ -543,7 +642,7 @@ fn split_lib_tests<'a>(
             continue;
         }
         let Some(tests) = value.as_table().filter(|_| raw == "test") else {
-            return Err(ConfigError::at_key(
+            errors.push(ConfigError::at_key(
                 origin,
                 raw,
                 format!(
@@ -552,40 +651,50 @@ fn split_lib_tests<'a>(
                      such as `timeout.windows`"
                 ),
             ));
+            continue;
         };
         for (name, test) in tests {
             let test_origin = format!("{origin}.test.{name}");
-            check_test_name(&test_origin, name)?;
-            let test = test.as_table().ok_or_else(|| {
-                ConfigError::invalid(
-                    format!("{origin}.test"),
-                    format!(
-                        "`{name}` is not a test table: the tests of `{origin}` are written `[lib.{lib}.test.<name>]`"
-                    ),
-                )
-            })?;
-            scoped.push((name, test));
+            keep(errors, check_test_name(&test_origin, name));
+            match test.as_table() {
+                Some(test) => scoped.push((name, test)),
+                None => {
+                    unread.insert(format!("{lib}/{name}"));
+                    errors.push(ConfigError::invalid(
+                        format!("{origin}.test"),
+                        format!(
+                            "`{name}` is not a test table: the tests of `{origin}` are written `[lib.{lib}.test.<name>]`"
+                        ),
+                    ));
+                }
+            }
         }
     }
-    Ok((rest, scoped))
+    (rest, scoped)
 }
 
-/// Only `lib` tables take tests.
-fn reject_bin_tests(origin: &str, body: &toml::Table) -> Result<(), ConfigError> {
+/// Only `lib` tables take tests. The body of a bin table, without them.
+fn reject_bin_tests(
+    origin: &str,
+    body: &toml::Table,
+    errors: &mut Vec<ConfigError>,
+) -> toml::Table {
+    let mut rest = toml::Table::new();
     for (raw, value) in body {
         if !is_test_key(raw) {
+            rest.insert(raw.clone(), value.clone());
             continue;
         }
         let message = "a bin takes no tests: write a top-level `[test.<name>]` table (only `lib` tables take scoped tests)";
         // A sub-table `[bin.b.test.x]` is located at its own header.
-        return Err(match value.as_table().and_then(|t| t.keys().next()) {
+        errors.push(match value.as_table().and_then(|t| t.keys().next()) {
             Some(first) if raw == "test" => {
                 ConfigError::invalid(format!("{origin}.test.{first}"), message)
             }
             _ => ConfigError::at_key(origin, raw, format!("`{raw}`: {message}")),
         });
     }
-    Ok(())
+    rest
 }
 
 /// Parses one test table. `origin` is where it is written (`test.scenes`,
@@ -595,66 +704,81 @@ fn parse_test(
     name: String,
     scope: TestScope,
     body: &toml::Table,
-) -> Result<TestDecl, ConfigError> {
+    errors: &mut Vec<ConfigError>,
+) -> TestDecl {
+    let mut body = body.clone();
     // `output` is a `bin` key that does not apply: the program names come from
     // the table and its files.
-    if let Some(raw) = body.keys().find(|k| {
-        k.strip_prefix("remove.")
-            .unwrap_or(k)
-            .split('.')
-            .next()
-            .is_some_and(|n| n == "output")
-    }) {
-        return Err(ConfigError::at_key(
+    let outputs: Vec<String> = body
+        .keys()
+        .filter(|k| key_name(k) == "output")
+        .cloned()
+        .collect();
+    for raw in outputs {
+        errors.push(ConfigError::at_key(
             &origin,
-            raw,
+            &raw,
             format!(
                 "`{raw}` is not allowed on a test table: its programs are named after the table and their files (`{name}`, or `{name}/<file name>` for `programs`)"
             ),
         ));
+        body.remove(&raw);
     }
-    let entries = parse_entries(&origin, body, &TEST_RULES)?;
+    let mut entries = parse_entries(&origin, &body, &TEST_RULES, errors);
     let mut timeouts = Vec::new();
-    for e in &entries {
-        match e.key.name.as_str() {
-            "programs" | "args" => {
-                test_strings(&origin, e)?;
-            }
-            "labels" => {
-                for label in test_strings(&origin, e)? {
-                    if label.contains(':') {
-                        return Err(ConfigError::at_key(
-                            &origin,
-                            &e.raw_key,
-                            format!(
-                                "label `{label}` cannot contain `:` (reserved for selecting tests)"
-                            ),
-                        ));
-                    }
-                }
-            }
-            "timeout" => {
-                let bad = |message: String| {
-                    ConfigError::at_key(&origin, &e.raw_key, format!("`{}`: {message}", e.raw_key))
-                };
-                let text = e
-                    .value
-                    .as_str()
-                    .ok_or_else(|| bad("must be a string such as \"30s\" or \"2m\"".into()))?;
-                if text.contains("${") {
-                    return Err(bad("takes a literal duration, not a lookup".into()));
-                }
-                timeouts.push((e.key.condition, parse_duration(text).map_err(bad)?));
-            }
-            _ => {}
-        }
-    }
-    Ok(TestDecl {
+    entries.retain(|e| read_test_entry(&origin, e, &mut timeouts, errors));
+    TestDecl {
         name,
         scope,
         settings: Table { origin, entries },
         timeouts,
-    })
+    }
+}
+
+/// Checks a key that only tests take. False drops it, so that the later checks
+/// do not report its value again.
+fn read_test_entry(
+    origin: &str,
+    e: &Entry,
+    timeouts: &mut Vec<(Option<Condition>, Duration)>,
+    errors: &mut Vec<ConfigError>,
+) -> bool {
+    match e.key.name.as_str() {
+        "programs" | "args" => keep(errors, test_strings(origin, e)).is_some(),
+        "labels" => {
+            let Some(labels) = keep(errors, test_strings(origin, e)) else {
+                return false;
+            };
+            let before = errors.len();
+            for label in labels.iter().filter(|label| label.contains(':')) {
+                errors.push(ConfigError::at_key(
+                    origin,
+                    &e.raw_key,
+                    format!("label `{label}` cannot contain `:` (reserved for selecting tests)"),
+                ));
+            }
+            errors.len() == before
+        }
+        "timeout" => {
+            let bad = |message: String| {
+                ConfigError::at_key(origin, &e.raw_key, format!("`{}`: {message}", e.raw_key))
+            };
+            let duration = e
+                .value
+                .as_str()
+                .ok_or_else(|| bad("must be a string such as \"30s\" or \"2m\"".into()))
+                .and_then(|text| {
+                    if text.contains("${") {
+                        return Err(bad("takes a literal duration, not a lookup".into()));
+                    }
+                    parse_duration(text).map_err(bad)
+                });
+            keep(errors, duration)
+                .map(|duration| timeouts.push((e.key.condition, duration)))
+                .is_some()
+        }
+        _ => true,
+    }
 }
 
 /// The strings of a list key of a test table.
@@ -676,28 +800,31 @@ fn test_strings<'a>(origin: &str, e: &'a Entry) -> Result<Vec<&'a str>, ConfigEr
 
 /// A test name is also what `forge build <name>` takes, so it must differ from
 /// the name of every lib, bin and dependency.
-fn check_test_names(m: &Manifest) -> Result<(), ConfigError> {
+fn check_test_names(m: &Manifest, unread: &Unread, errors: &mut Vec<ConfigError>) {
     for (name, test) in &m.tests {
         let other = match m.targets.get(name) {
             Some(t) => match t.kind {
                 TargetKind::Lib => "lib",
                 TargetKind::Bin => "bin",
             },
-            None if m.dependencies.contains_key(name) => "dependency",
+            None if unread.libs.contains(name) => "lib",
+            None if unread.bins.contains(name) => "bin",
+            None if m.dependencies.contains_key(name) || unread.dependencies.contains(name) => {
+                "dependency"
+            }
             None => continue,
         };
-        return Err(ConfigError::invalid(
+        errors.push(ConfigError::invalid(
             &test.settings.origin,
             format!(
                 "test `{name}` has the same name as {other} `{name}`: test names must differ from targets and dependencies (`forge build {name}` would be ambiguous)"
             ),
         ));
     }
-    Ok(())
 }
 
 /// A test is run, not linked: no `deps` list may name one.
-fn check_no_test_deps(m: &Manifest) -> Result<(), ConfigError> {
+fn check_no_test_deps(m: &Manifest, unread: &Unread, errors: &mut Vec<ConfigError>) {
     let mut tables: Vec<&Table> = vec![&m.workspace.settings];
     for feature in m.features.values() {
         match feature {
@@ -710,6 +837,7 @@ fn check_no_test_deps(m: &Manifest) -> Result<(), ConfigError> {
     tables.extend(m.dependencies.values().map(|d| &d.settings));
     tables.extend(m.targets.values().map(|t| &t.settings));
     tables.extend(m.tests.values().map(|t| &t.settings));
+    tables.extend(&unread.tables);
     for table in tables {
         for e in table
             .entries
@@ -720,8 +848,8 @@ fn check_no_test_deps(m: &Manifest) -> Result<(), ConfigError> {
                 continue;
             };
             for dep in items.iter().filter_map(toml::Value::as_str) {
-                if m.tests.contains_key(dep) {
-                    return Err(ConfigError::at_key(
+                if m.tests.contains_key(dep) || unread.tests.contains(dep) {
+                    errors.push(ConfigError::at_key(
                         &table.origin,
                         &e.raw_key,
                         format!(
@@ -732,7 +860,6 @@ fn check_no_test_deps(m: &Manifest) -> Result<(), ConfigError> {
             }
         }
     }
-    Ok(())
 }
 
 fn duplicate(origin: &str, name: &str, other: &str) -> ConfigError {
@@ -742,33 +869,46 @@ fn duplicate(origin: &str, name: &str, other: &str) -> ConfigError {
     )
 }
 
-/// `[name.*]`: every child must be a table with a valid name.
+/// `[name.*]`: every child must be a table with a name that `check` takes. A
+/// child with a bad name is still read; one that is not a table goes to
+/// `not_tables`.
 fn section<'a>(
     t: &'a toml::Table,
     name: &str,
-) -> Result<Vec<(&'a String, &'a toml::Table)>, ConfigError> {
+    check: fn(&str, &str) -> Result<(), ConfigError>,
+    errors: &mut Vec<ConfigError>,
+    not_tables: &mut BTreeSet<String>,
+) -> Vec<(&'a String, &'a toml::Table)> {
     let Some(v) = t.get(name) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    let tables = v.as_table().ok_or_else(|| {
-        ConfigError::at(
+    let Some(tables) = v.as_table() else {
+        errors.push(ConfigError::at(
             "manifest",
             "",
             Some(name),
             format!("`{name}` must be a table"),
-        )
-    })?;
-    tables
-        .iter()
-        .map(|(child, v)| {
-            let origin = format!("{name}.{child}");
-            check_name(&origin, child)?;
-            let body = v.as_table().ok_or_else(|| {
-                ConfigError::at(&origin, name, Some(child.as_str()), "expected a table")
-            })?;
-            Ok((child, body))
-        })
-        .collect()
+        ));
+        return Vec::new();
+    };
+    let mut children = Vec::new();
+    for (child, v) in tables {
+        let origin = format!("{name}.{child}");
+        keep(errors, check(&origin, child));
+        match v.as_table() {
+            Some(body) => children.push((child, body)),
+            None => {
+                errors.push(ConfigError::at(
+                    &origin,
+                    name,
+                    Some(child.as_str()),
+                    "expected a table",
+                ));
+                not_tables.insert(child.clone());
+            }
+        }
+    }
+    children
 }
 
 /// Names match `[A-Za-z_][A-Za-z0-9_-]*`.
@@ -793,34 +933,43 @@ fn check_name(origin: &str, name: &str) -> Result<(), ConfigError> {
     }
 }
 
-/// Runs every key of `body` through the key grammar with `rules`.
+/// Runs every key of `body` through the key grammar with `rules`, and gives
+/// those that pass.
 fn parse_entries(
     origin: &str,
     body: &toml::Table,
     rules: &Rules,
-) -> Result<Vec<Entry>, ConfigError> {
-    let mut entries = Vec::with_capacity(body.len());
-    for (raw, value) in body {
-        let key = parse_key(raw, |n| rules.rule(n)).map_err(|message| {
-            ConfigError::at_key(origin, raw, with_table_hint(raw, message, rules))
-        })?;
-        if value.is_table() && !TABLE_VALUED.contains(&key.name.as_str()) {
-            return Err(ConfigError::at_key(
-                origin,
-                raw,
-                format!("`{raw}` must be a value, not a table"),
-            ));
-        }
-        if key.remove {
-            check_sequences(origin, raw, &key.name, value)?;
-        }
-        entries.push(Entry {
-            key,
-            raw_key: raw.clone(),
-            value: value.clone(),
-        });
+    errors: &mut Vec<ConfigError>,
+) -> Vec<Entry> {
+    body.iter()
+        .filter_map(|(raw, value)| keep(errors, parse_entry(origin, raw, value, rules)))
+        .collect()
+}
+
+fn parse_entry(
+    origin: &str,
+    raw: &str,
+    value: &toml::Value,
+    rules: &Rules,
+) -> Result<Entry, ConfigError> {
+    let key = parse_key(raw, |n| rules.rule(n)).map_err(|message| {
+        ConfigError::at_key(origin, raw, with_table_hint(raw, message, rules))
+    })?;
+    if value.is_table() && !TABLE_VALUED.contains(&key.name.as_str()) {
+        return Err(ConfigError::at_key(
+            origin,
+            raw,
+            format!("`{raw}` must be a value, not a table"),
+        ));
     }
-    Ok(entries)
+    if key.remove {
+        check_sequences(origin, raw, &key.name, value)?;
+    }
+    Ok(Entry {
+        key,
+        raw_key: raw.to_owned(),
+        value: value.clone(),
+    })
 }
 
 /// An entry of a `remove.flags` or `remove.link_flags` list may be an array of
@@ -867,6 +1016,22 @@ fn with_table_hint(raw: &str, message: String, rules: &Rules) -> String {
     }
 }
 
+/// The name in a key as written, without `remove.` and the suffixes.
+fn key_name(raw: &str) -> &str {
+    holder(raw.strip_prefix("remove.").unwrap_or(raw))
+}
+
+/// Whether `body` has a key for `name`, however wrong.
+fn written(body: &toml::Table, name: &str) -> bool {
+    body.keys().any(|k| key_name(k) == name)
+}
+
+/// Whether the key `name` is missing: there is none, however wrong, and no key
+/// unknown to `rules`, which may be it misspelled.
+fn missing(body: &toml::Table, name: &str, rules: &Rules) -> bool {
+    !written(body, name) && body.keys().all(|k| rules.rule(key_name(k)).is_some())
+}
+
 /// Removes the structural entry `name` (a key with no suffixes) from `entries`.
 fn take(entries: &mut Vec<Entry>, name: &str) -> Option<Entry> {
     let at = entries.iter().position(|e| e.raw_key == name)?;
@@ -911,54 +1076,76 @@ fn want_string_array(origin: &str, key: &str, v: &toml::Value) -> Result<Vec<Str
 
 // ---------------------------------------------------------------- workspace
 
-fn parse_workspace(v: Option<&toml::Value>) -> Result<Workspace, ConfigError> {
+fn parse_workspace(v: Option<&toml::Value>, errors: &mut Vec<ConfigError>) -> Workspace {
     let origin = "workspace";
-    let Some(v) = v else {
-        return Ok(Workspace {
-            settings: Table {
-                origin: origin.into(),
-                entries: Vec::new(),
-            },
-            ..Workspace::default()
-        });
+    let empty = || Workspace {
+        settings: Table {
+            origin: origin.into(),
+            entries: Vec::new(),
+        },
+        ..Workspace::default()
     };
-    let body = v.as_table().ok_or_else(|| {
-        ConfigError::at(
+    let Some(v) = v else {
+        return empty();
+    };
+    let Some(body) = v.as_table() else {
+        errors.push(ConfigError::at(
             "manifest",
             "",
             Some("workspace"),
             "`workspace` must be a table",
-        )
-    })?;
-    let mut entries = parse_entries(origin, body, &WORKSPACE_RULES)?;
+        ));
+        return empty();
+    };
+    let mut body = body.clone();
+    body.retain(|raw, _| {
+        let is_opt = holder(raw) == "opt";
+        if is_opt {
+            errors.push(ConfigError::at_key(
+                origin,
+                raw,
+                format!(
+                    "`{raw}` has no effect here, because every profile sets its own; put it in `[profile.<name>]` or in a target"
+                ),
+            ));
+        }
+        !is_opt
+    });
+    let mut entries = parse_entries(origin, &body, &WORKSPACE_RULES, errors);
 
-    let name = take_string(origin, &mut entries, "name")?.unwrap_or_default();
-    let version = take_string(origin, &mut entries, "version")?.unwrap_or_default();
-    let c = take_string(origin, &mut entries, "c")?;
-    let cxx = take_string(origin, &mut entries, "cxx")?;
+    let mut string = |name| keep(errors, take_string(origin, &mut entries, name)).flatten();
+    let name = string("name").unwrap_or_default();
+    let version = string("version").unwrap_or_default();
+    let c = string("c");
+    let cxx = string("cxx");
 
     let mut requires = BTreeMap::new();
     if let Some(e) = take(&mut entries, "requires") {
-        let table = e.value.as_table().ok_or_else(|| {
-            ConfigError::at_key(
+        match e.value.as_table() {
+            None => errors.push(ConfigError::at_key(
                 origin,
                 "requires",
                 "`requires` must be a table, e.g. { tool = \">=0.1\" }",
-            )
-        })?;
-        for (k, val) in table {
-            if k != "tool" {
-                return Err(ConfigError::at_key(
-                    origin,
-                    "requires",
-                    format!("unknown key `{k}` in `requires` (only `tool` is supported)"),
-                ));
+            )),
+            Some(table) => {
+                for (k, val) in table {
+                    if !REQUIRES_KEYS.contains(&k.as_str()) {
+                        errors.push(ConfigError::at_key(
+                            origin,
+                            "requires",
+                            format!("unknown key `{k}` in `requires` (only `tool` is supported)"),
+                        ));
+                    } else if let Some(v) =
+                        keep(errors, want_string(origin, &format!("requires.{k}"), val))
+                    {
+                        requires.insert(k.clone(), v);
+                    }
+                }
             }
-            requires.insert(k.clone(), want_string(origin, "requires.tool", val)?);
         }
     }
 
-    Ok(Workspace {
+    Workspace {
         name,
         version,
         c,
@@ -968,13 +1155,18 @@ fn parse_workspace(v: Option<&toml::Value>) -> Result<Workspace, ConfigError> {
             origin: origin.into(),
             entries,
         },
-    })
+    }
 }
 
 // ---------------------------------------------------------------- options
 
-fn parse_option(origin: &str, body: &toml::Table) -> Result<OptionDecl, ConfigError> {
-    let entries = parse_entries(origin, body, &OPTION_RULES)?;
+/// `None` when the option's type or values cannot be told, which is in `errors`.
+fn parse_option(
+    origin: &str,
+    body: &toml::Table,
+    errors: &mut Vec<ConfigError>,
+) -> Option<OptionDecl> {
+    let entries = parse_entries(origin, body, &OPTION_RULES, errors);
     let mut ty = None;
     let mut values = None;
     let mut defaults = Vec::new();
@@ -982,30 +1174,33 @@ fn parse_option(origin: &str, body: &toml::Table) -> Result<OptionDecl, ConfigEr
     for e in entries {
         match e.key.name.as_str() {
             "type" => {
-                ty = Some(match want_string(origin, "type", &e.value)?.as_str() {
-                    "bool" => OptionType::Bool,
-                    "enum" => OptionType::Enum,
-                    "string" => OptionType::String,
-                    "int" => OptionType::Int,
-                    other => {
-                        return Err(ConfigError::at_key(
-                            origin,
-                            &e.raw_key,
-                            format!(
-                                "unknown option type `{other}` (expected bool, enum, string or int)"
-                            ),
-                        ));
-                    }
-                });
+                let Some(text) = keep(errors, want_string(origin, "type", &e.value)) else {
+                    continue;
+                };
+                ty = OPTION_TYPES
+                    .iter()
+                    .find(|(name, _)| *name == text)
+                    .map(|&(_, ty)| ty);
+                if ty.is_none() {
+                    errors.push(ConfigError::at_key(
+                        origin,
+                        &e.raw_key,
+                        format!(
+                            "unknown option type `{text}` (expected bool, enum, string or int)"
+                        ),
+                    ));
+                }
             }
             "values" => {
-                let list = want_string_array(origin, "values", &e.value)?;
+                let Some(list) = keep(errors, want_string_array(origin, "values", &e.value)) else {
+                    continue;
+                };
                 if let Some(dup) = list
                     .iter()
                     .enumerate()
                     .find_map(|(i, v)| list[..i].contains(v).then_some(v))
                 {
-                    return Err(ConfigError::at_key(
+                    errors.push(ConfigError::at_key(
                         origin,
                         &e.raw_key,
                         format!("`values` lists `{dup}` more than once"),
@@ -1015,41 +1210,53 @@ fn parse_option(origin: &str, body: &toml::Table) -> Result<OptionDecl, ConfigEr
             }
             "default" => {
                 if e.value.is_array() || e.value.is_table() {
-                    return Err(ConfigError::at_key(
+                    errors.push(ConfigError::at_key(
                         origin,
                         &e.raw_key,
                         format!("`{}` must be a single value", e.raw_key),
                     ));
+                } else {
+                    defaults.push((e.key.condition, e.value));
                 }
-                defaults.push((e.key.condition, e.value));
             }
-            "doc" => doc = Some(want_string(origin, "doc", &e.value)?),
+            "doc" => doc = keep(errors, want_string(origin, "doc", &e.value)),
             _ => {}
         }
     }
 
-    let ty = ty.ok_or_else(|| {
-        ConfigError::invalid(origin, "missing `type` (bool, enum, string or int)")
-    })?;
-    let values = match (ty, values) {
-        (OptionType::Enum, Some(v)) if !v.is_empty() => v,
-        (OptionType::Enum, _) => {
-            return Err(ConfigError::at_key(
+    let Some(ty) = ty else {
+        if missing(body, "type", &OPTION_RULES) {
+            errors.push(ConfigError::invalid(
                 origin,
-                "values",
-                "an enum option needs a non-empty `values` list",
+                "missing `type` (bool, enum, string or int)",
             ));
         }
+        return None;
+    };
+    let values = match (ty, values) {
+        (OptionType::Enum, Some(v)) if !v.is_empty() => v,
+        (OptionType::Enum, values) => {
+            if values.is_some() || missing(body, "values", &OPTION_RULES) {
+                errors.push(ConfigError::at_key(
+                    origin,
+                    "values",
+                    "an enum option needs a non-empty `values` list",
+                ));
+            }
+            return None;
+        }
         (_, Some(_)) => {
-            return Err(ConfigError::at_key(
+            errors.push(ConfigError::at_key(
                 origin,
                 "values",
                 "`values` is only valid for enum options",
             ));
+            return None;
         }
+        (_, None) if written(body, "values") => return None,
         (_, None) => Vec::new(),
     };
-    Ok(OptionDecl {
+    Some(OptionDecl {
         ty,
         values,
         defaults,
@@ -1059,109 +1266,156 @@ fn parse_option(origin: &str, body: &toml::Table) -> Result<OptionDecl, ConfigEr
 
 // ---------------------------------------------------------------- features
 
+/// One table per value of the option `opt`, or, without it, per whatever
+/// sub-tables there are.
 fn parse_variants(
     origin: &str,
     name: &str,
     body: &toml::Table,
-    opt: &OptionDecl,
-) -> Result<FeatureDecl, ConfigError> {
+    opt: Option<&OptionDecl>,
+    errors: &mut Vec<ConfigError>,
+    unread: &mut Vec<Table>,
+) -> FeatureDecl {
     let mut variants = BTreeMap::new();
     for (variant, v) in body {
         let variant_origin = format!("{origin}.{variant}");
-        let sub = v.as_table().ok_or_else(|| {
-            ConfigError::at_key(
-                origin,
-                variant,
-                format!(
-                    "`{variant}` must be a sub-table: `{name}` is also an option, \
-                     so this feature takes one `[{origin}.<value>]` table per option value"
-                ),
-            )
-        })?;
-        let known = match opt.ty {
-            OptionType::Bool => vec!["true".to_string(), "false".to_string()],
-            OptionType::Enum => opt.values.clone(),
-            OptionType::String | OptionType::Int => {
-                return Err(ConfigError::invalid(
-                    &variant_origin,
+        // Without the option, `when` is taken for the guard it is in a bundle.
+        let Some(sub) = v.as_table().filter(|_| opt.is_some() || variant != "when") else {
+            if opt.is_some() {
+                errors.push(ConfigError::at_key(
+                    origin,
+                    variant,
                     format!(
-                        "option `{name}` is not a bool or enum option, so `{variant}` cannot be a variant"
+                        "`{variant}` must be a sub-table: `{name}` is also an option, \
+                         so this feature takes one `[{origin}.<value>]` table per option value"
                     ),
                 ));
             }
+            continue;
         };
-        if !known.contains(variant) {
+        let known = opt.map_or(Ok(()), |opt| {
+            check_variant(&variant_origin, name, variant, opt)
+        });
+        let known = keep(errors, known).is_some();
+        let body = parse_feature_body(&variant_origin, sub, errors);
+        if known {
+            variants.insert(variant.clone(), body);
+        } else {
+            unread.push(body.settings);
+        }
+    }
+    FeatureDecl::Variants(variants)
+}
+
+/// Whether `variant` is a value of the option `name`.
+fn check_variant(
+    origin: &str,
+    name: &str,
+    variant: &str,
+    opt: &OptionDecl,
+) -> Result<(), ConfigError> {
+    let known = match opt.ty {
+        OptionType::Bool => vec!["true".to_string(), "false".to_string()],
+        OptionType::Enum => opt.values.clone(),
+        OptionType::String | OptionType::Int => {
             return Err(ConfigError::invalid(
-                &variant_origin,
+                origin,
                 format!(
-                    "`{variant}` is not a value of option `{name}` (expected one of: {})",
-                    known.join(", ")
+                    "option `{name}` is not a bool or enum option, so `{variant}` cannot be a variant"
                 ),
             ));
         }
-        variants.insert(variant.clone(), parse_feature_body(&variant_origin, sub)?);
+    };
+    if known.iter().any(|value| value == variant) {
+        Ok(())
+    } else {
+        Err(ConfigError::invalid(
+            origin,
+            format!(
+                "`{variant}` is not a value of option `{name}` (expected one of: {})",
+                known.join(", ")
+            ),
+        ))
     }
-    Ok(FeatureDecl::Variants(variants))
 }
 
-fn parse_feature_body(origin: &str, body: &toml::Table) -> Result<FeatureBody, ConfigError> {
-    let mut entries = parse_entries(origin, body, &FEATURE_RULES)?;
+fn parse_feature_body(
+    origin: &str,
+    body: &toml::Table,
+    errors: &mut Vec<ConfigError>,
+) -> FeatureBody {
+    let mut entries = parse_entries(origin, body, &FEATURE_RULES, errors);
     let when = match take(&mut entries, "when") {
-        Some(e) => parse_when(origin, &e.value)?,
+        Some(e) => parse_when(origin, &e.value, errors),
         None => When::default(),
     };
-    Ok(FeatureBody {
+    FeatureBody {
         when,
         settings: Table {
             origin: origin.into(),
             entries,
         },
-    })
+    }
 }
 
-fn parse_when(origin: &str, v: &toml::Value) -> Result<When, ConfigError> {
-    let table = v.as_table().ok_or_else(|| {
-        ConfigError::at_key(
+fn parse_when(origin: &str, v: &toml::Value, errors: &mut Vec<ConfigError>) -> When {
+    let mut when = When::default();
+    let Some(table) = v.as_table() else {
+        errors.push(ConfigError::at_key(
             origin,
             "when",
             "`when` must be a table of equalities, e.g. { os = \"windows\" }",
-        )
-    })?;
-    let mut when = When::default();
+        ));
+        return when;
+    };
     for (axis, val) in table {
-        let name = val.as_str().ok_or_else(|| {
-            ConfigError::at_key(
+        let Some(name) = val.as_str() else {
+            errors.push(ConfigError::at_key(
                 origin,
                 "when",
                 format!("`when.{axis}` must be a single name (no lists, no nested tables)"),
-            )
-        })?;
+            ));
+            continue;
+        };
         let bad = |message: String| {
             ConfigError::at_key(origin, "when", format!("`when.{axis}`: {message}"))
         };
-        match axis.as_str() {
-            "os" => when.os = Some(name.parse().map_err(bad)?),
-            "compiler" => when.compiler = Some(name.parse().map_err(bad)?),
-            "arch" => when.arch = Some(name.parse().map_err(bad)?),
-            other => {
-                return Err(ConfigError::at_key(
-                    origin,
-                    "when",
-                    format!("unknown `when` axis `{other}` (expected os, compiler or arch)"),
-                ));
-            }
+        match axis.parse() {
+            Ok(Axis::Os) => when.os = keep(errors, name.parse().map_err(bad)),
+            Ok(Axis::Compiler) => when.compiler = keep(errors, name.parse().map_err(bad)),
+            Ok(Axis::Arch) => when.arch = keep(errors, name.parse().map_err(bad)),
+            Err(_) => errors.push(ConfigError::at_key(
+                origin,
+                "when",
+                format!("unknown `when` axis `{axis}` (expected os, compiler or arch)"),
+            )),
         }
     }
-    Ok(when)
+    when
 }
 
 // ---------------------------------------------------------------- dependencies
 
-fn parse_dependency(origin: &str, body: &toml::Table) -> Result<DependencyDecl, ConfigError> {
-    let mut entries = parse_entries(origin, body, &DEPENDENCY_RULES)?;
+/// The dependency, or, when its kind or source cannot be told, its settings.
+/// Every mistake is added to `errors`.
+fn parse_dependency(
+    origin: &str,
+    body: &toml::Table,
+    errors: &mut Vec<ConfigError>,
+) -> Result<DependencyDecl, Table> {
+    let mut entries = parse_entries(origin, body, &DEPENDENCY_RULES, errors);
+    // Their lookups are checked, also where the dependency cannot be read.
+    let lookups: Vec<Entry> = (entries.iter())
+        .filter(|e| matches!(e.raw_key.as_str(), "path" | "find") && e.value.is_str())
+        .cloned()
+        .collect();
+    let mut string = |name, errors: &mut Vec<ConfigError>| {
+        keep(errors, take_string(origin, &mut entries, name)).flatten()
+    };
 
-    let kind = take_string(origin, &mut entries, "kind")?.ok_or_else(|| {
-        ConfigError::invalid(
+    let kind = string("kind", errors);
+    if kind.is_none() && missing(body, "kind", &DEPENDENCY_RULES) {
+        errors.push(ConfigError::invalid(
             origin,
             format!(
                 "missing `kind` (one of: {})",
@@ -1171,43 +1425,132 @@ fn parse_dependency(origin: &str, body: &toml::Table) -> Result<DependencyDecl, 
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-        )
-    })?;
-    let kind: DepKind = kind
-        .parse()
-        .map_err(|message: String| ConfigError::at_key(origin, "kind", message))?;
+        ));
+    }
+    let kind: Option<DepKind> = kind.and_then(|kind| {
+        let kind = kind
+            .parse()
+            .map_err(|message: String| ConfigError::at_key(origin, "kind", message));
+        keep(errors, kind)
+    });
 
-    let git = take_string(origin, &mut entries, "git")?;
-    let rev = take_string(origin, &mut entries, "rev")?;
-    let path = take_string(origin, &mut entries, "path")?;
-    let find = take_string(origin, &mut entries, "find")?;
+    let git = string("git", errors);
+    let rev = string("rev", errors);
+    let path = string("path", errors);
+    let find = string("find", errors);
 
     for (field, value) in [("git", &git), ("rev", &rev)] {
         if value.as_deref().is_some_and(|v| v.contains("${")) {
-            return Err(ConfigError::at_key(
+            errors.push(ConfigError::at_key(
                 origin,
                 field,
                 format!("`{field}` takes no lookups: the lockfile pins one commit per dependency"),
             ));
         }
     }
-    let source = match (kind, git, path) {
-        (DepKind::System, None, None) if rev.is_none() => DepSource::Host,
-        (DepKind::System, ..) => {
-            return Err(ConfigError::invalid(
+    let refused = [("git", &git), ("rev", &rev), ("path", &path)]
+        .iter()
+        .any(|(name, value)| value.is_none() && !missing(body, name, &DEPENDENCY_RULES));
+    let source = match kind {
+        Some(kind) if !refused => keep(errors, dependency_source(origin, kind, git, rev, path)),
+        _ => None,
+    };
+    let needs_find = kind == Some(DepKind::System) && find.is_none();
+    if needs_find && missing(body, "find", &DEPENDENCY_RULES) {
+        errors.push(ConfigError::invalid(
+            origin,
+            "kind `system` needs `find` (the host package name)",
+        ));
+    }
+
+    let system_headers = take(&mut entries, "system_headers").and_then(|e| {
+        let value = e.value.as_bool().ok_or_else(|| {
+            ConfigError::at_key(
                 origin,
-                "kind `system` finds a host package by name; it takes neither `git`, `path` nor `rev`",
+                "system_headers",
+                "`system_headers` must be true or false",
+            )
+        });
+        keep(errors, value)
+    });
+    let alias = match take(&mut entries, "alias") {
+        Some(e) if e.value.is_table() => Some(e.value),
+        Some(_) => {
+            errors.push(ConfigError::at_key(
+                origin,
+                "alias",
+                "`alias` must be an inline table, e.g. { os = { macos = \"osx\" } }",
+            ));
+            None
+        }
+        None => None,
+    };
+    let expose = match take(&mut entries, "expose") {
+        Some(e) => parse_expose(origin, &e.value, errors),
+        None => Vec::new(),
+    };
+    entries.retain(|e| {
+        let bad = e.key.name == "options" && !e.value.is_table();
+        if bad {
+            errors.push(ConfigError::at_key(
+                origin,
+                &e.raw_key,
+                format!("`{}` must be an inline table of cache variables", e.raw_key),
             ));
         }
+        !bad
+    });
+
+    let mut settings = Table {
+        origin: origin.into(),
+        entries,
+    };
+    match (kind, source) {
+        (Some(kind), Some(source)) if !needs_find => Ok(DependencyDecl {
+            kind,
+            source,
+            alias,
+            find,
+            system_headers: system_headers.unwrap_or(true),
+            expose,
+            settings,
+        }),
+        _ => {
+            settings.entries.extend(lookups);
+            Err(settings)
+        }
+    }
+}
+
+/// Whether a dependency of `kind` that has these keys can still be right.
+pub(crate) fn source_allows(kind: DepKind, git: bool, rev: bool, path: bool) -> bool {
+    let given = |is: bool| is.then(String::new);
+    // Each of `git` and `rev` needs the other, so one stands for both.
+    let git = git || rev;
+    dependency_source("", kind, given(git), given(git), given(path)).is_ok()
+}
+
+/// Where a dependency of `kind` with these keys comes from.
+fn dependency_source(
+    origin: &str,
+    kind: DepKind,
+    git: Option<String>,
+    rev: Option<String>,
+    path: Option<String>,
+) -> Result<DepSource, ConfigError> {
+    match (kind, git, path) {
+        (DepKind::System, None, None) if rev.is_none() => Ok(DepSource::Host),
+        (DepKind::System, ..) => Err(ConfigError::invalid(
+            origin,
+            "kind `system` finds a host package by name; it takes neither `git`, `path` nor `rev`",
+        )),
         (_, Some(url), None) => match rev {
-            Some(rev) => DepSource::Git { url, rev },
-            None => {
-                return Err(ConfigError::at_key(
-                    origin,
-                    "git",
-                    "`git` requires `rev` (a tag, branch or commit)",
-                ));
-            }
+            Some(rev) => Ok(DepSource::Git { url, rev }),
+            None => Err(ConfigError::at_key(
+                origin,
+                "git",
+                "`git` requires `rev` (a tag, branch or commit)",
+            )),
         },
         (_, None, Some(path)) => {
             if rev.is_some() {
@@ -1217,94 +1560,46 @@ fn parse_dependency(origin: &str, body: &toml::Table) -> Result<DependencyDecl, 
                     "`rev` is only valid together with `git`",
                 ));
             }
-            DepSource::Path(PathBuf::from(path))
+            Ok(DepSource::Path(PathBuf::from(path)))
         }
-        _ => {
-            return Err(ConfigError::invalid(
-                origin,
-                "needs exactly one of `git` or `path`",
-            ));
-        }
-    };
-    if kind == DepKind::System && find.is_none() {
-        return Err(ConfigError::invalid(
+        _ => Err(ConfigError::invalid(
             origin,
-            "kind `system` needs `find` (the host package name)",
-        ));
+            "needs exactly one of `git` or `path`",
+        )),
     }
-
-    let system_headers = match take(&mut entries, "system_headers") {
-        Some(e) => e.value.as_bool().ok_or_else(|| {
-            ConfigError::at_key(
-                origin,
-                "system_headers",
-                "`system_headers` must be true or false",
-            )
-        })?,
-        None => true,
-    };
-    let alias = match take(&mut entries, "alias") {
-        Some(e) if e.value.is_table() => Some(e.value),
-        Some(_) => {
-            return Err(ConfigError::at_key(
-                origin,
-                "alias",
-                "`alias` must be an inline table, e.g. { os = { macos = \"osx\" } }",
-            ));
-        }
-        None => None,
-    };
-    let expose = match take(&mut entries, "expose") {
-        Some(e) => parse_expose(origin, &e.value)?,
-        None => Vec::new(),
-    };
-    for e in entries.iter().filter(|e| e.key.name == "options") {
-        if !e.value.is_table() {
-            return Err(ConfigError::at_key(
-                origin,
-                &e.raw_key,
-                format!("`{}` must be an inline table of cache variables", e.raw_key),
-            ));
-        }
-    }
-
-    Ok(DependencyDecl {
-        kind,
-        source,
-        alias,
-        find,
-        system_headers,
-        expose,
-        settings: Table {
-            origin: origin.into(),
-            entries,
-        },
-    })
 }
 
-fn parse_expose(origin: &str, v: &toml::Value) -> Result<Vec<String>, ConfigError> {
-    let table = v.as_table().ok_or_else(|| {
-        ConfigError::at_key(
+/// The names in `expose = { target = ... }`.
+fn parse_expose(origin: &str, v: &toml::Value, errors: &mut Vec<ConfigError>) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(table) = v.as_table() else {
+        errors.push(ConfigError::at_key(
             origin,
             "expose",
             "`expose` must be a table, e.g. { target = \"glfw\" }",
-        )
-    })?;
-    let mut names = Vec::new();
+        ));
+        return names;
+    };
     for (k, val) in table {
-        if k != "target" {
-            return Err(ConfigError::at_key(
+        if !EXPOSE_KEYS.contains(&k.as_str()) {
+            errors.push(ConfigError::at_key(
                 origin,
                 "expose",
                 format!("unknown key `{k}` in `expose` (only `target` is supported)"),
             ));
+            continue;
         }
         match val {
             toml::Value::String(s) => names.push(s.clone()),
-            other => names = want_string_array(origin, "expose.target", other)?,
+            other => {
+                if let Some(list) = keep(errors, want_string_array(origin, "expose.target", other))
+                {
+                    names = list;
+                }
+            }
         }
     }
-    Ok(names)
+    names
 }
 
 #[cfg(test)]

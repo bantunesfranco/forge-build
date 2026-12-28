@@ -5,7 +5,8 @@ Editor support for [forge](https://github.com/bantunesfranco/forge-build), an in
 It:
 
 - highlights the manifest, `project.toml`: tables, keys, strings, numbers, visibility words (`public`, `private`), condition names such as `windows` or `gcc_like`, and `${...}` lookups, with comment toggling and bracket matching;
-- shows forge's errors and warnings in the manifest and in the Problems panel, when it is opened, saved or changed on disk. Forge stops at the first error, so one shows at a time. It underlines the whole line.
+- shows forge's errors and warnings in the manifest and in the Problems panel, when it is opened, saved or changed on disk. It underlines the whole line.
+- completes and explains `project.toml`, goes to what a name declares, and shows its mistakes while you type (see [Completion and errors in project.toml](#completion-and-errors-in-projecttoml));
 - has a **Forge** view in the activity bar with the profile, target, libraries, programs and options of the project;
 - builds and runs the project, with what the compiler says in the Problems panel;
 - shows the project's tests in the **Testing** view and runs them;
@@ -25,6 +26,7 @@ All are in the command palette, under **Forge**, when they can work.
 | **Why Does This Rebuild?** | Shows `forge explain` for a C or C++ source. |
 | **Update Code Completion** | Writes `compile_commands.json` without building (`forge compdb`). |
 | **Refresh** | Reads the projects again. |
+| **Restart Language Server** | Starts `forge-lsp` anew, when something is wrong with it. |
 | **Select Profile**, **Select Target**, **Select Project** | Choose what the rest works on. |
 | **Select Visual Studio** | Windows only: which install builds use. |
 
@@ -33,9 +35,30 @@ All are in the command palette, under **Forge**, when they can work.
 | Setting | Default | What it is |
 | --- | --- | --- |
 | `forge.path` | `forge` | The forge to run: a name on the PATH, or an absolute path (on Windows an `.exe`). |
+| `forge.lspPath` | empty | The [language server](#completion-and-errors-in-projecttoml): a name on the PATH, or an absolute path (on Windows an `.exe`). Empty: the `forge-lsp` next to forge, else the one on the PATH. |
 | `forge.visualStudioPath` | empty | Windows only: the installation folder of a [Visual Studio](#visual-studio). |
 
-Both are user or machine settings. A workspace cannot set them, as they say what is run.
+All are user or machine settings. A workspace cannot set them, as they say what is run.
+
+## Completion and errors in project.toml
+
+These come from `forge-lsp`, a language server that is installed along with forge. In an open `project.toml`, it:
+
+- completes table headers, keys and their suffixes, fixed values and the names that the manifest declares;
+- explains a key, value, condition or name when you hover over it;
+- goes from a name to the table that declares it (**Go to Definition**);
+- underlines every mistake while you type, in the words forge uses.
+
+It only reads the text of the file: whether files exist or a dependency can be fetched is for forge to say, when you save.
+
+forge and `forge-lsp` find many of the same mistakes, and each shows once:
+
+- While the server has the manifest, its errors are the ones shown, and forge's of the same line and words are left out.
+- forge reads the file, not the editor: once the text differs from what it read, its errors and warnings are hidden until you save and it has read the file again.
+- forge's warnings, and errors that only it can find (such as `sources` that match nothing), show beside the server's.
+- Without the server, forge's show as they are, also while you type.
+
+The extension starts it when you first open a manifest in a trusted workspace. It takes the one `forge.lspPath` names, else the one next to forge (where a link leads), else the one on the PATH, and says so once if there is none. An update is picked up by itself, with no need to reload the window. On Windows a copy runs, kept in the extension's own storage, so that forge can be updated while VS Code is open. A server that ends is started again, up to 4 times in 3 minutes; what it says goes to the **Forge** output channel. If its version is not forge's, you are warned once.
 
 ## Sidebar
 
@@ -119,13 +142,13 @@ With one install there is nothing to do. With several it asks once, and saves th
 
 Everything but highlighting needs a forge newer than 0.4.0 (one that has `forge metadata`), installed on the same machine (in a remote window, on the remote one). Until it is released, build it from this repository. The extension looks for `forge` on the PATH. To run another, set `forge.path` in the user or machine settings to an absolute path, or to another name on the PATH; on Windows it must be an `.exe`. A workspace cannot set it, and a forge in the project folder is not looked for, unless your PATH has that folder. VS Code can apply your user settings to a remote window too (WSL, SSH, a container), where a path of your own system means nothing: set `forge.path` in that window's Remote settings, which win over the user ones (`forge` finds the one on the PATH).
 
-If forge is missing, too old or fails, nothing is underlined. The sidebar says so, with links to the releases page and to `forge.path`, and the **Forge** output channel says what was run and why it failed.
+If forge is missing, too old or fails, it underlines nothing. The sidebar says so, with links to the releases page and to `forge.path`, and the **Forge** output channel says what was run and why it failed.
 
 It asks forge about the project the sidebar shows (at first, the first `project.toml` of the workspace by path), and about each one you open or save. `build/` and `node_modules/` are not searched. In an untrusted workspace it never starts forge, so only highlighting works there.
 
 ## Limits
 
-- The manifest has highlighting and forge's own errors, on open and on save, one error at a time. No completion or hover in it yet.
+- In `project.toml`, paths and globs are not completed, and there is no formatting, renaming or outline.
 - No debugging, coverage, cross builds (`--target`), `--toolchain`, and no `forge install`, `update` or `init`.
 - The chosen profile and target are the extension's own.
 - Cancelling an explanation or a completion update ends forge at once; a `git` that it started to fetch a dependency can go on for a moment.
@@ -142,7 +165,7 @@ It needs VS Code 1.100 or newer.
 
 ## Julia's Project.toml
 
-VS Code matches file names without regard to case, so Julia's `Project.toml` is highlighted as a forge manifest too. To undo that in a Julia project, add this to its `.vscode/settings.json`:
+VS Code matches file names without regard to case, so Julia's `Project.toml` is highlighted as a forge manifest too. Nothing else is done with it: `forge-lsp` is given files named exactly `project.toml`. To undo that in a Julia project, add this to its `.vscode/settings.json`:
 
 ```json
 {
@@ -167,9 +190,11 @@ pnpm run package       # writes forge-build-<version>.vsix
 
 The two kinds of test build into folders of their own under `out/`, so they can run at the same time.
 
-Both kinds of test run a real forge: the one `FORGE_BIN` names, else `../../target/debug/forge`, so run `cargo build --locked` in the repository root first. Some of them compile with the system's compiler. On Windows that needs `cl` on the PATH or a Visual Studio with the C++ tools; without either, those tests are skipped and say so.
+Both kinds of test run a real forge: the one `FORGE_BIN` names, else `../../target/debug/forge`, and the `forge-lsp` beside it, so run `cargo build --locked` in the repository root first. Some of them compile with the system's compiler. On Windows that needs `cl` on the PATH or a Visual Studio with the C++ tools; without either, those tests are skipped and say so.
 
 On Linux without a display, run `xvfb-run -a pnpm run test:vscode`.
+
+`THIRD-PARTY-NOTICES.txt` has the licences of the libraries that are built into `dist/extension.js`. After adding or updating one, run `pnpm run notices`; `build` and `package` fail while the file does not match.
 
 To try a change by hand, run `pnpm run build`, then `code --extensionDevelopmentPath="$PWD" ../../examples/testing`.
 

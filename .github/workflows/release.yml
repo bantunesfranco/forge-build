@@ -83,7 +83,9 @@ jobs:
             if [ "${{ github.event_name }}" = pull_request ]; then name="forge-test-$target"; fi
             dir="dist/$name"
             mkdir -p "$dir"
-            cp "target/$target/release/forge$exe" "target/$target/release/forge-build$exe" "$dir/"
+            for program in forge forge-build forge-lsp; do
+              cp "target/$target/release/$program$exe" "$dir/"
+            done
             cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$dir/"
             (
               cd dist
@@ -114,6 +116,7 @@ jobs:
             fi
             "target/$target/release/forge$exe" --version
             "target/$target/release/forge-build$exe" --version
+            "target/$target/release/forge-lsp$exe" --version
           done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
