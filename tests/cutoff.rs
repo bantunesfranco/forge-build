@@ -445,3 +445,17 @@ fn a_header_written_as_its_compile_starts_is_compiled_again() {
     // a header that is not touched is trusted
     assert!(!run(false).iter().any(|r| r == compile_util()));
 }
+
+/// A script or an editor saves and builds at once, within one tick of the
+/// clock that files are stamped by.
+#[test]
+fn a_source_written_just_before_the_build_is_recorded() {
+    let p = Project::new();
+    p.run();
+    for i in 0..10 {
+        // not `Fixture::write`, which waits
+        fs::write(p.f.root.join("util.c"), format!("{UTIL_V1}// {i}\n")).unwrap();
+        assert_eq!(p.run(), [compile_util()], "{i}");
+        assert!(p.run().is_empty(), "{i}: compiled again");
+    }
+}
