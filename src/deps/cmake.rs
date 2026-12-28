@@ -895,7 +895,8 @@ pub fn build_cmake(
     let compiler = c.platform.compiler;
     let build_type = cmake_build_type(&c.profile, &c.profile_scalars);
     let compilers = (compiler != Compiler::Msvc).then_some((&*toolchains.c, &*toolchains.cxx));
-    let runtime = cmake_runtime(compiler, c.platform.os, build_type).filter(|_| !c.mingw());
+    let c_args = profile_args(c, Lang::C);
+    let runtime = cmake_runtime(compiler, c.platform.os, build_type).filter(|_| !c.mingw(&c_args));
     let env = GeneratorEnv::probe(interrupt);
     let version = cmake_version(interrupt);
     // A probe that was not run, or was cut short, says nothing: going on would
@@ -927,7 +928,7 @@ pub fn build_cmake(
         compilers,
         &tool_args,
         &platform_args(c.platform, c.cross_triple.as_deref()),
-        &profile_args(c, Lang::C),
+        &c_args,
         &profile_args(c, Lang::Cxx),
         runtime,
         position_independent(c, unit),

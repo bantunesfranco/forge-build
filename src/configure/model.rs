@@ -20,6 +20,7 @@ use crate::configure::{
     lookup::Alias, merge::Merged, options::ResolvedOption, system_libs::SystemLib,
 };
 use crate::interrupt::Interrupt;
+use crate::platform::args_name_mingw;
 use crate::run_log::RunLog;
 
 /// What the command line asked for.
@@ -229,23 +230,24 @@ pub struct Configured {
 }
 
 impl Configured {
-    /// Whether the build is for MinGW, whose linker takes GNU options: always
-    /// with gcc on Windows, and with a clang that targets it.
-    pub fn mingw(&self) -> bool {
+    /// Whether a command with `args` is for MinGW, whose linker takes GNU
+    /// options: always with gcc on Windows, and with a clang that targets it,
+    /// by default or because `args` say so.
+    pub fn mingw(&self, args: &[String]) -> bool {
         self.platform.os == Os::Windows
             && match self.platform.compiler {
                 Compiler::Gcc => true,
-                Compiler::Clang => self.clang_mingw,
+                Compiler::Clang => args_name_mingw(args).unwrap_or(self.clang_mingw),
                 _ => false,
             }
     }
 
-    /// Whether the compiler is `clang` for the MSVC ABI, whose linker takes
-    /// the MSVC linker's options after `-Wl,`.
-    pub fn clang_msvc(&self) -> bool {
+    /// Whether a command with `args` is one of `clang` for the MSVC ABI, whose
+    /// linker takes the MSVC linker's options after `-Wl,`.
+    pub fn clang_msvc(&self, args: &[String]) -> bool {
         self.platform.os == Os::Windows
             && self.platform.compiler == Compiler::Clang
-            && !self.clang_mingw
+            && !self.mingw(args)
     }
 }
 

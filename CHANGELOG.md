@@ -20,7 +20,7 @@
 
 - A value with hundreds of arrays or inline tables within each other is an error. `forge` crashed on it.
 - A file saved within a few milliseconds of the build is recorded, so the next build no longer compiles what uses it again. This happened to scripts that write a file and build at once.
-- On Windows, a `clang` that targets MinGW links. `forge` gave its linker the options of the MSVC linker, which it refuses. `forge` now asks `clang` which of the two it targets.
+- On Windows, a `clang` that targets MinGW links. `forge` gave its linker the options of the MSVC linker, which it refuses. `forge` now asks `clang` which of the two it targets, unless the flags name a target.
 - On macOS, `forge` could take a compiler that had finished for one that was still running, until another one started at the same moment ended too. This made a build slower, not wrong.
 
 ## 0.4.0

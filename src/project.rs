@@ -290,7 +290,6 @@ impl Project {
         // A C source needs the C program to agree with the platform compiler.
         // (`sources` dependencies are checked once their files are found.)
         let mut c_checked = c_known;
-        let mut platform_from_c = c_known;
         if any_source(&configured, Lang::C) && !c_known {
             c_checked = true;
             let c = detect_compiler(&cached, &toolchains.c, &root)?;
@@ -300,7 +299,6 @@ impl Project {
                 }
                 // Only C is built, so the C compiler is the one that counts.
                 platform.compiler = c;
-                platform_from_c = true;
                 check_platform(&platform)?;
                 configured = configure(m, &root, inv, platform, &cache)?;
             }
@@ -325,19 +323,6 @@ impl Project {
 
         let mut diagnostics = std::mem::take(&mut configured.diagnostics);
         configured.sysroot = toolchains.sysroot.clone();
-        // A cross build names clang's target itself (`flags::target_arg`).
-        configured.clang_mingw = platform.compiler == Compiler::Clang
-            && platform.os == Os::Windows
-            && configured.cross_triple.is_none()
-            && clang_defaults_to_mingw(
-                &cached,
-                if platform_from_c {
-                    &toolchains.c
-                } else {
-                    &toolchains.cxx
-                },
-                &root,
-            );
         if configured.sysroot.is_some()
             && matches!(platform.compiler, Compiler::Msvc | Compiler::ClangCl)
         {
@@ -379,6 +364,7 @@ impl Project {
             interrupt: inv.interrupt.clone(),
             probes,
         };
+        project.find_clang_target(exec);
         if prepare {
             project.note_unused_dependencies();
             if let Err(e) = prepare_all(&mut project, Phase::Configure, exec, 1) {
@@ -388,6 +374,8 @@ impl Project {
                 return Err(e);
             }
             project.check_dependency_languages(exec, c_checked, cxx_failure)?;
+            // The sources of the dependencies are known now.
+            project.find_clang_target(exec);
         }
         project.rebuild_targets()?;
         // Saved for the commands that build nothing. None of those makes the
@@ -469,6 +457,30 @@ impl Project {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Asks clang on Windows whether it targets MinGW. The C++ program links
+    /// what has a C++ source, so the C program counts only without any. A
+    /// cross build names the target itself (`flags::target_arg`).
+    fn find_clang_target(&mut self, exec: &dyn Executor) {
+        let c = &self.configured;
+        if c.platform.compiler != Compiler::Clang
+            || c.platform.os != Os::Windows
+            || c.cross_triple.is_some()
+        {
+            return;
+        }
+        let units = c.units.iter().flat_map(|u| &u.sources);
+        let any_cxx = units
+            .chain(c.tests.iter().flat_map(test_files))
+            .any(|s| Lang::from_path(s) == Some(Lang::Cxx));
+        let program = if any_cxx {
+            &self.toolchains.cxx
+        } else {
+            &self.toolchains.c
+        };
+        let cached = self.probes.through(exec);
+        self.configured.clang_mingw = clang_defaults_to_mingw(&cached, program, &self.root);
     }
 
     /// Builds `targets` again from the configured units and what the

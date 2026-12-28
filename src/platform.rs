@@ -158,7 +158,24 @@ fn names_mingw_target(version_output: &str) -> bool {
     version_output
         .lines()
         .filter_map(|line| line.strip_prefix("Target:"))
-        .any(|triple| triple.contains("windows-gnu") || triple.contains("mingw"))
+        .any(is_mingw_triple)
+}
+
+fn is_mingw_triple(triple: &str) -> bool {
+    triple.contains("windows-gnu") || triple.contains("mingw")
+}
+
+/// Whether the target that clang's arguments name is MinGW, `None` if they
+/// name none. The last one counts, as for clang.
+pub fn args_name_mingw(args: &[String]) -> Option<bool> {
+    let triple = args.iter().enumerate().rev().find_map(|(i, arg)| {
+        if arg == "-target" {
+            args.get(i + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix("--target=")
+        }
+    })?;
+    Some(is_mingw_triple(triple))
 }
 
 /// Rejects compiler/os pairs that cannot exist (spec 4.2).
@@ -428,6 +445,20 @@ mod tests {
             assert!(!names_mingw_target(&version(other)), "{other}");
         }
         assert!(!names_mingw_target("clang version 23.1.3 (mingw build)\n"));
+    }
+
+    #[test]
+    fn the_last_target_in_the_arguments_counts() {
+        let named = |args: &[&str]| {
+            args_name_mingw(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        };
+        let (gnu, msvc) = ("x86_64-w64-windows-gnu", "x86_64-pc-windows-msvc");
+        let gnu_arg = format!("--target={gnu}");
+        assert_eq!(named(&["-O2", "-target"]), None);
+        assert_eq!(named(&[&gnu_arg]), Some(true));
+        assert_eq!(named(&["-target", msvc, "-O2"]), Some(false));
+        assert_eq!(named(&[&gnu_arg, "-target", msvc]), Some(false));
+        assert_eq!(named(&["-target", msvc, &gnu_arg]), Some(true));
     }
 
     #[test]
