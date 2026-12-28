@@ -787,6 +787,7 @@ pub fn configure(
     let mut configured = Configured {
         platform,
         cross_triple,
+        clang_mingw: false,
         sysroot: None,
         profile,
         workspace_name: m.workspace.name.clone(),

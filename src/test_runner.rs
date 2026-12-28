@@ -642,7 +642,7 @@ mod process_tree {
 
     /// Starts the program as the leader of a new process group.
     pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Tree)> {
-        let child = cmd.process_group(0).spawn()?;
+        let child = crate::interrupt::start(cmd.process_group(0))?;
         let tree = Tree(child.id() as i32);
         Ok((child, tree))
     }

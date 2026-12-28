@@ -345,7 +345,7 @@ pub fn link_args(
         && u.kind == UnitKind::Bin
         && u.subsystem == Some(Subsystem::Windows)
     {
-        args.extend(subsystem_args(c.platform.compiler));
+        args.extend(subsystem_args(c));
     }
     args
 }
@@ -373,7 +373,7 @@ pub fn test_link_args(
     let mut args = link_args_for(c, None, &inputs, artifact);
     // A test is configured like a bin, so its `subsystem` applies like a bin's.
     if c.platform.os == Os::Windows && subsystem == Some(Subsystem::Windows) {
-        args.extend(subsystem_args(c.platform.compiler));
+        args.extend(subsystem_args(c));
     }
     args
 }
@@ -461,11 +461,11 @@ fn link_args_for(
 }
 
 /// The Windows GUI subsystem of a `bin` with `subsystem = "windows"`.
-fn subsystem_args(compiler: Compiler) -> Vec<String> {
-    let args: &[&str] = if msvc_like(compiler) {
+fn subsystem_args(c: &Configured) -> Vec<String> {
+    let args: &[&str] = if msvc_like(c.platform.compiler) {
         &["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]
-    } else if compiler == Compiler::Clang {
-        // clang targets windows-msvc here and ignores `-mwindows`.
+    } else if c.clang_msvc() {
+        // clang targeting windows-msvc ignores `-mwindows`.
         &["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/ENTRY:mainCRTStartup"]
     } else {
         &["-mwindows"]
@@ -491,8 +491,8 @@ fn shared_link_args(
             let implib = path_arg(&artifact(unit));
             if msvc_like(compiler) {
                 vec!["/DLL".to_string(), format!("/IMPLIB:{implib}")]
-            } else if compiler == Compiler::Clang {
-                // clang targets windows-msvc here, so the linker is link.exe or lld-link.
+            } else if c.clang_msvc() {
+                // The linker is link.exe or lld-link.
                 vec!["-shared".to_string(), format!("-Wl,/IMPLIB:{implib}")]
             } else {
                 vec!["-shared".to_string(), format!("-Wl,--out-implib,{implib}")]

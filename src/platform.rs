@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeSet,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -120,16 +121,8 @@ pub fn detect_compiler(
     if let Some(c) = msvc_like_by_name(program) {
         return Ok(c);
     }
-    let spec = CommandSpec {
-        program: program.to_string(),
-        args: vec!["--version".to_string()],
-        cwd: cwd.to_path_buf(),
-        env: vec![],
-    };
-    let outcome = exec
-        .run(&spec)
+    let text = version_text(exec, program, cwd)
         .map_err(|e| ConfigError::invalid("compiler", format!("cannot run `{program}`: {e}")))?;
-    let text = format!("{}\n{}", outcome.stdout, outcome.stderr);
     classify_compiler(program, &text).ok_or_else(|| {
         let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
         ConfigError::invalid(
@@ -140,6 +133,32 @@ pub fn detect_compiler(
             ),
         )
     })
+}
+
+/// What `program --version` prints, on both outputs.
+fn version_text(exec: &dyn Executor, program: &str, cwd: &Path) -> io::Result<String> {
+    let outcome = exec.run(&CommandSpec {
+        program: program.to_string(),
+        args: vec!["--version".to_string()],
+        cwd: cwd.to_path_buf(),
+        env: vec![],
+    })?;
+    Ok(format!("{}\n{}", outcome.stdout, outcome.stderr))
+}
+
+/// Whether the clang `program` makes MinGW programs unless told otherwise, so
+/// that its linker takes GNU options and not those of the MSVC linker.
+pub fn clang_defaults_to_mingw(exec: &dyn Executor, program: &str, cwd: &Path) -> bool {
+    version_text(exec, program, cwd).is_ok_and(|text| names_mingw_target(&text))
+}
+
+/// Whether the `Target:` line of clang's `--version` names MinGW
+/// (`x86_64-w64-windows-gnu`, or `x86_64-w64-mingw32` as some builds have it).
+fn names_mingw_target(version_output: &str) -> bool {
+    version_output
+        .lines()
+        .filter_map(|line| line.strip_prefix("Target:"))
+        .any(|triple| triple.contains("windows-gnu") || triple.contains("mingw"))
 }
 
 /// Rejects compiler/os pairs that cannot exist (spec 4.2).
@@ -396,6 +415,19 @@ mod tests {
 
     fn pf(os: Os, arch: Arch, compiler: Compiler) -> Platform {
         Platform { os, arch, compiler }
+    }
+
+    #[test]
+    fn a_mingw_clang_is_told_by_its_target_line() {
+        let version =
+            |target: &str| format!("clang version 23.1.3\nTarget: {target}\nThread model: posix\n");
+        for mingw in ["x86_64-w64-windows-gnu", "x86_64-w64-mingw32"] {
+            assert!(names_mingw_target(&version(mingw)), "{mingw}");
+        }
+        for other in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"] {
+            assert!(!names_mingw_target(&version(other)), "{other}");
+        }
+        assert!(!names_mingw_target("clang version 23.1.3 (mingw build)\n"));
     }
 
     #[test]

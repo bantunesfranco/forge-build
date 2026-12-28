@@ -15,7 +15,8 @@ use crate::{
 /// target's OS decide, not the host.
 pub fn watched(compiler: Compiler, os: Os, kind: TaskKind) -> &'static [&'static str] {
     use Compiler::{AppleClang, Clang, ClangCl, Gcc, Msvc};
-    // forge treats `clang` targeting Windows as an MSVC-ABI driver.
+    // `clang` with Windows is the MSVC-ABI driver; for a clang that targets
+    // MinGW the build asks with another OS.
     match (kind, compiler, os) {
         // Archivers read nothing forge does not set itself; copies run nothing.
         (TaskKind::Archive | TaskKind::Copy, _, _) => &[],

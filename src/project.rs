@@ -31,8 +31,8 @@ use crate::{
     interrupt::Interrupt,
     lang::Lang,
     platform::{
-        Toolchains, check_combination, cross_compile_warning, detect_compiler, host_os_arch,
-        load_toolchains, parse_target,
+        Toolchains, check_combination, clang_defaults_to_mingw, cross_compile_warning,
+        detect_compiler, host_os_arch, load_toolchains, parse_target,
     },
     probe_cache::{self, ProbeCache, Surroundings},
     run_log::{RunHeader, RunLog, command_line_from_args},
@@ -290,6 +290,7 @@ impl Project {
         // A C source needs the C program to agree with the platform compiler.
         // (`sources` dependencies are checked once their files are found.)
         let mut c_checked = c_known;
+        let mut platform_from_c = c_known;
         if any_source(&configured, Lang::C) && !c_known {
             c_checked = true;
             let c = detect_compiler(&cached, &toolchains.c, &root)?;
@@ -299,6 +300,7 @@ impl Project {
                 }
                 // Only C is built, so the C compiler is the one that counts.
                 platform.compiler = c;
+                platform_from_c = true;
                 check_platform(&platform)?;
                 configured = configure(m, &root, inv, platform, &cache)?;
             }
@@ -323,6 +325,19 @@ impl Project {
 
         let mut diagnostics = std::mem::take(&mut configured.diagnostics);
         configured.sysroot = toolchains.sysroot.clone();
+        // A cross build names clang's target itself (`flags::target_arg`).
+        configured.clang_mingw = platform.compiler == Compiler::Clang
+            && platform.os == Os::Windows
+            && configured.cross_triple.is_none()
+            && clang_defaults_to_mingw(
+                &cached,
+                if platform_from_c {
+                    &toolchains.c
+                } else {
+                    &toolchains.cxx
+                },
+                &root,
+            );
         if configured.sysroot.is_some()
             && matches!(platform.compiler, Compiler::Msvc | Compiler::ClangCl)
         {

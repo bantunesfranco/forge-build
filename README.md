@@ -714,7 +714,7 @@ rebuilt is skipped if the rebuilt files come out byte-identical to the recorded 
 comment recompiles one file and stops there. This relies on deterministic tool output,
 so Forge asks for it: `/Brepro` for `cl` and `clang-cl` compiles, MSVC `lib` archives
 and links, `-mno-incremental-linker-compatible` and `-Wl,/Brepro` for `clang` targeting
-Windows, `-Wl,--no-insert-timestamp` for MinGW `gcc` links, and `ZERO_AR_DATE=1` for
+MSVC, `-Wl,--no-insert-timestamp` for MinGW links, and `ZERO_AR_DATE=1` for
 archives and links targeting macOS. Debug builds are cut off less often: debug info can
 embed source checksums, so an edited comment changes the object.
 
@@ -790,8 +790,8 @@ list:
 | Compiler | Compiles | Links |
 | --- | --- | --- |
 | `gcc` (MinGW too) | `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `GCC_EXEC_PREFIX`, `COMPILER_PATH`, `SOURCE_DATE_EPOCH` | `LIBRARY_PATH`, `LD_RUN_PATH`, `GCC_EXEC_PREFIX`, `COMPILER_PATH` |
-| `clang`, Apple clang | those of `gcc`, and `CCC_OVERRIDE_OPTIONS` | those of `gcc`, and `CCC_OVERRIDE_OPTIONS` |
-| `clang` targeting Windows | those of `clang`, and `INCLUDE`, `EXTERNAL_INCLUDE` | `LIB`, `LINK`, `_LINK_`, `CCC_OVERRIDE_OPTIONS` |
+| `clang` (MinGW too), Apple clang | those of `gcc`, and `CCC_OVERRIDE_OPTIONS` | those of `gcc`, and `CCC_OVERRIDE_OPTIONS` |
+| `clang` targeting MSVC | those of `clang`, and `INCLUDE`, `EXTERNAL_INCLUDE` | `LIB`, `LINK`, `_LINK_`, `CCC_OVERRIDE_OPTIONS` |
 | `cl` | `INCLUDE`, `EXTERNAL_INCLUDE`, `CL`, `_CL_` | `LIB`, `LINK`, `_LINK_`, `CL`, `_CL_` |
 | `clang-cl` | those of `cl`, and `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `CCC_OVERRIDE_OPTIONS` | those of `cl`, and `CCC_OVERRIDE_OPTIONS` |
 
@@ -877,7 +877,7 @@ clang-cl and clang (Windows), and runs the Rust tests of the Windows build under
 
 ## Platforms and limitations
 
-Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, `clang` or MinGW `gcc`).
+Linux, macOS (Apple clang or Homebrew LLVM) and Windows (MSVC `cl`, `clang-cl`, `clang`, or MinGW `gcc` or `clang`).
 
 - **A new header earlier in the include path that shadows an existing one** is not
   detected. Make and Ninja share this limit.

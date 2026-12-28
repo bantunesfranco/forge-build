@@ -113,11 +113,9 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
     let compiler = project.platform.compiler;
     let lto = project.configured.profile_scalars.lto;
     // The target decides, not the host, so cross builds get the right flags.
-    // forge treats `clang` on Windows as the MSVC-ABI driver (see
-    // `flags::archiver` and the link flags); `gcc` on Windows is MinGW.
     let os = project.platform.os;
-    let clang_windows = compiler == Compiler::Clang && os == Os::Windows;
-    let mingw = compiler == Compiler::Gcc && os == Os::Windows;
+    let clang_msvc = project.configured.clang_msvc();
+    let mingw = project.configured.mingw();
     // Archives and links embed dates on macOS unless told otherwise.
     let zero_ar_date = || {
         if os == Os::Macos {
@@ -189,7 +187,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 ));
                 args.extend([format!("/Fo{out}"), source]);
             } else {
-                if clang_windows {
+                if clang_msvc {
                     args.push("-mno-incremental-linker-compatible".to_string());
                 }
                 args.extend([
@@ -240,7 +238,7 @@ pub fn command_for(task: &Task, project: &Project) -> CommandSpec {
                 args.push(format!("/OUT:{out}"));
             } else {
                 args.extend(link.iter().cloned());
-                if clang_windows {
+                if clang_msvc {
                     args.push("-Wl,/Brepro".to_string());
                 } else if mingw {
                     args.push("-Wl,--no-insert-timestamp".to_string());
@@ -890,14 +888,21 @@ pub fn prepare(graph: &Graph, project: &Project, exec: &(dyn Executor + Sync)) -
     };
     // Not added to the specs: the tools inherit these variables anyway, and the
     // printed commands stay as they are.
+    let platform = project.platform;
+    let watched_os = if platform.compiler == Compiler::Clang && project.configured.mingw() {
+        // It reads what clang reads elsewhere, not the MSVC variables.
+        Os::Linux
+    } else {
+        platform.os
+    };
     let watched: Vec<Vec<(String, String)>> = graph
         .tasks
         .iter()
         .zip(&specs)
         .map(|(t, spec)| {
             let mut vars = project.watched_env.for_task(
-                project.platform.compiler,
-                project.platform.os,
+                platform.compiler,
+                watched_os,
                 t.kind,
                 &project.toolchains.env,
             );

@@ -14,7 +14,7 @@ use crate::config::{
     key::Visibility,
     schema::DepSource,
     types::{Define, DepKind, Opt, Subsystem, Warnings},
-    vocab::Platform,
+    vocab::{Compiler, Os, Platform},
 };
 use crate::configure::{
     lookup::Alias, merge::Merged, options::ResolvedOption, system_libs::SystemLib,
@@ -200,6 +200,9 @@ pub struct Configured {
     /// The LLVM triple of the target platform, set only when `--target` names
     /// a platform other than the host's.
     pub cross_triple: Option<String>,
+    /// The compiler is a clang that targets MinGW by default. Set by the
+    /// project, which can ask the compiler.
+    pub clang_mingw: bool,
     /// The toolchain file's `sysroot`, given to gcc, clang and Apple clang as
     /// `--sysroot=`. Set by the project, which knows the toolchain.
     pub sysroot: Option<PathBuf>,
@@ -223,6 +226,27 @@ pub struct Configured {
     /// walks the units (the build graph, `explain`) sees them.
     pub tests: Vec<TestUnit>,
     pub diagnostics: Diagnostics,
+}
+
+impl Configured {
+    /// Whether the build is for MinGW, whose linker takes GNU options: always
+    /// with gcc on Windows, and with a clang that targets it.
+    pub fn mingw(&self) -> bool {
+        self.platform.os == Os::Windows
+            && match self.platform.compiler {
+                Compiler::Gcc => true,
+                Compiler::Clang => self.clang_mingw,
+                _ => false,
+            }
+    }
+
+    /// Whether the compiler is `clang` for the MSVC ABI, whose linker takes
+    /// the MSVC linker's options after `-Wl,`.
+    pub fn clang_msvc(&self) -> bool {
+        self.platform.os == Os::Windows
+            && self.platform.compiler == Compiler::Clang
+            && !self.clang_mingw
+    }
 }
 
 /// One program of a test table.

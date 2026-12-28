@@ -36,6 +36,8 @@ impl Executor for Version {
 }
 
 const CLANG: &str = "clang version 17.0.0";
+#[cfg(all(windows, target_arch = "x86_64"))]
+const MINGW_CLANG: &str = "clang version 23.1.3\nTarget: x86_64-w64-windows-gnu";
 const APPLE_CLANG: &str = "Apple clang version 15.0.0";
 const GCC: &str = "gcc (GCC) 13.2.0";
 
@@ -216,6 +218,24 @@ fn mingw_gcc_links_without_a_timestamp() {
     assert!(!has(&link, "-Wl,/Brepro"), "{link:?}");
     assert_plain(&c.compile());
     assert_plain(&c.archive());
+}
+
+/// Only without a cross build, where forge names the target itself.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn a_clang_that_targets_mingw_gets_the_options_of_its_linker() {
+    let c = Case::new("clang", MINGW_CLANG, "x86_64-windows", "debug");
+    let link = c.link();
+    assert!(has(&link, "-Wl,--no-insert-timestamp"), "{link:?}");
+    assert!(!has(&link, "-Wl,/Brepro"), "{link:?}");
+    assert_plain(&c.compile());
+    let archive = c.archive();
+    assert_eq!(archive.program, "llvm-ar");
+    assert_plain(&archive);
+
+    let cross = Case::new("clang", MINGW_CLANG, "x86-windows", "debug").link();
+    assert!(has(&cross, "--target=i686-pc-windows-msvc"), "{cross:?}");
+    assert!(has(&cross, "-Wl,/Brepro"), "{cross:?}");
 }
 
 #[test]
